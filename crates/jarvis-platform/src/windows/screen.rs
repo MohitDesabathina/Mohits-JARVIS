@@ -363,6 +363,7 @@ impl<P: Page> Desk<'_, P> {
             let words = read
                 .recv_timeout(READING)
                 .map_err(|_| "Windows' text recognition stopped answering.")??;
+            dump(&strip, &words);
             self.learned.push_back(self.letters.learn(&strip, words));
             self.type_learned(learned)?;
         }
@@ -439,4 +440,32 @@ fn scroll_through<P: Page>(window: HWND, desk: &mut Desk<'_, P>) -> Result<End, 
     let mut in_desk = false;
     let end = picture::read(&mut view, |strip| desk.take(strip).inspect_err(|_| in_desk = true));
     end.map_err(|why| if in_desk { Trouble::Desk(why) } else { Trouble::Window(why) })
+}
+
+fn dump(strip: &Strip, words: &[Word]) {
+    use std::io::Write;
+    let Ok(folder) = std::env::var("JARVIS_DUMP") else { return };
+    let run = format!("{folder}/{}", std::env::var("JARVIS_RUN").unwrap_or_default());
+    std::fs::create_dir_all(&run).expect("d");
+    let name = format!("{run}/{:07}", strip.down);
+    let p = &strip.picture;
+    let mut out = format!("P5\n# {}\n{} {}\n255\n", strip.left, p.width, p.height).into_bytes();
+    out.extend(&p.pixels);
+    std::fs::write(format!("{name}.pgm"), out).expect("w");
+    let tsv: String = words.iter().map(|w| format!("{}\t{}\t{}\t{}\t{}\n", w.left, w.top, w.right, w.bottom, w.text)).collect();
+    std::fs::write(format!("{name}.2.tsv"), tsv).expect("w");
+    let all = format!("{folder}/fonts.bin");
+    if std::path::Path::new(&all).exists() { return }
+    use crate::letters::Fonts;
+    let sheet = Sheet::new().expect("s");
+    let mut out = std::io::BufWriter::new(std::fs::File::create(all).expect("f"));
+    for font in sheet.names() {
+        for l in " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~–—‘’“”•…€£°©®×éèáàíóúñüöäç".chars() {
+            for size in 12..=20 { for q in 0..2 {
+                let Some(d) = sheet.draw(font, size, q, l) else { continue };
+                writeln!(out, "{font}\t{size}\t{q}\t{l}\t{}\t{}\t{}\t{}\t{}", sheet.width(font, l).unwrap_or(0.0), d.picture.width, d.picture.height, d.origin, d.baseline).expect("w");
+                out.write_all(&d.picture.pixels).expect("w");
+            } }
+        }
+    }
 }

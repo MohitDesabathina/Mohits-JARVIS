@@ -269,11 +269,14 @@ fn compare(right: &App, what: &str, text: &str, most_wrong: f64) {
     unsafe { SetWindowPos(right.window, None, RIGHT, 0, 514, 740, SWP_NOZORDER) }.expect("larger");
     thread::sleep(Duration::from_secs(1));
     let left = empty_notepad(LEFT);
+    // SAFETY: tests run one at a time.
+    unsafe { env::set_var("JARVIS_RUN", what.replace([' ', '|', ',', '.'], "-")) };
     let said = retype(&format!("Picture ({what})"), count);
     let found = typed(&left, "Edit");
     let (wanted, found): (Vec<_>, Vec<_>) = (text.lines().collect(), found.lines().collect());
     let wrong: usize = wanted.iter().zip(&found).map(|(one, two)| distance(one, two)).sum();
     let share = wrong as f64 * 100.0 / text.len() as f64;
+    fs::write(format!("{}/{}.truth", env::var("JARVIS_DUMP").expect("d"), env::var("JARVIS_RUN").expect("r")), text).expect("t");
     println!("{} of {count} lines, {wrong} letters wrong ({share:.3}%)", found.len());
     let differ = wanted.iter().zip(&found).filter(|(one, two)| one != two);
     differ.take(12).for_each(|(one, two)| println!("  {one:?}\n  {two:?}"));
