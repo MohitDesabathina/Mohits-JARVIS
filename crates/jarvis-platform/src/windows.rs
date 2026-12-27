@@ -35,6 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, GUID, HSTRING, PCWSTR, PWSTR, w};
 
+mod document;
 mod panes;
 
 use crate::names::{Match, closest, owns_window, pick};

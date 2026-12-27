@@ -22,15 +22,14 @@ pub struct Place {
 }
 
 /// Window borders may overlap this much.
-const BORDER: i32 = 24;
+const BORDER: i32 = 40;
 
 /// The left and the right one, if there are exactly two and they are side by side.
-pub fn side_by_side(places: &[Place]) -> Result<(usize, usize), String> {
+pub fn side_by_side(places: &[Place], names: &[String]) -> Result<(usize, usize), String> {
     let [one, two] = places else {
+        let seen = if names.is_empty() { "none".into() } else { names.join(", ") };
         return Err(format!(
-            "I need two windows with plain text areas side by side, such as two Notepads, and I \
-             see {}. Minimize any others.",
-            places.len()
+            "I need exactly two windows side by side, and I see: {seen}. Minimize any others."
         ));
     };
     if one.right - BORDER <= two.left {
@@ -89,42 +88,58 @@ fn counted(count: usize, what: &str) -> String {
     format!("{text} {what}{}", if count == 1 { "" } else { "s" })
 }
 
-/// Types the text of `source` into `target`, which must be empty.
-pub fn retype(
-    source: &impl Page,
+/// Whether an address is a page of ChatGPT or Claude.
+pub fn is_assistant_page(address: &str) -> bool {
+    let address = address.to_ascii_lowercase();
+    let rest = address.split_once("://").map_or(address.as_str(), |(_, rest)| rest);
+    let host = rest.split(['/', '?', '#', ':']).next().unwrap_or_default();
+    ["chatgpt.com", "chat.openai.com", "claude.ai"]
+        .iter()
+        .any(|site| host.strip_suffix(site).is_some_and(|sub| sub.is_empty() || sub.ends_with('.')))
+}
+
+/// Whether a control handed over all the text it said it has.
+pub fn is_whole(text: &[u16], length: usize) -> bool {
+    // The length may count two units for a line ending that is only one.
+    let pairs = text.windows(2).filter(|two| **two == [RETURN, NEWLINE]).count();
+    text.len() + finished_lines(text) - pairs >= length
+}
+
+/// An error if the target has text, which this must not mix with.
+pub fn check_empty(target: &impl Page, to: Side) -> Result<(), String> {
+    if target.length()? == 0 {
+        return Ok(());
+    }
+    Err(format!("The {} window already has text. Empty it first, then ask again.", to.name()))
+}
+
+/// Types the text into `target`, which must be empty.
+pub fn enter(
+    text: &[u16],
     target: &impl Page,
     to: Side,
     stop: &AtomicBool,
 ) -> Result<String, String> {
-    in_blocks(source, target, to, stop, BLOCK)
+    in_blocks(text, target, to, stop, BLOCK)
 }
 
 fn in_blocks(
-    source: &impl Page,
+    text: &[u16],
     target: &impl Page,
     to: Side,
     stop: &AtomicBool,
     size: usize,
 ) -> Result<String, String> {
+    check_empty(target, to)?;
     let (from, to) = (to.other().name(), to.name());
-    if target.length()? != 0 {
-        return Err(format!("The {to} window already has text. Empty it first, then ask again."));
-    }
-    let length = source.length()?;
-    if length > MOST {
+    if text.len() > MOST {
         let most = counted(MOST, "character");
         return Err(format!("The {from} window's text is too long. I can type up to {most}."));
-    }
-    let text = source.read()?;
-    // The reported length may count two units for a line ending that is only one.
-    let pairs = text.windows(2).filter(|two| **two == [RETURN, NEWLINE]).count();
-    if text.len() + finished_lines(&text) - pairs < length {
-        return Err(format!("Windows didn't hand over all of the {from} window's text."));
     }
     if text.is_empty() {
         return Err(format!("The {from} window has no text."));
     }
-    let mut left = &text[..];
+    let mut left = text;
     let mut length = 0;
     while !left.is_empty() {
         let so_far = || counted(finished_lines(&text[..text.len() - left.len()]), "line");
@@ -150,14 +165,14 @@ fn in_blocks(
         length = grown;
         left = &left[next.len()..];
     }
-    let count = counted(lines(&text), "line");
+    let count = counted(lines(text), "line");
     if stop.load(Ordering::Relaxed) {
         return Err(format!("I typed {count} into the {to} window. You stopped me checking them."));
     }
     let written = target.read().map_err(|why| {
         format!("I typed {count} into the {to} window, but couldn't check them. {why}")
     })?;
-    if plain(&written).eq(plain(&text)) {
+    if plain(&written).eq(plain(text)) {
         Ok(format!(
             "I typed {count} into the {to} window and checked that every character matches."
         ))
@@ -180,8 +195,6 @@ mod tests {
     struct Paper {
         text: RefCell<Vec<u16>>,
         blocks: Cell<usize>,
-        /// How much more it says it has than it hands over.
-        missing: usize,
         /// What goes wrong once this many blocks are in.
         trouble: Option<(usize, Trouble)>,
     }
@@ -198,7 +211,7 @@ mod tests {
     }
     impl Page for Paper {
         fn length(&self) -> Result<usize, String> {
-            Ok(self.text.borrow().len() + self.missing)
+            Ok(self.text.borrow().len())
         }
         fn read(&self) -> Result<Vec<u16>, String> {
             Ok(self.text.borrow().clone())
@@ -217,7 +230,7 @@ mod tests {
     }
 
     fn run(source: &Paper, target: &Paper) -> Result<String, String> {
-        in_blocks(source, target, Side::Left, &AtomicBool::new(false), 4)
+        in_blocks(&source.text.borrow(), target, Side::Left, &AtomicBool::new(false), 4)
     }
 
     #[test]
@@ -265,23 +278,30 @@ mod tests {
     }
 
     #[test]
-    fn a_text_that_arrives_short_is_not_typed() {
-        let source = Paper { missing: 2, ..Paper::with("a\nb") };
-        let target = Paper::default();
-        assert!(run(&source, &target).expect_err("short").contains("didn't hand over all"));
-        assert_eq!(target.text(), "");
-        let paired = Paper { missing: 5, ..Paper::with("a\r\nb\r\nc\r\nd\r\ne\r\n") };
-        assert!(run(&paired, &target).is_err());
-        assert_eq!(target.text(), "");
-        let doubled = Paper { missing: 1, ..Paper::with("a\nb") };
-        assert!(run(&doubled, &target).is_ok());
+    fn a_text_that_arrives_short_is_noticed() {
+        let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        assert!(is_whole(&units("a\r\nb"), 4));
+        assert!(!is_whole(&units("a\r\nb\r\nc\r\n"), 10));
+        assert!(is_whole(&units("a\nb"), 4)); // Counted as "\r\n".
+        assert!(!is_whole(&units("a\nb"), 5));
+    }
+
+    #[test]
+    fn knows_the_assistants_pages() {
+        for address in ["https://claude.ai/new", "chatgpt.com", "https://www.chatgpt.com/c/1?x#y"] {
+            assert!(is_assistant_page(address), "{address}");
+        }
+        for address in ["https://notclaude.ai/", "https://x.com/claude.ai", "file:///C:/a.html", ""]
+        {
+            assert!(!is_assistant_page(address), "{address}");
+        }
     }
 
     #[test]
     fn only_two_windows_side_by_side_will_do() {
         let at = |left, right| Place { left, right };
-        assert_eq!(side_by_side(&[at(0, 500), at(490, 1000)]), Ok((0, 1)));
-        assert_eq!(side_by_side(&[at(500, 1000), at(0, 500)]), Ok((1, 0)));
+        assert_eq!(side_by_side(&[at(0, 500), at(490, 1000)], &[]), Ok((0, 1)));
+        assert_eq!(side_by_side(&[at(500, 1000), at(0, 500)], &[]), Ok((1, 0)));
         for places in [
             &[][..],
             &[at(0, 500)],
@@ -289,7 +309,7 @@ mod tests {
             &[at(0, 500), at(30, 530)],
             &[at(0, 500), at(0, 500)],
         ] {
-            assert!(side_by_side(places).is_err(), "{places:?}");
+            assert!(side_by_side(places, &[]).is_err(), "{places:?}");
         }
     }
 
@@ -297,7 +317,7 @@ mod tests {
     fn stops_between_blocks() {
         let stop = AtomicBool::new(true);
         let target = Paper::default();
-        let said = in_blocks(&Paper::with("a\nb"), &target, Side::Left, &stop, 1);
+        let said = in_blocks(&[97, 10, 98], &target, Side::Left, &stop, 1);
         assert_eq!(said, Err("You stopped this. The left window has the first 0 lines.".into()));
         assert_eq!(target.text(), "");
     }
@@ -314,7 +334,7 @@ mod tests {
         fn any_text_arrives_whole(text in "([a-c🙂త]|\r\n|\n|\r){1,40}", size in 2usize..9) {
             let (source, target) = (Paper::with(&text), Paper::default());
             let stop = AtomicBool::new(false);
-            prop_assert!(in_blocks(&source, &target, Side::Right, &stop, size).is_ok());
+            prop_assert!(in_blocks(&source.text.borrow(), &target, Side::Right, &stop, size).is_ok());
             prop_assert_eq!(target.text(), text);
         }
         #[test]

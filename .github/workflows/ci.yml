@@ -48,7 +48,7 @@ jobs:
       - run: cargo test --locked --workspace
 
   # On its own, because it needs only two small crates.
-  notepad:
+  retype:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -56,11 +56,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-      - name: Type a million lines from one Notepad into another
+      - run: choco install notepadplusplus.install --yes --no-progress
+      - name: Type from Notepad and Chrome into Notepad and Notepad++
         timeout-minutes: 10
         env:
           JARVIS_TEST_LINES: 1000000
-        run: cargo test --locked --release -p jarvis-platform --test notepad -- --ignored --nocapture
+        run: cargo test --locked --release -p jarvis-platform --test retype -- --ignored --nocapture --test-threads=1
 
   installer:
     runs-on: windows-latest

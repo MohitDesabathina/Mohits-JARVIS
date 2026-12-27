@@ -1,5 +1,7 @@
-//! The text areas of the windows on the screen, read and filled with the messages
-//! that Windows defines for them. No clipboard, screenshots or simulated keys.
+//! Reads the text of one window and enters it in another, without the clipboard.
+//!
+//! A text area is read and filled with the messages that Windows defines for it, and a
+//! web page or document is read through UI Automation, as screen readers do.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, TryLockError};
@@ -10,12 +12,15 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETSEL};
 use windows::Win32::UI::WindowsAndMessaging::{
     ES_MULTILINE, ES_PASSWORD, ES_READONLY, EnumChildWindows, GA_ROOT, GWL_STYLE, GetAncestor,
-    GetClassNameW, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, SMTO_NORMAL,
-    SendMessageTimeoutW, WM_GETTEXT, WM_GETTEXTLENGTH, WindowFromPoint,
+    GetClassNameW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, SMTO_NORMAL, SendMessageTimeoutW, WM_GETTEXT, WM_GETTEXTLENGTH,
+    WindowFromPoint,
 };
 use windows::core::BOOL;
 
-use super::{Done, windows};
+use windows::Win32::System::Threading::GetCurrentProcessId;
+
+use super::{Done, document, windows};
 use crate::retype::{self, Page, Place};
 
 /// For one message. Windows waits inside it while the app takes in a whole block.
@@ -24,9 +29,16 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// One at a time, so two requests can't mix their text in one window.
 static BUSY: Mutex<()> = Mutex::new(());
 
+/// Messages of Scintilla, the text area in Notepad++. They pass only numbers.
+const SCI_GETCODEPAGE: u32 = 2137;
+const SCI_GETREADONLY: u32 = 2140;
+const UTF_8: usize = 65001;
+
 struct Pane {
     handle: HWND,
     place: RECT,
+    /// Whether it is Scintilla rather than one of Windows' own.
+    scintilla: bool,
 }
 
 impl Pane {
@@ -70,36 +82,31 @@ impl Page for Pane {
         let copied = self.send(WM_GETTEXT, text.len(), text.as_mut_ptr() as isize)?;
         text.truncate(copied);
         // A text with a zero in it would end early.
-        if copied == 0 && length > 0 || text.contains(&0) {
+        if text.contains(&0) || !retype::is_whole(&text, length) {
             return Err("Windows didn't hand over all of the text.".into());
         }
         Ok(text)
     }
 
     fn append(&self, text: &[u16]) -> Result<(), String> {
-        let text: Vec<u16> = text.iter().copied().chain([0]).collect();
+        let text: Vec<u16> = if self.scintilla {
+            // Scintilla takes this message's text as UTF-8. Windows carries whole units
+            // up to a zero one, so the bytes travel in pairs.
+            let bytes = String::from_utf16(text).map_err(|_| "The text has a broken character.")?;
+            let pair = |two: &[u8]| u16::from_le_bytes([two[0], two.get(1).copied().unwrap_or(0)]);
+            bytes.as_bytes().chunks(2).map(pair).chain([0]).collect()
+        } else {
+            text.iter().copied().chain([0]).collect()
+        };
         let end = i32::MAX as usize; // Past the end means at the end.
         self.send(EM_SETSEL, end, end as isize)?;
         self.send(EM_REPLACESEL, 1, text.as_ptr() as isize).map(drop)
     }
 }
 
-/// Whether any of nine points spread over the place shows this window, so a window
-/// that others hide doesn't count.
-fn in_view(window: HWND, place: RECT) -> bool {
-    let RECT { left, top, right, bottom } = place;
-    (1..=3).any(|column| {
-        (1..=3).any(|row| {
-            let x = left + (right - left) / 4 * column;
-            let y = top + (bottom - top) / 4 * row;
-            // SAFETY: takes no pointers. Where there is no window, the result is null.
-            unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) == window }
-        })
-    })
-}
-
-/// The largest text area that a person can see in a window.
-fn text_area(window: HWND) -> Option<Pane> {
+/// The window's text area, if it is a good part of what the window shows. Search and
+/// address boxes aren't.
+fn text_area(window: &Seen) -> Option<Pane> {
     unsafe extern "system" fn add(handle: HWND, list: LPARAM) -> BOOL {
         // SAFETY: `list` is the vector that `text_area` passed in. It outlives the
         // enumeration, and nothing else uses it meanwhile.
@@ -109,7 +116,9 @@ fn text_area(window: HWND) -> Option<Pane> {
     }
     let mut handles: Vec<HWND> = Vec::new();
     // SAFETY: see `add`. The result is documented as unused.
-    let _ = unsafe { EnumChildWindows(Some(window), Some(add), LPARAM(&raw mut handles as isize)) };
+    let _ = unsafe {
+        EnumChildWindows(Some(window.handle), Some(add), LPARAM(&raw mut handles as isize))
+    };
     let pane = |handle| {
         let mut class = [0u16; 64];
         let mut place = RECT::default();
@@ -122,18 +131,79 @@ fn text_area(window: HWND) -> Option<Pane> {
             let length = usize::try_from(GetClassNameW(handle, &mut class)).unwrap_or(0);
             String::from_utf16_lossy(&class[..length]).to_lowercase()
         };
-        let pane = Pane { handle, place };
-        // Search and address boxes have one line, and aren't places for a text.
-        ((class == "edit" || class.starts_with("richedit"))
-            && pane.has_style(ES_MULTILINE)
-            && in_view(window, place))
-        .then_some(pane)
+        let pane = Pane { handle, place, scintilla: class == "scintilla" };
+        let plain =
+            (class == "edit" || class.starts_with("richedit")) && pane.has_style(ES_MULTILINE);
+        (pane.scintilla || plain).then_some(pane)
     };
-    let area = |pane: &Pane| {
-        let RECT { left, top, right, bottom } = pane.place;
-        i64::from(right - left) * i64::from(bottom - top)
+    let largest = handles.into_iter().filter_map(pane).max_by_key(|pane| area(pane.place))?;
+    (area(largest.place) * 5 >= area(window.place)).then_some(largest)
+}
+
+pub fn area(RECT { left, top, right, bottom }: RECT) -> i64 {
+    i64::from(right - left) * i64::from(bottom - top)
+}
+
+struct Seen {
+    handle: HWND,
+    place: RECT,
+    program: String,
+}
+
+/// The windows that a person sees, without small ones and those that others hide.
+fn in_view() -> Vec<Seen> {
+    let place = |handle| {
+        let mut place = RECT::default();
+        // SAFETY: the pointer is a live local. A closed window makes the calls fail.
+        let found =
+            unsafe { !IsIconic(handle).as_bool() && GetWindowRect(handle, &raw mut place).is_ok() };
+        (found && place.right - place.left >= 200 && place.bottom - place.top >= 150)
+            .then_some(place)
     };
-    handles.into_iter().filter_map(pane).max_by_key(area)
+    let shows = |window: HWND, RECT { left, top, right, bottom }: RECT| {
+        let (mut own, mut others) = (0, 0);
+        for (column, row) in (1..=3).flat_map(|column| (1..=3).map(move |row| (column, row))) {
+            let x = left + (right - left) / 4 * column;
+            let y = top + (bottom - top) / 4 * row;
+            // SAFETY: the pointer is a live local. Where there is no window, `front` is null.
+            let (front, process) = unsafe {
+                let front = GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT);
+                let mut process = 0;
+                GetWindowThreadProcessId(front, Some(&raw mut process));
+                (front, process)
+            };
+            if front == window {
+                own += 1;
+            // SAFETY: takes nothing. JARVIS itself may be in front: it was just asked.
+            } else if process != unsafe { GetCurrentProcessId() } {
+                others += 1;
+            }
+        }
+        own > 0 && own >= others
+    };
+    windows()
+        .into_iter()
+        .filter_map(|window| {
+            let place = place(window.handle)?;
+            let program = window.program;
+            shows(window.handle, place).then_some(Seen { handle: window.handle, place, program })
+        })
+        .collect()
+}
+
+/// The text of a source window, by the most exact way it offers.
+fn text_of(window: &Seen, name: &str) -> Result<Vec<u16>, String> {
+    if let Some(pane) = text_area(window) {
+        if pane.has_style(ES_PASSWORD) && !pane.scintilla {
+            return Err("That is a password box, so I left it alone.".into());
+        }
+        return pane.read();
+    }
+    if ["chatgpt", "claude"].contains(&window.program.as_str()) {
+        return Err("I don't read the ChatGPT and Claude apps.".into());
+    }
+    document::text_of(window.handle)?
+        .ok_or_else(|| format!("I can't read the text of the {name} window yet."))
 }
 
 pub fn retype(from: Side, stop: &AtomicBool) -> Done {
@@ -142,26 +212,36 @@ pub fn retype(from: Side, stop: &AtomicBool) -> Done {
         Err(TryLockError::Poisoned(guard)) => guard.into_inner(),
         Err(TryLockError::WouldBlock) => return Err("I'm already typing out a text.".into()),
     };
-    // SAFETY: takes no pointers.
-    let shown = |handle| !unsafe { IsIconic(handle) }.as_bool();
-    let panes: Vec<_> = windows()
-        .into_iter()
-        .filter(|window| shown(window.handle))
-        .filter_map(|window| text_area(window.handle))
-        .collect();
-    let places: Vec<_> =
-        panes.iter().map(|pane| Place { left: pane.place.left, right: pane.place.right }).collect();
-    let (left, right) = retype::side_by_side(&places)?;
-    let (left, right) = (&panes[left], &panes[right]);
+    let windows = in_view();
+    let place = |window: &Seen| Place { left: window.place.left, right: window.place.right };
+    let places: Vec<_> = windows.iter().map(place).collect();
+    let names: Vec<_> = windows.iter().map(|window| window.program.clone()).collect();
+    let (left, right) = retype::side_by_side(&places, &names)?;
     let (source, target) = match from {
-        Side::Left => (left, right),
-        Side::Right => (right, left),
+        Side::Left => (&windows[left], &windows[right]),
+        Side::Right => (&windows[right], &windows[left]),
     };
-    if source.has_style(ES_PASSWORD) || target.has_style(ES_PASSWORD) {
-        return Err("One of those is a password box, so I left both alone.".into());
+    let to = from.other();
+    let Some(target) = text_area(target) else {
+        let to = to.name();
+        return Err(format!(
+            "I can type into Notepad and Notepad++, and the {to} window isn't one."
+        ));
+    };
+    let read_only = if target.scintilla {
+        if target.send(SCI_GETCODEPAGE, 0, 0)? != UTF_8 {
+            return Err(
+                "Set the Notepad++ file to UTF-8 in its Encoding menu, then ask again.".into()
+            );
+        }
+        target.send(SCI_GETREADONLY, 0, 0)? != 0
+    } else {
+        target.has_style(ES_READONLY) || target.has_style(ES_PASSWORD)
+    };
+    if read_only {
+        return Err(format!("The {} window doesn't allow typing.", to.name()));
     }
-    if target.has_style(ES_READONLY) {
-        return Err(format!("The {} window doesn't allow typing.", from.other().name()));
-    }
-    retype::retype(source, target, from.other(), stop)
+    retype::check_empty(&target, to)?;
+    let text = text_of(source, from.name())?;
+    retype::enter(&text, &target, to, stop)
 }
