@@ -601,7 +601,7 @@ impl Writer {
                         _ => match (known(&line[index - 1]), known(word)) {
                             (Some(space), Some(_)) => (wide / space - 0.25).round().max(0.0),
                             (Some(space), None) | (None, Some(space)) if wide < space * 0.45 => 0.0,
-                            (None, None) if gap < 0.1 => 0.0,
+                            (None, None) if gap < 0.25 => 0.0,
                             _ if gap < 2.0 => 1.0,
                             _ => gap.round(),
                         },
