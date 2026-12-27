@@ -36,6 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, GUID, HSTRING, PCWSTR, PWSTR, w};
 
 mod document;
+mod letters;
 mod panes;
 mod screen;
 

@@ -40,7 +40,6 @@ const READING: Duration = Duration::from_secs(30);
 const READERS: usize = 3;
 /// Pages that wait to be read or typed. More would only fill the memory.
 const WAITING: usize = 12;
-const LARGER: usize = 2;
 const BORDER: usize = 24;
 const WHEEL_STEP: i32 = 120;
 
@@ -258,7 +257,11 @@ static OCRT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::ne
 static OCRN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 impl View for Watched {
     fn look(&mut self) -> Result<Picture, String> {
-        let t = Instant::now(); let r = self.camera.shoot(); LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); LOOKT.fetch_add(t.elapsed().as_micros() as usize, std::sync::atomic::Ordering::Relaxed); r
+        let t = Instant::now();
+        let r = self.camera.shoot();
+        LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LOOKT.fetch_add(t.elapsed().as_micros() as usize, std::sync::atomic::Ordering::Relaxed);
+        r
     }
     fn turn(&mut self, steps: i32) -> Result<(), String> {
         self.wheel.turn(steps)
@@ -276,7 +279,7 @@ impl View for Watched {
 
 type Read = Result<Vec<Word>, String>;
 
-fn recognise(engine: &OcrEngine, strip: &Strip) -> windows::core::Result<Vec<Word>> {
+fn recognise(engine: &OcrEngine, strip: &Strip, LARGER: usize) -> windows::core::Result<Vec<Word>> {
     let large = strip.picture.enlarged(LARGER, BORDER);
     let writer = DataWriter::new()?;
     writer.WriteBytes(&large.pixels)?;
@@ -321,7 +324,20 @@ fn read_strips(strips: &Mutex<Receiver<(Strip, SyncSender<Read>)>>) {
             let next = strips.lock().unwrap_or_else(PoisonError::into_inner).recv();
             let Ok((strip, answer)) = next else { break };
             let read = match &engine {
-                Ok(engine) => { let t = Instant::now(); let r = recognise(engine, &strip).map_err(told); dump(&strip, &r); OCRN.fetch_add(1, std::sync::atomic::Ordering::Relaxed); OCRT.fetch_add(t.elapsed().as_micros() as usize, std::sync::atomic::Ordering::Relaxed); r }
+                Ok(engine) => {
+                    let t = Instant::now();
+                    let r = recognise(engine, &strip, 2).map_err(told);
+                    dump(&strip, &r, 2);
+                    for x in [3, 4] {
+                        dump(&strip, &recognise(engine, &strip, x).map_err(told), x)
+                    }
+                    OCRN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    OCRT.fetch_add(
+                        t.elapsed().as_micros() as usize,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    r
+                }
                 Err(_) => Err("Windows' text recognition isn't installed. Add it in Settings, \
                                under Language & region."
                     .into()),
@@ -422,20 +438,38 @@ fn scroll_through<P: Page>(window: HWND, desk: &mut Desk<'_, P>) -> Result<End, 
     end.map_err(|why| if in_desk { Trouble::Desk(why) } else { Trouble::Window(why) })
 }
 
-fn dump(strip: &Strip, words: &Read) {
+fn dump(strip: &Strip, words: &Read, scale: usize) {
     use std::io::Write as _;
     static RUN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let Ok(folder) = std::env::var("JARVIS_DUMP") else { return };
-    let _ = RUN;
+    RUN.get_or_init(|| {
+        let _ = std::fs::create_dir_all(&folder);
+        let mut out = std::fs::File::create(format!("{folder}/fonts.bin")).expect("f");
+        let sheet = super::letters::Sheet::new().expect("sheet");
+        let texts: Vec<String> = (33u8..127).map(|c| char::from(c).to_string()).collect();
+        for font in [
+            "Consolas", "Courier New", "Lucida Console", "Cascadia Mono", "Segoe UI", "Calibri",
+            "Arial", "Times New Roman", "Verdana", "Tahoma", "Cambria",
+        ] {
+            for size in 12..=17 {
+                for (text, p) in texts.iter().zip(sheet.draw(font, size, &texts)) {
+                    write!(out, "{font}\t{size}\t{text}\n").expect("w");
+                    out.write_all(&p.pixels).expect("w");
+                }
+            }
+        }
+        String::new()
+    });
     let folder = format!("{folder}/{}", std::env::var("JARVIS_RUN").unwrap_or_default());
     let _ = std::fs::create_dir_all(&folder);
     let name = format!("{folder}/{:07}", strip.down);
     let mut file = std::fs::File::create(format!("{name}.pgm")).expect("file");
-    write!(file, "P5\n# {}\n{} {}\n255\n", strip.left, strip.picture.width, strip.picture.height).expect("w");
+    write!(file, "P5\n# {}\n{} {}\n255\n", strip.left, strip.picture.width, strip.picture.height)
+        .expect("w");
     file.write_all(&strip.picture.pixels).expect("w");
     let mut text = String::new();
     for w in words.as_ref().map_or(&[][..], |w| &w[..]) {
         text += &format!("{}\t{}\t{}\t{}\t{}\n", w.left, w.top, w.right, w.bottom, w.text);
     }
-    std::fs::write(format!("{name}.tsv"), text).expect("w");
+    std::fs::write(format!("{name}.{scale}.tsv"), text).expect("w");
 }
