@@ -39,18 +39,18 @@ static OURS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 struct App {
     process: Child,
     window: HWND,
-    /// Whether to empty it first, so Windows 11 doesn't bring its text back next time.
-    scratch: bool,
+    /// A new Notepad's text area, which was empty. It is emptied again before the end, so
+    /// Windows 11 doesn't bring the text back next time.
+    scratch: Option<HWND>,
 }
 impl Drop for App {
     fn drop(&mut self) {
         // The Notepad of Windows 11 runs in another process than the one started here, so
         // its window is asked to close.
         if class_of(self.window) == "notepad" {
-            let area = text_areas(self.window).into_iter().next().filter(|_| self.scratch);
             // SAFETY: the text is a constant. A closed window makes the calls fail.
             unsafe {
-                if let Some(area) = area {
+                if let Some(area) = self.scratch {
                     SendMessageW(area, WM_SETTEXT, None, Some(LPARAM(w!("").0 as isize)));
                 }
                 let _ = PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -91,16 +91,15 @@ fn class_of(window: HWND) -> String {
     String::from_utf16_lossy(&class[..length as usize]).to_lowercase()
 }
 
-/// The visible text areas at any depth: Windows 11 puts Notepad's inside another window.
+/// The text areas at any depth: Windows 11 puts Notepad's inside another window, and those
+/// of other tabs are hidden.
 fn text_areas(window: HWND) -> Vec<HWND> {
     let mut handles: Vec<HWND> = Vec::new();
     // SAFETY: see `add`. The result is documented as unused.
     let _ = unsafe { EnumChildWindows(Some(window), Some(add), LPARAM(&raw mut handles as isize)) };
     handles.retain(|handle| {
         let class = class_of(*handle);
-        let is_text = class == "edit" || class == "scintilla" || class.starts_with("richedit");
-        // SAFETY: takes no pointers.
-        is_text && unsafe { IsWindowVisible(*handle) }.as_bool()
+        class == "edit" || class == "scintilla" || class.starts_with("richedit")
     });
     handles
 }
@@ -146,13 +145,30 @@ fn open(program: &str, arguments: &[&str], title: &str, left: i32) -> App {
     if program == NOTEPAD {
         OURS.lock().expect("the list").push(window.0 as isize);
     }
+    let scratch = (program == NOTEPAD && arguments.is_empty()).then(|| only_empty_area(window));
     // SAFETY: takes no pointers.
     unsafe {
         let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
         SetWindowPos(window, None, left, 0, 500, 600, SWP_NOZORDER).expect("moved");
     }
     thread::sleep(Duration::from_millis(500));
-    App { process, window, scratch: program == NOTEPAD && arguments.is_empty() }
+    App { process, window, scratch }
+}
+
+/// Windows 11 may bring back somebody's tabs in a new Notepad. Then this stops before the
+/// test changes anything.
+fn only_empty_area(window: HWND) -> HWND {
+    let started = Instant::now();
+    while text_areas(window).is_empty() && started.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    thread::sleep(Duration::from_secs(1)); // Until other tabs would be there too.
+    let areas = text_areas(window);
+    assert_eq!(areas.len(), 1, "the new Notepad should have one tab");
+    // SAFETY: takes no pointers.
+    let length = unsafe { SendMessageW(areas[0], WM_GETTEXTLENGTH, None, None) }.0;
+    assert_eq!(length, 0, "the new Notepad has text already");
+    areas[0]
 }
 
 fn empty_notepad(left: i32) -> App {
@@ -161,8 +177,9 @@ fn empty_notepad(left: i32) -> App {
 
 /// What the app's text area holds, with plain newlines.
 fn typed(app: &App) -> String {
-    let areas = text_areas(app.window);
-    let area = *areas.first().expect("a text area");
+    // SAFETY: takes no pointers.
+    let visible = |area: &HWND| unsafe { IsWindowVisible(*area) }.as_bool();
+    let area = text_areas(app.window).into_iter().find(visible).expect("a text area");
     // SAFETY: the buffer outlives the calls.
     unsafe {
         let length = SendMessageW(area, WM_GETTEXTLENGTH, None, None).0 as usize;
