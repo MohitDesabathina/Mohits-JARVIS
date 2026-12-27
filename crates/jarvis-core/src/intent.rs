@@ -351,6 +351,15 @@ fn holds_a_time(text: &str) -> bool {
     (0..words.len()).any(has_time)
 }
 
+/// Whether "at 6 pm" was the second of two, as in "9 am and" or "at 5, or".
+fn ends_with_another(text: &str) -> bool {
+    let text = text.trim().to_ascii_lowercase();
+    let has_number = text
+        .split([' ', ',', ':'])
+        .any(|word| word.starts_with(|c: char| c.is_ascii_digit()) || small_number(word).is_some());
+    has_number && [",", " and", " or", " then"].iter().any(|end| text.ends_with(end))
+}
+
 /// Such as "10 minutes before the show".
 fn holds_a_gap(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
@@ -427,6 +436,9 @@ fn reminder(text: &str, now: &Zoned) -> Option<Intent> {
 
 fn parse_reminder(rest: &str, now: &Zoned) -> Option<Intent> {
     let build = |what: &str, when: &str| {
+        if ends_with_another(what) {
+            return None;
+        }
         let text = strip(what, &["to ", "that "]).unwrap_or(what.trim());
         let at = moment(&when.trim().to_ascii_lowercase(), what, now)?;
         (!text.is_empty()).then(|| Intent::Remind { text: text.into(), at })
@@ -516,6 +528,8 @@ pub fn parse(text: &str, now: &Zoned) -> Intent {
     let tidy = text.replace('\u{2019}', "'");
     let full = without_name(&tidy);
     let short = without_manners(&tidy);
+    let refusal = strip(short, &["do not ", "dont "]).map(|rest| format!("don't {rest}"));
+    let short = refusal.as_deref().unwrap_or(short);
     let lower = short.to_ascii_lowercase();
     let asks = full.trim_end().ends_with('?') && short.len() + 1 >= full.trim_end().len();
     match fixed_reply(&lower.replace(',', ""), now) {
@@ -543,11 +557,14 @@ pub fn parse(text: &str, now: &Zoned) -> Intent {
         return intent;
     }
     // Commands are short, and the limit keeps "don't don't don't ..." from nesting deeply.
-    let refused = strip(short, &["don't ", "dont ", "do not ", "never "])
-        .filter(|rest| rest.len() < 200)
-        .is_some_and(
-        |rest| matches!(parse(rest, now), Intent::Act(action) if !matches!(action, Action::Search(_))),
-    );
+    let refused =
+        strip(short, &["don't ", "never "]).filter(|rest| rest.len() < 200).is_some_and(|rest| {
+            match parse(rest, now) {
+                Intent::Act(Action::Search(_)) => search(rest).is_some(),
+                Intent::Act(_) | Intent::Remind { .. } => true,
+                _ => false,
+            }
+        });
     if refused || crate::indic::is_refusal(&tidy) {
         return Intent::No;
     }
@@ -641,6 +658,9 @@ mod tests {
             ("don't close Chrome", Intent::No),
             ("Please do not close Chrome.", Intent::No),
             ("search mat karo", Intent::No),
+            ("do not remind me at 6 pm to call Sam", Intent::No),
+            ("do not search for cats", Intent::No),
+            ("do not disturb", Intent::Unknown("do not disturb".into())),
             ("Yes, do it.", Intent::Yes),
             ("don't forget that I like tea", Intent::Remember("I like tea".into())),
             ("don't know what to do", Intent::Unknown("don't know what to do".into())),
@@ -699,6 +719,7 @@ mod tests {
             ),
             ("remind me to call Sam at 18:15", "call Sam", "2026-12-27T18:15"),
             ("don't forget to call mom at 9 pm", "call mom", "2026-12-27T21:00"),
+            ("do not forget to call mom at 9 pm", "call mom", "2026-12-27T21:00"),
             ("remind me at 6 pm to look at 20 photos", "look at 20 photos", "2026-12-27T18:00"),
             (
                 "remind me in 5 minutes to take medicine 30 minutes before food",
@@ -734,6 +755,9 @@ mod tests {
             "remind me to call Sam today at 5pm", "remind me 10 minutes before the show at 6 pm",
             "remind me to call Sam at 5 pm and at 9 pm",
             "remind me to call Sam at 18:30 and at 9 pm",
+            "remind me to take medicine 9 am and at 9 pm", "remind me to eat at 5 or at 6 pm",
+            "remind me to eat at 5, at 6 pm", "remind me to eat at 5 then at 6 pm",
+            "remind me to eat at 5 o'clock and at 6 pm",
             "remind me to call Sam at noon and at 8 pm", "remind me to call Sam at 5 and at 6 pm",
             "remind me to call Sam at 7 pm, at 9 pm", "remind me to eat in an hour and at 9 pm",
             "remind me to eat in 10 minutes and in 20 minutes",

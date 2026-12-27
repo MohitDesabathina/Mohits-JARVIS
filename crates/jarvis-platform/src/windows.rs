@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, GUID, HSTRING, PCWSTR, PWSTR, w};
 
-use crate::names::{Match, closest, owns_window, pick, site};
+use crate::names::{Target, owns_window, target};
 
 const OPEN_WAIT: Duration = Duration::from_secs(6);
 const CLOSE_WAIT: Duration = Duration::from_secs(4);
@@ -92,8 +92,11 @@ pub fn app_called(name: &str) -> Option<String> {
     }
     let _com = Com::start().ok()?;
     let names: Vec<_> = installed_apps().ok()?.into_iter().map(|app| app.name).collect();
-    let app = closest(name, &names).map(|index| names[index].clone());
-    app.or_else(|| site(name).map(|(site, _)| site.into()))
+    match target(name, &names) {
+        Target::App(index) => Some(names[index].clone()),
+        Target::Site(site, _) => Some(site.into()),
+        Target::Several(_) | Target::None => None,
+    }
 }
 
 /// Only the query goes in the address, with everything but letters and digits escaped.
@@ -118,7 +121,8 @@ fn ask(assistant: Assistant, question: &str) -> Done {
         Assistant::ChatGpt => "https://chatgpt.com/",
         Assistant::Claude => "https://claude.ai/new",
     };
-    let place = if app_called(app).as_deref() == Some(app) {
+    let is_installed = installed_apps().is_ok_and(|apps| apps.iter().any(|each| each.name == app));
+    let place = if is_installed {
         open(app)?;
         app.to_string()
     } else {
@@ -239,16 +243,14 @@ fn open(name: &str) -> Done {
     }
     let apps = installed_apps().map_err(told)?;
     let names: Vec<_> = apps.iter().map(|app| app.name.clone()).collect();
-    let app = match pick(name, &names) {
-        Match::One(index) => &apps[index],
-        Match::None => {
-            let Some((site, address)) = site(name) else {
-                return Err(format!("I can't find an app called \"{name}\"."));
-            };
+    let app = match target(name, &names) {
+        Target::App(index) => &apps[index],
+        Target::Site(site, address) => {
             launch(address)?;
             return Ok(format!("I opened {site} in your browser."));
         }
-        Match::Several(found) => {
+        Target::None => return Err(format!("I can't find an app called \"{name}\".")),
+        Target::Several(found) => {
             let list: Vec<_> = found.iter().take(6).map(|i| names[*i].as_str()).collect();
             return Err(format!("Which one do you mean: {}?", list.join(", ")));
         }
