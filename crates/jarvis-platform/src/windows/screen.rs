@@ -363,27 +363,33 @@ pub fn type_what_shows<P: Page>(
     let read = scroll_through(window, &mut desk);
     // What was already seen is typed even if the scrolling ended early.
     let typed = desk.type_until(0);
-    if let Err(why) = read.and(typed) {
+    if let Err(why) = read.clone().and(typed) {
         let so_far = desk.typist.so_far();
         return Err(format!("{why} The {} window has {so_far}.", from.other().name()));
     }
     let count = desk.typist.finish()?;
+    let still = if read == Ok(false) {
+        " It didn't scroll, so its title and menus may be there too."
+    } else {
+        ""
+    };
     Ok(format!(
         "I read {count} from the picture of the {} window and typed them into the {} one. Reading \
-         a picture can mistake a letter, so check what matters.",
+         a picture can mistake a letter, so check what matters.{still}",
         from.name(),
         from.other().name()
     ))
 }
 
-fn scroll_through<P: Page>(window: HWND, desk: &mut Desk<'_, P>) -> Result<(), String> {
+/// Whether the window scrolled. If not, it was read whole.
+fn scroll_through<P: Page>(window: HWND, desk: &mut Desk<'_, P>) -> Result<bool, String> {
     let wheel = Wheel::over(window)?;
     let camera = Camera::new(window)?;
     let mut now = camera.shoot()?;
     // The first turn is one step, to learn where the text is and how far a step goes.
     wheel.turn(1)?;
     let Some(next) = camera.after(&now, now.whole())? else {
-        return desk.take(Strip { picture: now, down: 0 }); // All of it is in view.
+        return desk.take(Strip { picture: now, down: 0 }).map(|()| false);
     };
     let Some(area) = scrolled_area(&now, &next) else {
         return Err("I can't tell where the text in that window is.".into());
@@ -414,7 +420,7 @@ fn scroll_through<P: Page>(window: HWND, desk: &mut Desk<'_, P>) -> Result<(), S
             after = camera.after(&now, area)?;
         }
         let Some(mut next) = after else {
-            return desk.take(strip(&now, first, height, down + first)); // The end.
+            return desk.take(strip(&now, first, height, down + first)).map(|()| true);
         };
         let mut next_rows = Rows::of(&next, area);
         let mut by = rows.moved_up(&next_rows, Some(turned as usize * step));

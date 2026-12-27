@@ -10,7 +10,7 @@ fn words(text: &str) -> Vec<String> {
 }
 
 #[derive(Debug, PartialEq)]
-pub enum Match {
+enum Match {
     One(usize),
     /// Too many to choose from safely.
     Several(Vec<usize>),
@@ -122,7 +122,7 @@ fn full_name(spoken: &str) -> String {
 }
 
 /// Well-known sites that people open by name, for when no app has it.
-pub fn site(name: &str) -> Option<(&'static str, &'static str)> {
+fn site(name: &str) -> Option<(&'static str, &'static str)> {
     let sites = [
         ("YouTube", "https://www.youtube.com/"),
         ("Gmail", "https://mail.google.com/"),
@@ -143,8 +143,32 @@ pub fn site(name: &str) -> Option<(&'static str, &'static str)> {
     sites.into_iter().find(|(site, _)| site.to_lowercase() == name)
 }
 
+/// What to open. An app's own name comes first, then a site's, then a part of a name,
+/// so "Google Maps" isn't Windows' Maps, and "YouTube" isn't YouTube Music.
+pub enum Target {
+    App(usize),
+    Site(&'static str, &'static str),
+    Several(Vec<usize>),
+    None,
+}
+
+pub fn target(wanted: &str, names: &[String]) -> Target {
+    let wanted = full_name(wanted);
+    if let Some(index) = names.iter().position(|name| words(name) == words(&wanted)) {
+        return Target::App(index);
+    }
+    if let Some((name, address)) = site(&wanted) {
+        return Target::Site(name, address);
+    }
+    match pick(&wanted, names) {
+        Match::One(index) => Target::App(index),
+        Match::Several(found) => Target::Several(found),
+        Match::None => closest(&wanted, names).map_or(Target::None, Target::App),
+    }
+}
+
 /// The name that a spoken or misspelled one most likely means, if only one does.
-pub fn closest(wanted: &str, names: &[String]) -> Option<usize> {
+fn closest(wanted: &str, names: &[String]) -> Option<usize> {
     let wanted = full_name(wanted);
     let wanted = wanted.as_str();
     match pick(wanted, names) {
@@ -190,7 +214,7 @@ fn spoken_words(text: &str) -> Vec<String> {
 }
 
 /// An app's own name wins. Otherwise every word asked for must appear in the name.
-pub fn pick(wanted: &str, names: &[String]) -> Match {
+fn pick(wanted: &str, names: &[String]) -> Match {
     let wanted = words(wanted);
     if wanted.is_empty() {
         return Match::None;
@@ -331,6 +355,13 @@ mod tests {
         assert_eq!(find("यूट्यूब"), Some("YouTube"));
         assert_eq!(find("వాట్సాప్"), Some("WhatsApp"));
         assert_eq!(find("tube"), None);
+        let names = ["Maps", "YouTube Music", "Google Chrome", "Google Docs", "ChatGPT"];
+        let names = names.map(String::from);
+        for wanted in ["google", "Google Maps", "youtube", "claude"] {
+            assert!(matches!(target(wanted, &names), Target::Site(..)), "{wanted}");
+        }
+        assert!(matches!(target("ChatGPT", &names), Target::App(4)));
+        assert!(matches!(target("chrome", &names), Target::App(2)));
         assert_eq!(closest("ज़ूम", &["Zoom Workplace".into(), "Word".into()]), Some(0));
     }
 

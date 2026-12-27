@@ -228,19 +228,19 @@ fn from_a_picture(style: &str, delay_ms: usize) {
         <style>body{{margin:0;overflow:hidden}}</style><canvas id=c></canvas><script>
         const lines = {text:?}.split('\\n'), canvas = document.getElementById('c');
         const pen = canvas.getContext('2d', {{alpha: false}}), pitch = 19;
-        let top = 0;
+        let first = 0;
         const draw = () => {{
           canvas.width = innerWidth; canvas.height = innerHeight;
           pen.fillStyle = '#fff'; pen.fillRect(0, 0, innerWidth, innerHeight);
           pen.fillStyle = '#000'; pen.font = '{style}'; pen.textBaseline = 'top';
           for (let i = 0; i * pitch < innerHeight; i++)
-            pen.fillText(lines[top + i] ?? '', 6, i * pitch + 2);
+            pen.fillText(lines[first + i] ?? '', 6, i * pitch + 2);
         }};
         onresize = draw; draw();
         onwheel = event => {{
           const last = Math.max(0, lines.length - Math.floor(innerHeight / pitch));
-          const to = Math.min(last, Math.max(0, top + 3 * Math.sign(event.deltaY)));
-          top = to; setTimeout(draw, {delay_ms});
+          const to = Math.min(last, Math.max(0, first + 3 * Math.sign(event.deltaY)));
+          first = to; setTimeout(draw, {delay_ms});
         }};</script>"
     );
     fs::write(&page, html).expect("a file");
