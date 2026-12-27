@@ -278,3 +278,15 @@ fn from_a_picture_to_notepad() {
 fn from_a_slow_picture_to_notepad() {
     from_a_picture("14px Segoe UI", 80);
 }
+
+#[test]
+#[ignore = "opens and ends apps"]
+fn from_a_picture_in_calibri() {
+    from_a_picture("15px Calibri", 0);
+}
+
+#[test]
+#[ignore = "opens and ends apps"]
+fn from_a_picture_in_courier() {
+    from_a_picture("13px Courier New", 0);
+}
