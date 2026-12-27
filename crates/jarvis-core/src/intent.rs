@@ -490,7 +490,7 @@ pub fn parse(text: &str, now: &Zoned) -> Intent {
     if let Some(intent) = reminder(short, now) {
         return intent;
     }
-    if !asks && let Some(from) = crate::retype::parse(short) {
+    if let Some(from) = crate::retype::parse(short) {
         return Intent::Act(Action::Retype(from));
     }
     if let Some(action) = ask(short) {
@@ -571,7 +571,7 @@ mod tests {
             ("search the web for Chrome 143 notes", search("Chrome 143 notes")),
             ("Chrome kholo", open("chrome")),
             (
-                "Jarvis, please type the text from the right window into the left one.",
+                "Type the text from the right window into the left one?",
                 Intent::Act(Action::Retype(Side::Right)),
             ),
         ] {
@@ -584,8 +584,7 @@ mod tests {
         for text in [
             "how do I turn the volume up on a Mac?", "why does my program close itself?",
             "close enough?", "open source vs closed source?", "use local variables in bash?",
-            "remember the Titans plot?", "what is 9/11?",
-            "copy the left window to the right window?", "remind me how photosynthesis works?",
+            "remember the Titans plot?", "what is 9/11?", "remind me how photosynthesis works?",
         ] {
             assert_eq!(parse(text, &now()), search(text.trim_end_matches('?')), "{text}");
         }

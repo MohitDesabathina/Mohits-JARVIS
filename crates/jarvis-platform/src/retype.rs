@@ -116,8 +116,9 @@ fn in_blocks(
         return Err(format!("The {from} window's text is too long. I can type up to {most}."));
     }
     let text = source.read()?;
-    // The reported length may count two units for each line ending, but no more.
-    if text.len() + finished_lines(&text) < length {
+    // The reported length may count two units for a line ending that is only one.
+    let pairs = text.windows(2).filter(|two| **two == [RETURN, NEWLINE]).count();
+    if text.len() + finished_lines(&text) - pairs < length {
         return Err(format!("Windows didn't hand over all of the {from} window's text."));
     }
     if text.is_empty() {
@@ -268,6 +269,9 @@ mod tests {
         let source = Paper { missing: 2, ..Paper::with("a\nb") };
         let target = Paper::default();
         assert!(run(&source, &target).expect_err("short").contains("didn't hand over all"));
+        assert_eq!(target.text(), "");
+        let paired = Paper { missing: 5, ..Paper::with("a\r\nb\r\nc\r\nd\r\ne\r\n") };
+        assert!(run(&paired, &target).is_err());
         assert_eq!(target.text(), "");
         let doubled = Paper { missing: 1, ..Paper::with("a\nb") };
         assert!(run(&doubled, &target).is_ok());
