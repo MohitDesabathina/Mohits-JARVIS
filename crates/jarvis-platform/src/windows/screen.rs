@@ -423,10 +423,11 @@ impl<P: Page> Desk<'_, P> {
         let handed = self.readers.send((strip.clone(), answer)).is_ok()
             && self.corrector.as_ref().is_some_and(|next| next.send((strip, read)).is_ok());
         if !handed {
-            // The corrector may have said why it stopped.
-            self.coming += 1;
+            // The corrector may have said why it stopped. Without more strips it ends.
+            self.corrector = None;
             self.type_until(0)?;
-            return Err("Windows' text recognition didn't start.".into());
+            let why = self.texts.recv_timeout(READING).ok().and_then(Result::err);
+            return Err(why.unwrap_or("Windows' text recognition didn't start.".into()));
         }
         self.coming += 1;
         Ok(())

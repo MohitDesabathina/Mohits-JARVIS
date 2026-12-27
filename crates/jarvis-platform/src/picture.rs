@@ -159,6 +159,14 @@ fn changed_areas(before: &Picture, after: &Picture) -> Vec<Area> {
     areas
 }
 
+/// Whether all that changed is one small place, such as a turning wheel. Text that moves
+/// changes over more of its height or width, also where its lines look alike.
+fn is_one_spot(changed: &[Area], text: Area) -> bool {
+    let Some(all) = changed.iter().copied().reduce(Area::and) else { return false };
+    (all.right - all.left) * 4 < text.right - text.left
+        && (all.bottom - all.top) * 4 < text.bottom - text.top
+}
+
 /// Everything that moved up by the same number of rows as the largest part that moved,
 /// and that number. Columns and headings stand apart from the rest of a text, and a
 /// scroll bar or a clock doesn't move with it.
@@ -174,6 +182,9 @@ pub fn scrolled(
         Some(known) => known,
         None => *areas.first().filter(|a| a.bottom - a.top >= 40 && a.right - a.left >= 40)?,
     };
+    if known.is_some() && is_one_spot(&areas, whole) {
+        return Some((whole, 0));
+    }
     let by = moved_up(before, after, whole, expected)?;
     let with = |area: &&Area| {
         // What only came into view, or went out of it at the top, moved with it too.
@@ -337,6 +348,8 @@ const RESTLESS: Duration = Duration::from_secs(2);
 /// About 2 million lines.
 const PAGES: usize = 60_000;
 const BLANK_PAGES: usize = 50;
+/// How often one turn may be answered only after that was given up.
+const LATE: usize = 3;
 
 struct Reader<'a, V> {
     view: &'a mut V,
@@ -401,17 +414,13 @@ impl<V: View> Reader<'_, V> {
     fn stays_after_return(&mut self, now: &Picture, area: Area) -> Result<bool, String> {
         self.view.turn(1)?;
         let asked = self.view.now();
-        let mut returned = false;
+        // On its way back the text may look like some other part, so only the last look counts.
+        let mut last = None;
         while self.view.now() - asked <= PATIENCE {
             self.view.wait(LOOK);
-            let again = self.view.look()?;
-            match scrolled(now, &again, Some(area), Some(0)) {
-                Some((_, 0)) => returned = true,
-                Some(_) => return Ok(false),
-                None => returned = false,
-            }
+            last = scrolled(now, &self.view.look()?, Some(area), Some(0));
         }
-        if returned { Ok(true) } else { Err("That window stopped answering.".into()) }
+        last.map(|(_, by)| by == 0).ok_or_else(|| "That window stopped answering.".into())
     }
 
     /// Tells the end of the text from a window that stopped answering: at the end, it
@@ -469,6 +478,7 @@ pub fn read(
         let steps = ((area.bottom - area.top) * 3 / 4 / step).clamp(1, 40) as i32;
         let mut turned = steps;
         let mut blank = 0;
+        let mut late = 0;
         reader.view.turn(turned)?;
         let mut asked = reader.view.now();
         (next, by) = loop {
@@ -489,6 +499,10 @@ pub fn read(
                         take(strip(&now, area, first, area.bottom, down))?;
                     }
                     return Ok(End::Scrolled);
+                }
+                late += 1;
+                if late > LATE {
+                    return Err("That window stopped answering.".into());
                 }
                 continue; // It answered late, and has moved.
             };
@@ -527,6 +541,10 @@ pub fn read(
             now = next;
             if reader.view.now() - asked > PATIENCE {
                 if !reader.scrolls_back(&now, area)? {
+                    late += 1;
+                    if late > LATE {
+                        return Err("That window stopped answering.".into());
+                    }
                     asked = reader.view.now();
                     continue; // It answered late, and has moved.
                 }
@@ -962,6 +980,29 @@ mod tests {
             });
             // Lines that are all the same can't be told apart, and that is said.
             assert!(end.is_err() || rows + 60 > fake.page.height, "{kind}: {end:?} {rows}");
+        }
+    }
+
+    #[test]
+    fn a_text_that_ends_like_it_goes_on_is_read_once() {
+        for repeated in [0, 5, 6] {
+            let mut lines = text(9, 60);
+            for (i, line) in lines.iter_mut().enumerate() {
+                line.resize(50, false);
+                (30..50).for_each(|x| line[x] = (i * 7 + x * x + i * i * x) % 5 > 1);
+            }
+            for i in 0..repeated {
+                lines[60 - repeated + i] = lines[60 - 276 / PITCH + i - 1].clone();
+            }
+            let mut fake = Fake::of(&lines);
+            fake.spinner = Some(120);
+            let mut rows = 0;
+            let end = read(&mut fake, |strip| {
+                rows += strip.picture.height;
+                if rows < 3_000 { Ok(()) } else { Err("endless".into()) }
+            });
+            assert_eq!(end, Ok(End::Scrolled), "{repeated}");
+            assert!(rows.abs_diff(fake.page.height) < 60, "{repeated}: {rows}");
         }
     }
 

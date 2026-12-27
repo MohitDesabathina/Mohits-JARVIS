@@ -7,7 +7,7 @@
 //! words stay as they are.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -276,7 +276,8 @@ pub struct Letters<F> {
     /// Marks since the last look at how well the font fits, and those that fit.
     fitting: (usize, usize),
     seen: Vec<Seen>,
-    widths: HashMap<char, (f32, f32)>,
+    /// In a fixed order, so that their sum is always the same.
+    widths: BTreeMap<char, (f32, f32)>,
 }
 
 const SHIFTS: usize = 4;
@@ -521,6 +522,18 @@ fn are_not_level(line: &Line) -> bool {
     line.words.windows(2).any(|two| two[1].0.left < two[0].0.right - 2.0)
 }
 
+/// Whether letters that touch reach from one word into the next. A line under both words
+/// is as long as they are, and tells nothing.
+fn letters_reach(marks: &[Mark], one: &Word, two: &Word, by: f32) -> bool {
+    marks.iter().any(|mark| {
+        let covers = mark.left < one.left + 2.0 && mark.right > two.right - 2.0;
+        !covers && mark.left < one.right - by && mark.right > two.left + by
+    })
+}
+
+/// How far apart boxes of two parts of one word may be.
+const SPLIT: f32 = 5.0;
+
 /// Gives each mark to one word at most. Recognition may split a word inside letters that
 /// touch, and the two parts are then one word again.
 fn share_marks(line: &mut Line) {
@@ -531,9 +544,14 @@ fn share_marks(line: &mut Line) {
     let mut words: Vec<(Word, Range<usize>)> = Vec::new();
     for (word, mut range) in line.words.drain(..) {
         if let Some((before, marks)) = words.last_mut() {
-            let shared = |mark: &Mark| mark.left < before.right && mark.right > word.left;
-            // Two words that a line under them holds together have a space between them.
-            if word.left - before.right < 2.5 && line.marks.iter().any(shared) {
+            let near = word.left - before.right;
+            let tall = (line.bottom - line.top) * 3.0;
+            let letters: Vec<Mark> = (line.marks.iter())
+                .filter(|mark| mark.right - mark.left < tall)
+                .map(|mark| Mark { ..*mark })
+                .collect();
+            let reach = if near < 2.5 { 0.0 } else { 1.0 };
+            if near < SPLIT && letters_reach(&letters, before, &word, reach) {
                 before.text.push_str(&word.text);
                 before.right = before.right.max(word.right);
                 before.top = before.top.min(word.top);
@@ -561,13 +579,20 @@ fn share_marks(line: &mut Line) {
 /// here again.
 fn leave_to_others(line: &mut Line, words: &[[f32; 4]]) {
     let row = f32::midpoint(line.top, line.bottom);
+    // Recognition may leave an underscore out of its word's box.
+    let (below, beside) = if line.bottom - line.top <= 3.0 { (5.0, 10.0) } else { (0.0, 0.0) };
     for (number, mark) in line.marks.iter_mut().enumerate() {
         if !line.words.iter().any(|(_, range)| range.contains(&number)) {
             let column = f32::midpoint(mark.left, mark.right);
             let holds = |[left, right, top, bottom]: &[f32; 4]| {
-                (*left..*right).contains(&column) && (*top..*bottom).contains(&row)
+                (*left - beside..*right + beside).contains(&column)
+                    && (*top..*bottom + below).contains(&row)
             };
-            if words.iter().any(holds) {
+            // One between the boxes of two parts of a word was read in one of them.
+            let reaches = |(word, _): &(Word, Range<usize>)| {
+                mark.left < word.right - 0.5 && mark.right > word.left + 0.5
+            };
+            if words.iter().any(holds) || line.words.iter().any(reaches) {
                 mark.shape = None;
             }
         }
@@ -587,7 +612,7 @@ impl<F: Fonts> Letters<F> {
             pixels: 0,
             fitting: (0, 0),
             seen: Vec::new(),
-            widths: HashMap::new(),
+            widths: BTreeMap::new(),
         }
     }
 
@@ -938,13 +963,38 @@ impl<F: Fonts> Letters<F> {
         let mut named: Vec<(&Mark, Rc<str>, Option<usize>)> = Vec::new();
         let mut words: Vec<Word> = Vec::new();
         let mut in_words = vec![false; line.marks.len()];
+        let mut better: Vec<Option<Vec<Rc<str>>>> = Vec::new();
         for (number, (word, range)) in line.words.iter().enumerate() {
             in_words[range.clone()].fill(true);
             // A word without marks may have lost them to the one beside it.
             let beside = number.saturating_sub(1)..(number + 2).min(line.words.len());
-            let have_marks = line.words[beside].iter().all(|(_, range)| !range.is_empty());
+            let beside = &line.words[beside];
+            let have_marks = beside.iter().all(|(_, range)| !range.is_empty())
+                && !beside.windows(2).any(|w| letters_reach(&line.marks, &w[0].0, &w[1].0, 0.0));
             let fitting = have_marks && fits[range.clone()].iter().all(|fits| *fits);
-            let names = fitting.then(|| self.names(&line.marks[range.clone()], word)).flatten();
+            better.push(fitting.then(|| self.names(&line.marks[range.clone()], word)).flatten());
+        }
+        // A letter more than was read may be one of a word close by, which has it already.
+        for number in (0..better.len()).chain((0..better.len()).rev()) {
+            let word = &line.words[number].0;
+            let Some(text) = better[number].as_ref().map(|names| names.concat()) else { continue };
+            if text.chars().count() <= word.text.chars().count() {
+                continue;
+            }
+            let has_it = |other: usize, more: &dyn Fn(&str) -> bool| {
+                let near =
+                    |other: &Word| (other.left - word.right).max(word.left - other.right) < SPLIT;
+                line.words.get(other).is_some_and(|(other, _)| near(other) && more(&other.text))
+                    || better.get(other).is_some_and(Option::is_none) && near(&line.words[other].0)
+            };
+            let (before, after) = (text.strip_suffix(&word.text), text.strip_prefix(&word.text));
+            let in_last = |last: &str| before.is_some_and(|more| last.ends_with(more));
+            let in_next = |next: &str| after.is_some_and(|more| next.starts_with(more));
+            if has_it(number + 1, &in_next) || number > 0 && has_it(number - 1, &in_last) {
+                better[number] = None;
+            }
+        }
+        for (number, ((word, range), names)) in line.words.iter().zip(better).enumerate() {
             match names {
                 Some(names) => {
                     let marks = line.marks[range.clone()].iter().zip(names);
@@ -979,7 +1029,13 @@ impl<F: Fonts> Letters<F> {
                     letter.and_then(|letter| ['\'', '‘', '’'].iter().position(|one| *one == letter))
                 };
                 let ends = stroke_at(word.text.chars().next_back());
-                let quote = ends.zip(stroke_at(name.chars().next()));
+                // Not if they were read as two single ones, as code has them.
+                let two_were_read = read_in.is_some_and(|number| {
+                    ["''", "‘‘", "’’", "‘’"]
+                        .iter()
+                        .any(|two| line.words[number].0.text.contains(two))
+                });
+                let quote = ends.zip(stroke_at(name.chars().next())).filter(|_| !two_were_read);
                 if let Some((one, two)) = quote.filter(|_| gap < apart && !between) {
                     // Both strokes of a double one.
                     word.text.pop();
@@ -1021,15 +1077,23 @@ impl<F: Fonts> Letters<F> {
         let letters: Vec<char> = word.text.chars().collect();
         let (_, parts) = self.split(marks, &letters)?;
         let mut names = Vec::new();
-        for (mark, part) in marks.iter().zip(parts) {
-            let name = self.name(mark.shape?)?;
+        for (number, (mark, part)) in marks.iter().zip(&parts).enumerate() {
+            let mut name = self.name(mark.shape?)?;
+            // A letter that was read once and is the next mark's isn't written here too.
+            let extra = name.strip_prefix(&**part).filter(|extra| !extra.is_empty());
+            let next = parts.get(number + 1).filter(|_| !part.is_empty());
+            if extra.zip(next).is_some_and(|(extra, next)| next.starts_with(extra)) {
+                name = part.as_str().into();
+            }
             // What was read must be found again or be replaced, not get lost.
-            if part.len() > name.len() && part.contains(&*name) {
+            // Two or three letters can be one, as with "rn" and "m".
+            let (were, are) = (part.chars().count(), name.chars().count());
+            if were > are && (were > 3 || part.contains(&*name)) {
                 return None;
             }
             let same_length = part.chars().count() == name.chars().count();
-            let read = *name != *part && same_length && self.are_alike(mark, &name, &part);
-            names.push(if read { part.into() } else { name });
+            let read = *name != *part && same_length && self.are_alike(mark, &name, part);
+            names.push(if read { part.as_str().into() } else { name });
         }
         Some(names)
     }
@@ -1171,8 +1235,14 @@ impl Shown {
         }
         // A shape that is a letter shorter than what was read also looks a little like it
         // with another letter.
+        let first_read = read.filter(|read| read.chars().count() <= SEARCHED);
         let replaced = read.is_some_and(|read| read != best.1);
-        if best.0 > if replaced { SAME } else { EXACT } {
+        // One letter for each round.
+        for _ in 0..2 {
+            let before = best.0;
+            if before <= if replaced { SAME } else { EXACT } {
+                break;
+            }
             // One letter too many was read at an end, or one too few.
             let read: Vec<char> = best.1.chars().collect();
             let mut others: Vec<String> = Vec::new();
@@ -1180,15 +1250,20 @@ impl Shown {
                 others.push([&[*first], inner].concat().into_iter().collect());
                 others.push([inner, &[*last]].concat().into_iter().collect());
             }
-            if !read.is_empty() {
-                others.extend(ALPHABET.chars().map(|letter| format!("{}{letter}", best.1)));
-                others.extend(ALPHABET.chars().map(|letter| format!("{letter}{}", best.1)));
+            let mut bases = vec![best.1.clone()];
+            bases.extend(first_read.filter(|_| replaced).map(String::from));
+            for base in bases.iter().filter(|base| !base.is_empty()) {
+                others.extend(ALPHABET.chars().map(|letter| format!("{base}{letter}")));
+                others.extend(ALPHABET.chars().map(|letter| format!("{letter}{base}")));
             }
             for other in others {
                 let far = self.far(fonts, font, &other, best.0);
                 if far < best.0 {
                     best = (far, other);
                 }
+            }
+            if best.0 >= before {
+                break;
             }
         }
         if best.0 > EXACT && self.soft.width < font.size * 3 {
@@ -1368,7 +1443,7 @@ mod tests {
 
     #[test]
     fn a_word_split_inside_letters_that_touch_is_written_once() {
-        for at in 1..7 {
+        for (at, off) in (1..7).flat_map(|at| [(at, 0.0), (at, 1.0), (at, 2.0)]) {
             let (mut strip, mut words) = page(&["judge revenue vow"], Some);
             // The letters on both sides of the split touch.
             let x = 10 + (6 + at) * WIDE - 2;
@@ -1376,7 +1451,8 @@ mod tests {
             let whole = words.remove(1);
             for (from, to) in [(0, at), (at, 7)] {
                 let left = whole.left + (from * WIDE) as f32;
-                let right = whole.left + (to * WIDE) as f32;
+                let right = whole.left + (to * WIDE) as f32 - 2.0;
+                let left = left + off;
                 words.push(Word {
                     text: whole.text[from..to].into(),
                     left,
@@ -1390,7 +1466,7 @@ mod tests {
             letters.correct(first);
             let learned = letters.learn(&strip, words);
             let written = crate::picture::Writer::default().write(letters.correct(learned));
-            assert_eq!(written.trim(), "judge revenue vow", "split at {at}");
+            assert_eq!(written.trim(), "judge revenue vow", "split at {at}, {off} away");
         }
     }
 

@@ -98,13 +98,14 @@ impl Sheet {
         Ok(sheet)
     }
 
-    /// Puts a font of this size in use, for as long as no other is asked for.
-    fn choose(&self, name: &str, size: i32, quality: FONT_QUALITY) {
+    /// Puts a font of this size in use, for as long as no other is asked for. `None` if
+    /// Windows can't make it, and then the one before stays in use.
+    fn choose(&self, name: &str, size: i32, quality: FONT_QUALITY) -> Option<()> {
         let mut font = self.font.borrow_mut();
         let quality_number = u32::from(quality.0);
         if font.as_ref().is_some_and(|(n, s, q, _)| n == name && (*s, *q) == (size, quality_number))
         {
-            return;
+            return Some(());
         }
         // SAFETY: a font is freed only once the next one is in use.
         unsafe {
@@ -124,30 +125,38 @@ impl Sheet {
                 u32::from(FF_DONTCARE.0),
                 &HSTRING::from(name),
             );
-            SelectObject(self.memory, next.into());
+            if next.is_invalid() || SelectObject(self.memory, next.into()).is_invalid() {
+                return None;
+            }
             if let Some((.., before)) = font.replace((name.into(), size, quality_number, next)) {
                 let _ = DeleteObject(before.into());
             }
         }
+        Some(())
     }
 
     fn measure(&self, font: &str, size: i32, letter: char) -> Option<i32> {
         let mut widths = self.widths.borrow_mut();
         let widths = widths.entry((font.into(), size)).or_default();
-        *widths.entry(letter).or_insert_with(|| {
-            let text: Vec<u16> = letter.to_string().encode_utf16().collect();
-            let mut found = SIZE::default();
-            self.choose(font, size, CLEARTYPE_QUALITY);
-            // SAFETY: the pointers are live locals.
-            let done = unsafe { GetTextExtentPoint32W(self.memory, &text, &raw mut found) };
-            done.as_bool().then_some(found.cx)
-        })
+        if let Some(width) = widths.get(&letter) {
+            return *width;
+        }
+        let text: Vec<u16> = letter.to_string().encode_utf16().collect();
+        let mut found = SIZE::default();
+        self.choose(font, size, CLEARTYPE_QUALITY)?;
+        // SAFETY: the pointers are live locals.
+        let done = unsafe { GetTextExtentPoint32W(self.memory, &text, &raw mut found) };
+        let width = done.as_bool().then_some(found.cx);
+        widths.insert(letter, width);
+        width
     }
 
     /// Windows quietly takes another font for one that it doesn't have.
     fn has(&self, name: &str) -> bool {
         let mut found = [0; 64];
-        self.choose(name, 16, CLEARTYPE_QUALITY);
+        if self.choose(name, 16, CLEARTYPE_QUALITY).is_none() {
+            return false;
+        }
         // SAFETY: the buffer is a live local.
         let length = unsafe { GetTextFaceW(self.memory, Some(&mut found)) };
         let found = &found[..usize::try_from(length).unwrap_or(0).min(found.len())];
@@ -171,7 +180,7 @@ impl Fonts for Sheet {
     fn draw(&self, font: &str, size: usize, smoothing: usize, letter: char) -> Option<Drawn> {
         let text: Vec<u16> = letter.to_string().encode_utf16().collect();
         let all = RECT { left: 0, top: 0, right: WIDTH as i32, bottom: HEIGHT as i32 };
-        self.choose(font, size as i32, *QUALITIES.get(smoothing)?);
+        self.choose(font, size as i32, *QUALITIES.get(smoothing)?)?;
         // SAFETY: the sheet has four bytes for each pixel and lives as long as `self`.
         // `GdiFlush` finishes the drawing, and nothing else draws on it.
         let colours = unsafe {
