@@ -39,15 +39,16 @@ static OURS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 struct App {
     process: Child,
     window: HWND,
+    is_notepad: bool,
     /// A new Notepad's text area, which was empty. It is emptied again before the end, so
     /// Windows 11 doesn't bring the text back next time.
     scratch: Option<HWND>,
 }
 impl Drop for App {
     fn drop(&mut self) {
-        // The Notepad of Windows 11 runs in another process than the one started here, so
-        // its window is asked to close.
-        if class_of(self.window) == "notepad" {
+        // One process may own every Notepad window, somebody else's too, so Notepad is never
+        // killed. Its window is asked to close.
+        if self.is_notepad {
             // SAFETY: the text is a constant. A closed window makes the calls fail.
             unsafe {
                 if let Some(area) = self.scratch {
@@ -64,9 +65,10 @@ impl Drop for App {
                 }
                 thread::sleep(Duration::from_millis(50));
             }
+        } else {
+            let _ = self.process.kill(); // It may have ended already.
+            let _ = self.process.wait();
         }
-        let _ = self.process.kill(); // It may have ended already.
-        let _ = self.process.wait();
         thread::sleep(Duration::from_millis(500)); // Until its window is gone.
     }
 }
@@ -135,24 +137,26 @@ fn open(program: &str, arguments: &[&str], title: &str, left: i32) -> App {
             break window;
         }
         if started.elapsed() > Duration::from_secs(60) {
-            let _ = process.kill();
+            if program != NOTEPAD {
+                let _ = process.kill();
+            }
             panic!("{title} never opened");
         }
         thread::sleep(Duration::from_millis(50));
     };
     // A window that was there already isn't this test's to move, fill or close.
     assert!(!before.contains(&window), "{title} opened inside another window");
+    let scratch = (program == NOTEPAD && arguments.is_empty()).then(|| only_empty_area(window));
     if program == NOTEPAD {
         OURS.lock().expect("the list").push(window.0 as isize);
     }
-    let scratch = (program == NOTEPAD && arguments.is_empty()).then(|| only_empty_area(window));
     // SAFETY: takes no pointers.
     unsafe {
         let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
         SetWindowPos(window, None, left, 0, 500, 600, SWP_NOZORDER).expect("moved");
     }
     thread::sleep(Duration::from_millis(500));
-    App { process, window, scratch }
+    App { process, window, is_notepad: program == NOTEPAD, scratch }
 }
 
 /// Windows 11 may bring back somebody's tabs in a new Notepad. Then this stops before the
