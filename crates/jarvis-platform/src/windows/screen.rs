@@ -4,7 +4,9 @@
 //! Windows' own text recognition read the new rows. Pictures stay in memory, on this
 //! computer. A window that keeps its picture from other programs is left alone.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -268,7 +270,7 @@ struct Watched<'a> {
     started: Instant,
     stop: &'a AtomicBool,
     /// When a browser was last asked which page it shows.
-    asked: Option<Instant>,
+    asked: Option<Rc<Cell<Instant>>>,
 }
 
 impl View for Watched<'_> {
@@ -276,11 +278,11 @@ impl View for Watched<'_> {
         if self.stop.load(Ordering::Relaxed) {
             return Err(STOPPED.into());
         }
-        if self.asked.is_some_and(|asked| asked.elapsed() > ASK_AGAIN) {
+        if let Some(asked) = self.asked.as_ref().filter(|asked| asked.get().elapsed() > ASK_AGAIN) {
             if super::document::may_show_assistant(self.camera.window) {
                 return Err(ASSISTANT.into());
             }
-            self.asked = Some(Instant::now());
+            asked.set(Instant::now());
         }
         self.camera.shoot()
     }
@@ -393,6 +395,16 @@ fn correct_strips(strips: &Receiver<(Strip, Receiver<Read>)>, texts: &SyncSender
     }
 }
 
+/// Strips of a browser's page, until the browser has said again which page it shows.
+struct Held<T>(VecDeque<(Instant, T)>);
+
+impl<T> Held<T> {
+    fn next_before(&mut self, checked: Instant) -> Option<T> {
+        let was_checked = self.0.front().is_some_and(|(taken, _)| *taken <= checked);
+        if was_checked { self.0.pop_front().map(|(_, strip)| strip) } else { None }
+    }
+}
+
 /// Types strips in their order while others are still being read.
 struct Desk<'a, P> {
     readers: SyncSender<(Strip, SyncSender<Read>)>,
@@ -412,6 +424,7 @@ impl<P: Page> Desk<'_, P> {
             && self.corrector.as_ref().is_some_and(|next| next.send((strip, read)).is_ok());
         if !handed {
             // The corrector may have said why it stopped.
+            self.coming += 1;
             self.type_until(0)?;
             return Err("Windows' text recognition didn't start.".into());
         }
@@ -474,6 +487,7 @@ pub fn type_what_shows<P: Page>(
     let end = match read {
         Ok(end) => desk.finish().map(|()| end),
         Err(Trouble::Desk(why)) => Err(why),
+        Err(Trouble::Window(why)) if why == STOPPED => Err(why),
         Err(Trouble::Window(why)) => {
             Err(desk.finish().err().map_or(why.clone(), |other| format!("{why} {other}")))
         }
@@ -510,14 +524,46 @@ fn scroll_through<P: Page>(
 ) -> Result<End, Trouble> {
     let wheel = Wheel::over(window).map_err(Trouble::Window)?;
     let camera = Camera::new(window).map_err(Trouble::Window)?;
-    let mut view = Watched {
-        camera,
-        wheel,
-        started: Instant::now(),
-        stop,
-        asked: is_browser.then(Instant::now),
-    };
-    let mut in_desk = false;
-    let end = picture::read(&mut view, |strip| desk.take(strip).inspect_err(|_| in_desk = true));
-    end.map_err(|why| if in_desk { Trouble::Desk(why) } else { Trouble::Window(why) })
+    let asked = is_browser.then(|| Rc::new(Cell::new(Instant::now())));
+    let mut view = Watched { camera, wheel, started: Instant::now(), stop, asked: asked.clone() };
+    let mut held = Held(VecDeque::new());
+    let mut trouble = None;
+    let end = picture::read(&mut view, |strip| {
+        held.0.push_back((Instant::now(), strip));
+        let checked = asked.as_ref().map_or_else(Instant::now, |asked| asked.get());
+        while let Some(strip) = held.next_before(checked) {
+            desk.take(strip).inspect_err(|why| trouble = Some(why.clone()))?;
+        }
+        Ok(())
+    });
+    if let Some(why) = trouble {
+        return Err(Trouble::Desk(why));
+    }
+    if end.as_ref().is_err_and(|why| why == ASSISTANT || why == STOPPED) {
+        return end.map_err(Trouble::Window);
+    }
+    if is_browser && super::document::may_show_assistant(window) {
+        return Err(Trouble::Window(ASSISTANT.into()));
+    }
+    for (_, strip) in held.0 {
+        desk.take(strip).map_err(Trouble::Desk)?;
+    }
+    end.map_err(Trouble::Window)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_seen_after_the_last_check_is_held_back() {
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let mut held = Held([(after(10), 'a'), (after(20), 'b'), (after(40), 'c')].into());
+        assert_eq!(held.next_before(after(5)), None);
+        assert_eq!(held.next_before(after(30)), Some('a'));
+        assert_eq!(held.next_before(after(30)), Some('b'));
+        assert_eq!(held.next_before(after(30)), None);
+        assert_eq!(held.0.len(), 1);
+    }
 }

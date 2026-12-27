@@ -63,8 +63,10 @@ drawn with the same pixels over and over, so `letters.rs` names each shape once,
 what recognition said about all its copies, and compares it with letters that
 `windows/fonts.rs` draws in this computer's fonts. A word is corrected only if all its
 shapes look like that font at that size. Other words, such as headings and bold ones,
-stay as they were read, and so does everything if no font fits or the picture is
-compressed. Each page has a limit of comparisons.
+stay as they were read, and so does everything if the picture is compressed or fewer
+than half of the letters look like one font. No letter that was read is dropped unless
+another takes its place. Each page has a limit of comparisons. A browser's page is typed
+only after the browser has said again that it isn't an assistant's.
 
 ## Task states
 

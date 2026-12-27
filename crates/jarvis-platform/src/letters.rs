@@ -8,9 +8,10 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 
-use crate::picture::{self, Picture, Strip, Word};
+use crate::picture::{self, Area, Picture, Strip, Word};
 
 /// How a font's edges were smoothed.
 pub const SMOOTHINGS: usize = 2;
@@ -24,6 +25,22 @@ pub struct Drawn {
 }
 
 impl Drawn {
+    /// Without the empty paper around it, which would only take time to compare.
+    fn without_margins(self) -> Self {
+        let Picture { width, height, pixels } = &self.picture;
+        let inky = |at: usize| pixels[at] < u8::MAX;
+        let column = |x: &usize| (0..*height).any(|y| inky(y * width + x));
+        let row = |y: &usize| (0..*width).any(|x| inky(y * width + x));
+        let ends = (0..*width).rfind(column).zip((0..*height).rfind(row));
+        let Some((right, bottom)) = ends else { return self };
+        // Where it begins and the row it stands on stay inside.
+        let left = (0..self.origin).find(column).unwrap_or(self.origin).min(right);
+        let top = (0..self.baseline).find(row).unwrap_or(self.baseline).min(bottom);
+        let area = Area { left, right: right + 1, top, bottom: (bottom + 1).max(self.baseline) };
+        let picture = self.picture.crop(area);
+        Self { picture, origin: self.origin - left, baseline: self.baseline - top }
+    }
+
     /// Where its ink begins and ends, from where the letter begins.
     fn edges(&self) -> Option<(f32, f32)> {
         let row = self.picture.width;
@@ -59,8 +76,12 @@ const FITS_VOTED: f32 = 0.035;
 const CLEARLY: f32 = 0.02;
 /// Letters count for a font by how much closer to it they are than this.
 const MATCHES: f32 = 0.0125;
-/// The share of letters that a font needs. A heading or a second font takes some.
-const FOUND: f32 = 0.25;
+/// The share of letters that a font needs. A heading or a second font takes some. The
+/// right font had 0.52 to 0.80 on Windows, and a font that only looks alike up to 0.47.
+const FOUND: f32 = 0.5;
+/// Fonts and sizes are first compared by this many letters, and the best of them by all.
+const FEW: usize = 12;
+const LIKELY: usize = 16;
 /// Only this close may another letter overrule recognition, if it is also closer than
 /// what was read by `SLIGHTLY`.
 const EXACT: f32 = 0.0075;
@@ -327,7 +348,8 @@ impl Font {
     fn letter<F: Fonts>(&mut self, fonts: &F, smoothing: usize, letter: char) -> Option<&Drawn> {
         let (name, size) = (self.name, self.size);
         let drawn = self.letters.entry((smoothing, letter));
-        drawn.or_insert_with(|| fonts.draw(name, size, smoothing, letter)).as_ref()
+        let draw = || fonts.draw(name, size, smoothing, letter).map(Drawn::without_margins);
+        drawn.or_insert_with(draw).as_ref()
     }
 
     /// The text in this font, beginning at this part of a pixel. The last way is with each
@@ -407,8 +429,8 @@ struct Band {
     marks: Vec<[usize; 4]>,
 }
 
-/// `usual` is how tall words are.
-fn bands(ink: &[u8], width: usize, usual: usize) -> Vec<Band> {
+/// `usual` is how tall words are, and `words` are the first and last row of each.
+fn bands(ink: &[u8], width: usize, usual: usize, words: &[(f32, f32)]) -> Vec<Band> {
     let inky = |row: &[u8]| row.iter().any(|ink| *ink > INK);
     let mut rows: Vec<(usize, usize)> = Vec::new();
     for (y, _) in ink.chunks(width).enumerate().filter(|(_, row)| inky(row)) {
@@ -422,6 +444,18 @@ fn bands(ink: &[u8], width: usize, usual: usize) -> Vec<Band> {
         match merged.last_mut() {
             // The dot of an i, or both strokes of an equals sign.
             Some(last) if top - last.1 <= usual.div_ceil(3) && bottom - last.0 <= usual * 5 / 4 => {
+                last.1 = bottom;
+            }
+            // An underscore, which hangs lower than anything else, in the box of its word.
+            Some(last)
+                if bottom - top <= usual.div_ceil(4)
+                    && top - last.1 <= usual.div_ceil(3)
+                    && bottom - last.0 <= usual * 8 / 5
+                    && words.iter().any(|(from, to)| {
+                        *from < usize::midpoint(last.0, last.1) as f32
+                            && usize::midpoint(top, bottom) as f32 <= *to
+                    }) =>
+            {
                 last.1 = bottom;
             }
             _ => merged.push((top, bottom)),
@@ -482,6 +516,64 @@ fn baselines(bands: &[Band]) -> Vec<i32> {
     bands.iter().zip(&own).map(row).collect()
 }
 
+/// Whether these are two lines beside or over each other.
+fn are_not_level(line: &Line) -> bool {
+    line.words.windows(2).any(|two| two[1].0.left < two[0].0.right - 2.0)
+}
+
+/// Gives each mark to one word at most. Recognition may split a word inside letters that
+/// touch, and the two parts are then one word again.
+fn share_marks(line: &mut Line) {
+    line.words.sort_by(|a, b| a.0.left.total_cmp(&b.0.left));
+    if are_not_level(line) {
+        return;
+    }
+    let mut words: Vec<(Word, Range<usize>)> = Vec::new();
+    for (word, mut range) in line.words.drain(..) {
+        if let Some((before, marks)) = words.last_mut() {
+            let shared = |mark: &Mark| mark.left < before.right && mark.right > word.left;
+            // Two words that a line under them holds together have a space between them.
+            if word.left - before.right < 2.5 && line.marks.iter().any(shared) {
+                before.text.push_str(&word.text);
+                before.right = before.right.max(word.right);
+                before.top = before.top.min(word.top);
+                before.bottom = before.bottom.max(word.bottom);
+                *marks = marks.start.min(range.start)..marks.end.max(range.end);
+                continue;
+            }
+            let within =
+                |mark: &Mark, word: &Word| mark.right.min(word.right) - mark.left.max(word.left);
+            while range.start < marks.end && !range.is_empty() {
+                let mark = &line.marks[range.start];
+                if within(mark, before) < within(mark, &word) {
+                    marks.end = range.start.max(marks.start);
+                } else {
+                    range.start += 1;
+                }
+            }
+        }
+        words.push((word, range));
+    }
+    line.words = words;
+}
+
+/// Marks that belong to a word of another line, such as its underscore, are not written
+/// here again.
+fn leave_to_others(line: &mut Line, words: &[[f32; 4]]) {
+    let row = f32::midpoint(line.top, line.bottom);
+    for (number, mark) in line.marks.iter_mut().enumerate() {
+        if !line.words.iter().any(|(_, range)| range.contains(&number)) {
+            let column = f32::midpoint(mark.left, mark.right);
+            let holds = |[left, right, top, bottom]: &[f32; 4]| {
+                (*left..*right).contains(&column) && (*top..*bottom).contains(&row)
+            };
+            if words.iter().any(holds) {
+                mark.shape = None;
+            }
+        }
+    }
+}
+
 impl<F: Fonts> Letters<F> {
     pub fn new(fonts: F) -> Self {
         Self {
@@ -510,7 +602,9 @@ impl<F: Fonts> Letters<F> {
         let mut heights: Vec<_> = words.iter().map(|w| (w.bottom - w.top) as usize).collect();
         heights.sort_unstable();
         let usual = heights.get(heights.len() * 3 / 4).copied().unwrap_or(0);
-        let bands = bands(&ink, picture.width, usual);
+        let down = strip.down as f32;
+        let rows: Vec<_> = words.iter().map(|w| (w.top - down, w.bottom - down)).collect();
+        let bands = bands(&ink, picture.width, usual, &rows);
         let baselines = baselines(&bands);
         let mut page = Page { lines: Vec::new(), rest: Vec::new() };
         for (band, baseline) in bands.iter().zip(baselines) {
@@ -533,6 +627,8 @@ impl<F: Fonts> Letters<F> {
             let words = Vec::new();
             page.lines.push(Line { marks, top: top as f32, bottom: bottom as f32, words });
         }
+        let boxes: Vec<[f32; 4]> =
+            words.iter().map(|w| [w.left, w.right, w.top, w.bottom]).collect();
         for word in words {
             let middle = f32::midpoint(word.top, word.bottom);
             let line =
@@ -547,7 +643,8 @@ impl<F: Fonts> Letters<F> {
             line.words.push((word, from..to.max(from)));
         }
         for line in &mut page.lines {
-            line.words.sort_by_key(|(_, marks)| marks.start);
+            share_marks(line);
+            leave_to_others(line, &boxes);
         }
         self.pages += 1;
         // First words that have one mark for each letter, then the others with their help.
@@ -753,7 +850,7 @@ impl<F: Fonts> Letters<F> {
             *times <= 2
         });
         known.truncate(60);
-        if times.len() < 12 {
+        if times.len() < FEW {
             return;
         }
         let shown: Vec<_> = (known.iter())
@@ -762,17 +859,16 @@ impl<F: Fonts> Letters<F> {
         let mut best: (f32, Option<Font>) = (FOUND, None);
         // Only if nothing fits, the lines may have been taken to be a row too low or high.
         for rows in [&[0][..], &[-1, 1]] {
-            for (name, size, lower) in self.fonts.names().iter().flat_map(|name| {
-                SIZES.flat_map(move |size| rows.iter().map(move |lower| (*name, size, *lower)))
-            }) {
-                let mut font = Font::new(name, size);
-                font.effort = usize::MAX;
-                let mut score = 0.0;
-                for (shape, below, vote) in &shown {
-                    let far =
-                        Shown::new(shape, below + lower).far(&self.fonts, &mut font, vote, 0.0);
-                    score += (1.0 - far / MATCHES).max(0.0) / shown.len() as f32;
-                }
+            let all: Vec<_> = (self.fonts.names().iter())
+                .flat_map(|name| SIZES.map(move |size| (*name, size)))
+                .flat_map(|(name, size)| rows.iter().map(move |lower| (name, size, *lower)))
+                .collect();
+            // The commonest letters tell which few are worth comparing in full.
+            let mut likely: Vec<_> =
+                all.into_iter().map(|one| (self.score(one, &shown[..FEW]), one)).collect();
+            likely.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (_, (name, size, lower)) in likely.into_iter().take(LIKELY) {
+                let score = self.score((name, size, lower), &shown);
                 if score > best.0 {
                     let mut found = Font::new(name, size);
                     found.lower = lower;
@@ -785,6 +881,21 @@ impl<F: Fonts> Letters<F> {
         }
         self.font = best.1;
         self.fitting = (0, 0);
+    }
+
+    /// How much these shapes look like their letters in this font, size and row, out of 1.
+    fn score(
+        &self,
+        (name, size, lower): (&'static str, usize, i32),
+        shown: &[(&Rc<Shape>, i32, &Rc<str>)],
+    ) -> f32 {
+        let mut font = Font::new(name, size);
+        font.effort = usize::MAX;
+        let alike = shown.iter().map(|(shape, below, vote)| {
+            let far = Shown::new(shape, below + lower).far(&self.fonts, &mut font, vote, 0.0);
+            (1.0 - far / MATCHES).max(0.0)
+        });
+        alike.sum::<f32>() / shown.len() as f32
     }
 
     /// The page's words, corrected by all that has been learned until now.
@@ -816,10 +927,7 @@ impl<F: Fonts> Letters<F> {
     /// Other words stay as they were read. `None` if all do.
     fn write(&mut self, line: &Line) -> Option<Vec<Word>> {
         let space = self.font.as_mut()?.width(&self.fonts, ' ')?;
-        // Two lines side by side that aren't level.
-        let mut read: Vec<&Word> = line.words.iter().map(|(word, _)| word).collect();
-        read.sort_by(|a, b| a.left.total_cmp(&b.left));
-        if read.windows(2).any(|two| two[1].left < two[0].right - 2.0) {
+        if are_not_level(line) {
             return None;
         }
         let fits: Vec<bool> =
@@ -832,7 +940,10 @@ impl<F: Fonts> Letters<F> {
         let mut in_words = vec![false; line.marks.len()];
         for (number, (word, range)) in line.words.iter().enumerate() {
             in_words[range.clone()].fill(true);
-            let fitting = !range.is_empty() && fits[range.clone()].iter().all(|fits| *fits);
+            // A word without marks may have lost them to the one beside it.
+            let beside = number.saturating_sub(1)..(number + 2).min(line.words.len());
+            let have_marks = line.words[beside].iter().all(|(_, range)| !range.is_empty());
+            let fitting = have_marks && fits[range.clone()].iter().all(|fits| *fits);
             let names = fitting.then(|| self.names(&line.marks[range.clone()], word)).flatten();
             match names {
                 Some(names) => {
@@ -864,13 +975,15 @@ impl<F: Fonts> Letters<F> {
                 };
                 let gap = (left - word.right) / space;
                 let between = kept.iter().any(|kept| word.left < *kept && *kept < left);
-                let quote = ['\'', '‘', '’']
-                    .iter()
-                    .position(|one| name.starts_with(*one) && word.text.ends_with(*one));
-                if let Some(quote) = quote.filter(|_| gap < apart && !between) {
+                let stroke_at = |letter: Option<char>| {
+                    letter.and_then(|letter| ['\'', '‘', '’'].iter().position(|one| *one == letter))
+                };
+                let ends = stroke_at(word.text.chars().next_back());
+                let quote = ends.zip(stroke_at(name.chars().next()));
+                if let Some((one, two)) = quote.filter(|_| gap < apart && !between) {
                     // Both strokes of a double one.
                     word.text.pop();
-                    word.text.push(['"', '“', '”'][quote]);
+                    word.text.push(if one == two { ['"', '“', '”'][one] } else { '"' });
                     word.text.extend(name.chars().skip(1));
                     word.right = right;
                     *before = read_in;
@@ -910,6 +1023,10 @@ impl<F: Fonts> Letters<F> {
         let mut names = Vec::new();
         for (mark, part) in marks.iter().zip(parts) {
             let name = self.name(mark.shape?)?;
+            // What was read must be found again or be replaced, not get lost.
+            if part.len() > name.len() && part.contains(&*name) {
+                return None;
+            }
             let same_length = part.chars().count() == name.chars().count();
             let read = *name != *part && same_length && self.are_alike(mark, &name, &part);
             names.push(if read { part.into() } else { name });
@@ -982,7 +1099,7 @@ impl Shown {
             return best; // Not worth drawing.
         }
         for (tried, way) in WAYS.into_iter().enumerate() {
-            if tried == TELLING && best > limit + 0.03 {
+            if tried == 1 && best > limit + 0.12 || tried == TELLING && best > limit + 0.03 {
                 break;
             }
             let Some(drawn) = font.soft(fonts, way, text) else { continue };
@@ -1052,7 +1169,10 @@ impl Shown {
                 }
             }
         }
-        if best.0 > EXACT {
+        // A shape that is a letter shorter than what was read also looks a little like it
+        // with another letter.
+        let replaced = read.is_some_and(|read| read != best.1);
+        if best.0 > if replaced { SAME } else { EXACT } {
             // One letter too many was read at an end, or one too few.
             let read: Vec<char> = best.1.chars().collect();
             let mut others: Vec<String> = Vec::new();
@@ -1216,6 +1336,87 @@ mod tests {
         assert!(words.iter().all(|word| word.space.is_none()));
     }
 
+    /// A font that has only some letters in common with the made-up one.
+    struct Similar;
+
+    impl Fonts for Similar {
+        fn names(&self) -> &[&'static str] {
+            &["Similar"]
+        }
+        fn width(&self, font: &str, letter: char) -> Option<f32> {
+            MadeUp.width(font, letter)
+        }
+        fn step(&self, font: &str, size: usize, letter: char) -> Option<usize> {
+            MadeUp.step(font, size, letter)
+        }
+        fn draw(&self, font: &str, size: usize, way: usize, letter: char) -> Option<Drawn> {
+            let other = if u32::from(letter) % 5 < 3 { 'é' } else { letter };
+            MadeUp.draw(font, size, way, other)
+        }
+    }
+
+    #[test]
+    fn a_font_that_only_looks_alike_changes_nothing() {
+        let (strip, words) = page(&TEXT, Some);
+        let read: Vec<String> = words.iter().map(|word| word.text.clone()).collect();
+        let mut letters = Letters::new(Similar);
+        let learned = letters.learn(&strip, words);
+        let written = letters.correct(learned);
+        assert!(letters.font.is_none());
+        assert_eq!(written.into_iter().map(|word| word.text).collect::<Vec<_>>(), read);
+    }
+
+    #[test]
+    fn a_word_split_inside_letters_that_touch_is_written_once() {
+        for at in 1..7 {
+            let (mut strip, mut words) = page(&["judge revenue vow"], Some);
+            // The letters on both sides of the split touch.
+            let x = 10 + (6 + at) * WIDE - 2;
+            strip.picture.pixels[(BASE - 1) * 400 + x..][..2].fill(0);
+            let whole = words.remove(1);
+            for (from, to) in [(0, at), (at, 7)] {
+                let left = whole.left + (from * WIDE) as f32;
+                let right = whole.left + (to * WIDE) as f32;
+                words.push(Word {
+                    text: whole.text[from..to].into(),
+                    left,
+                    right,
+                    ..whole.clone()
+                });
+            }
+            let mut letters = Letters::new(MadeUp);
+            let (known, read) = page(&TEXT, Some);
+            let first = letters.learn(&known, read);
+            letters.correct(first);
+            let learned = letters.learn(&strip, words);
+            let written = crate::picture::Writer::default().write(letters.correct(learned));
+            assert_eq!(written.trim(), "judge revenue vow", "split at {at}");
+        }
+    }
+
+    #[test]
+    fn an_underscore_belongs_to_its_line() {
+        let mut ink = vec![0; 40 * 30];
+        for y in 3..12 {
+            ink[y * 40 + 2..y * 40 + 8].fill(255);
+        }
+        ink[14 * 40 + 9..14 * 40 + 15].fill(255);
+        assert_eq!(bands(&ink, 40, 9, &[(3.0, 15.0)]).len(), 1);
+        // A line of its own if no word reaches down to it.
+        assert_eq!(bands(&ink, 40, 9, &[(3.0, 12.0)]).len(), 2);
+    }
+
+    #[test]
+    fn what_no_mark_shows_is_not_dropped() {
+        let (strip, mut words) = page(&TEXT, Some);
+        words[3].text.push('_');
+        let mut letters = Letters::new(MadeUp);
+        let learned = letters.learn(&strip, words);
+        let written = letters.correct(learned);
+        assert!(letters.font.is_some());
+        assert!(written.iter().any(|word| word.text.contains("fox_")));
+    }
+
     #[test]
     fn letters_whose_pixels_never_repeat_are_not_learned() {
         let mut letters = Letters::new(MadeUp);
@@ -1283,10 +1484,16 @@ mod tests {
                     text, left, right: left + wide, top, bottom: top + 9.0, space: None,
                 })
                 .collect();
-            let count = words.len();
+            // Two words in one mark may become one.
+            let all = |words: &[Word]| {
+                let mut all: Vec<char> = words.iter().flat_map(|w| w.text.chars()).collect();
+                all.sort_unstable();
+                all
+            };
+            let before = all(&words);
             let mut letters = Letters::new(MadeUp);
             let page = letters.learn(&strip, words);
-            prop_assert_eq!(letters.correct(page).len(), count);
+            prop_assert_eq!(all(&letters.correct(page)), before);
         }
     }
 }

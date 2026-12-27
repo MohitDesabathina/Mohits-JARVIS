@@ -235,18 +235,22 @@ fn moves_by(before: &Picture, after: &Picture, area: Area, by: usize) -> Option<
 
 /// How many pixels differ if the area moved up by `by`, out of 1.
 fn difference(before: &Picture, after: &Picture, area: Area, by: usize) -> f64 {
+    // The area is a little larger than the text, and what is around it stays.
+    let edge = if area.bottom - area.top > by + 4 * TILE { TILE } else { 0 };
+    let compared = area.top + edge..area.bottom - by - edge;
+    let size = compared.len() * (area.right - area.left);
     let mut wrong = 0;
-    for y in area.top..area.bottom - by {
+    for y in compared {
         let pairs = before.row(y + by)[area.left..area.right]
             .iter()
             .zip(&after.row(y)[area.left..area.right]);
         wrong += pairs.filter(|(one, two)| one.abs_diff(**two) >= CONTRAST).count();
     }
-    wrong as f64 / ((area.bottom - by - area.top) * (area.right - area.left)) as f64
+    wrong as f64 / size as f64
 }
 
 /// How many rows the area moved up, which may be none. If a repeating text fits equally
-/// well in several ways, the one nearest to `expected`.
+/// well in several ways, the one nearest to `expected`, and none without that.
 fn moved_up(
     before: &Picture,
     after: &Picture,
@@ -264,7 +268,12 @@ fn moved_up(
         fits.iter().map(|(_, by)| (difference(before, after, area, *by), *by)).collect();
     let best = exact.iter().map(|(wrong, _)| *wrong).min_by(f64::total_cmp)?;
     let equal = exact.iter().filter(|(wrong, _)| *wrong <= best * 1.05 + 1e-6).map(|(_, by)| *by);
-    equal.min_by_key(|by| expected.map_or(*by, |expected| by.abs_diff(expected)))
+    match expected {
+        Some(expected) => equal.min_by_key(|by| by.abs_diff(expected)),
+        // A guess here would skip lines later on.
+        None if equal.clone().nth(1).is_some() => None,
+        None => equal.min(),
+    }
 }
 
 /// A row near the middle of the area from `first` on, so that a cut there goes through
@@ -374,17 +383,35 @@ impl<V: View> Reader<'_, V> {
     }
 
     /// Like `is_at_end`, where something in the text keeps changing by itself.
-    fn scrolls_back(&mut self, now: &Picture, area: Area) -> Result<(), String> {
+    fn scrolls_back(&mut self, now: &Picture, area: Area) -> Result<bool, String> {
         self.view.turn(-1)?;
         let asked = self.view.now();
         while self.view.now() - asked <= PATIENCE {
             self.view.wait(LOOK);
             let back = self.view.look()?;
             if scrolled(&back, now, Some(area), None).is_some_and(|(_, by)| by > 0) {
-                return self.view.turn(1);
+                return self.stays_after_return(now, area);
             }
         }
         Err("That window stopped answering.".into())
+    }
+
+    /// Turns down again. `false` if that goes further than `now`, because then the window
+    /// had only been slow.
+    fn stays_after_return(&mut self, now: &Picture, area: Area) -> Result<bool, String> {
+        self.view.turn(1)?;
+        let asked = self.view.now();
+        let mut returned = false;
+        while self.view.now() - asked <= PATIENCE {
+            self.view.wait(LOOK);
+            let again = self.view.look()?;
+            match scrolled(now, &again, Some(area), Some(0)) {
+                Some((_, 0)) => returned = true,
+                Some(_) => return Ok(false),
+                None => returned = false,
+            }
+        }
+        if returned { Ok(true) } else { Err("That window stopped answering.".into()) }
     }
 
     /// Tells the end of the text from a window that stopped answering: at the end, it
@@ -499,7 +526,10 @@ pub fn read(
             // Something else changed, such as a clock. Keep the newer picture.
             now = next;
             if reader.view.now() - asked > PATIENCE {
-                reader.scrolls_back(&now, area)?;
+                if !reader.scrolls_back(&now, area)? {
+                    asked = reader.view.now();
+                    continue; // It answered late, and has moved.
+                }
                 if area.bottom > first.max(area.top) {
                     take(strip(&now, area, first, area.bottom, down))?;
                 }
@@ -554,15 +584,30 @@ impl Writer {
         words.retain(|word| !word.text.is_empty());
         words.sort_by(|a, b| middle(a).total_cmp(&middle(b)));
         let height = quantile(words.iter().map(|w| w.bottom - w.top).collect(), 0.5).unwrap_or(1.0);
+        // Quotation marks and dots are above or below the middle of their line, so whole
+        // words make the lines, and these are put in them.
+        let is_whole = |word: &Word| word.bottom - word.top >= height * 0.6;
+        let (whole, small): (Vec<_>, Vec<_>) = words.into_iter().partition(is_whole);
         let mut lines: Vec<Vec<Word>> = Vec::new();
-        for word in words {
-            match lines.last_mut() {
-                Some(line) if middle(&word) - middle(&line[0]) < height * 0.6 => line.push(word),
-                _ => lines.push(vec![word]),
+        let count = whole.len();
+        for (number, word) in whole.into_iter().chain(small).enumerate() {
+            let away = |line: &Vec<Word>| (middle(&word) - middle(&line[0])).abs();
+            let line = if number < count {
+                lines.last_mut().filter(|line| away(line) < height * 0.6)
+            } else {
+                let nearest = lines.iter_mut().min_by(|a, b| away(a).total_cmp(&away(b)));
+                nearest.filter(|line| away(line) < height * 0.75)
+            };
+            match line {
+                Some(line) => line.push(word),
+                None => lines.push(vec![word]),
             }
         }
-        let place =
-            |line: &Vec<Word>| quantile(line.iter().map(middle).collect(), 0.5).unwrap_or_default();
+        lines.sort_by(|a, b| middle(&a[0]).total_cmp(&middle(&b[0])));
+        let place = |line: &Vec<Word>| {
+            let whole = line.iter().filter(|word| is_whole(word)).map(middle).collect();
+            quantile(whole, 0.5).or_else(|| line.first().map(middle)).unwrap_or_default()
+        };
         let places: Vec<_> = lines.iter().map(place).collect();
         let layout = self.layout.take().or_else(|| {
             let words = || lines.iter().flatten();
@@ -899,12 +944,62 @@ mod tests {
         assert_eq!(large.pixels[8..16], [200, 0, 0, 66, 133, 200, 200, 200]);
     }
 
+    #[test]
+    fn lines_with_one_pattern_are_not_skipped() {
+        for kind in 0..3 {
+            let letter = |i: usize, x: usize| match kind {
+                0 => !x.is_multiple_of(5),
+                1 => i.is_multiple_of(2) && !x.is_multiple_of(5),
+                _ => i % 20 == 3 && x > 3 || !x.is_multiple_of(7),
+            };
+            let lines: Vec<Vec<bool>> =
+                (0..80).map(|i| (0..30).map(|x| letter(i, x)).collect()).collect();
+            let mut fake = Fake::of(&lines);
+            let mut rows = 0;
+            let end = read(&mut fake, |strip| {
+                rows += strip.picture.height;
+                Ok(())
+            });
+            // Lines that are all the same can't be told apart, and that is said.
+            assert!(end.is_err() || rows + 60 > fake.page.height, "{kind}: {end:?} {rows}");
+        }
+    }
+
+    #[test]
+    fn a_late_answer_is_not_taken_for_the_end() {
+        for delay in [1550, 1700] {
+            let mut fake = Fake::of(&text(2, 60));
+            fake.delay = Duration::from_millis(delay);
+            fake.spinner = Some(250);
+            let end = read(&mut fake, |_| Ok(()));
+            let last = fake.page.height - fake.seen;
+            assert!(end.is_err() || fake.at + 60 > last, "{delay}: {end:?}");
+        }
+    }
+
     /// Letters are 10 wide and lines 20 apart.
     fn word(text: &str, column: usize, line: usize) -> Word {
         let left = 7.0 + column as f32 * 10.0;
         let top = line as f32 * 20.0;
         let right = left + text.len() as f32 * 10.0 - 2.0;
         Word { text: text.into(), left, right, top, bottom: top + 12.0, space: None }
+    }
+
+    #[test]
+    fn quotes_and_dots_stay_in_their_line() {
+        let small = |text: &str, column: usize, top: f32| Word {
+            top,
+            bottom: top + 3.0,
+            ..word(text, column, 0)
+        };
+        let words = vec![
+            small("\"", 0, -1.0),
+            word("first", 1, 0),
+            word("line", 0, 1),
+            small("...", 5, 30.0),
+            word("last", 0, 2),
+        ];
+        assert_eq!(Writer::default().write(words), "\"first\r\nline ...\r\nlast");
     }
 
     #[test]
