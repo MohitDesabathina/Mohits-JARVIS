@@ -229,7 +229,6 @@ fn prose() -> String {
 /// `after` is what the page does once it has drawn its text.
 fn from_a_picture(style: &str, delay_ms: usize, text: &str, after: &str, most_wrong: f64) {
     let folder = TempDir::new().expect("a folder");
-    let count = text.lines().count();
     let page = folder.path().join("page.html");
     let html = format!(
         "<meta charset=utf-8><title>drawn page</title>
@@ -237,12 +236,15 @@ fn from_a_picture(style: &str, delay_ms: usize, text: &str, after: &str, most_wr
         const lines = {text:?}.split('\\n'), canvas = document.getElementById('c');
         const pen = canvas.getContext('2d', {{alpha: false}}), pitch = 19;
         let first = 0;
+        const style = {style:?}.split('|'), of = line => style[line % 7 == 3 ? style.length - 1 : 0];
         const draw = () => {{
           canvas.width = innerWidth; canvas.height = innerHeight;
           pen.fillStyle = '#fff'; pen.fillRect(0, 0, innerWidth, innerHeight);
-          pen.fillStyle = '#000'; pen.font = '{style}'; pen.textBaseline = 'top';
-          for (let i = 0; i * pitch < innerHeight; i++)
+          pen.fillStyle = '#000'; pen.textBaseline = 'top';
+          for (let i = 0; i * pitch < innerHeight; i++) {{
+            pen.font = of(first + i);
             pen.fillText(lines[first + i] ?? '', 6, i * pitch + 2);
+          }}
           {after}
         }};
         onresize = draw; draw();
@@ -257,11 +259,17 @@ fn from_a_picture(style: &str, delay_ms: usize, text: &str, after: &str, most_wr
     let page = page.to_str().expect("a path");
     let arguments = [&profile, "--no-first-run", "--no-default-browser-check", page];
     let right = open(CHROME, &arguments, "drawn page - ", RIGHT);
+    compare(&right, &format!("{style}, {delay_ms} ms"), text, most_wrong);
+}
+
+/// Reads the window's picture into an empty Notepad.
+fn compare(right: &App, what: &str, text: &str, most_wrong: f64) {
+    let count = text.lines().count();
     // SAFETY: takes no pointers.
     unsafe { SetWindowPos(right.window, None, RIGHT, 0, 514, 740, SWP_NOZORDER) }.expect("larger");
     thread::sleep(Duration::from_secs(1));
     let left = empty_notepad(LEFT);
-    let said = retype(&format!("Picture ({style}, {delay_ms} ms)"), count);
+    let said = retype(&format!("Picture ({what})"), count);
     let found = typed(&left, "Edit");
     let (wanted, found): (Vec<_>, Vec<_>) = (text.lines().collect(), found.lines().collect());
     let wrong: usize = wanted.iter().zip(&found).map(|(one, two)| distance(one, two)).sum();
@@ -312,4 +320,55 @@ fn from_a_compressed_picture() {
         small.onload = () => pen.drawImage(small, 0, 0);
         small.src = canvas.toDataURL('image/jpeg', 0.8);";
     from_a_picture("14px Segoe UI", 0, &varied(1_000), compress, 5.0);
+}
+
+#[test]
+#[ignore = "opens and ends apps"]
+fn from_a_picture_with_headings() {
+    from_a_picture("16px Times New Roman|bold 18px Arial", 0, &prose(), "", 1.0);
+}
+
+/// As on a screen that shows everything a quarter larger.
+#[test]
+#[ignore = "opens and ends apps"]
+fn from_a_larger_picture() {
+    from_a_picture("17.5px Segoe UI", 0, &varied(1_000), "", 0.5);
+}
+
+/// An older kind of app, which places each letter on a whole pixel.
+#[test]
+#[ignore = "opens and ends apps"]
+fn from_a_picture_of_an_older_app() {
+    let (folder, text) = (TempDir::new().expect("a folder"), prose());
+    let (file, script) = (folder.path().join("text.txt"), folder.path().join("show.ps1"));
+    fs::write(&file, &text).expect("a file");
+    let show = r#"param($file)
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$lines = [IO.File]::ReadAllLines($file)
+$script:first = 0
+$form = New-Object Windows.Forms.Form
+$form.Text = 'painted window'
+$form.BackColor = 'White'
+$form.GetType().GetProperty('DoubleBuffered', [Reflection.BindingFlags]'NonPublic,Instance').SetValue($form, $true)
+$font = New-Object Drawing.Font('Tahoma', 13, [Drawing.FontStyle]::Regular, [Drawing.GraphicsUnit]::Pixel)
+$form.Add_Paint({
+  for ($i = 0; $i * 18 -lt $form.ClientSize.Height -and $script:first + $i -lt $lines.Count; $i++) {
+    $at = New-Object Drawing.Point(6, ($i * 18 + 2))
+    [Windows.Forms.TextRenderer]::DrawText($_.Graphics, $lines[$script:first + $i], $font, $at, [Drawing.Color]::Black, [Windows.Forms.TextFormatFlags]'NoPrefix,NoPadding')
+  }
+})
+$form.Add_MouseWheel({
+  $last = [Math]::Max(0, $lines.Count - [Math]::Floor($form.ClientSize.Height / 18))
+  $script:first = [Math]::Min($last, [Math]::Max(0, $script:first - $_.Delta / 40))
+  $form.Invalidate()
+})
+$form.ShowDialog()
+"#;
+    fs::write(&script, show).expect("a file");
+    let path = |path: &std::path::Path| path.to_str().expect("a path").to_string();
+    let (script, file) = (path(&script), path(&file));
+    let arguments =
+        ["-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-File", &script, "-file", &file];
+    let right = open("powershell.exe", &arguments, "painted window", RIGHT);
+    compare(&right, "Tahoma 13px in an older app", &text, 0.5);
 }
