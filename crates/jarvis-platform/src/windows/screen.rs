@@ -252,9 +252,13 @@ struct Watched {
     started: Instant,
 }
 
+static LOOKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LOOKT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OCRT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OCRN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 impl View for Watched {
     fn look(&mut self) -> Result<Picture, String> {
-        self.camera.shoot()
+        let t = Instant::now(); let r = self.camera.shoot(); LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); LOOKT.fetch_add(t.elapsed().as_micros() as usize, std::sync::atomic::Ordering::Relaxed); r
     }
     fn turn(&mut self, steps: i32) -> Result<(), String> {
         self.wheel.turn(steps)
@@ -317,7 +321,7 @@ fn read_strips(strips: &Mutex<Receiver<(Strip, SyncSender<Read>)>>) {
             let next = strips.lock().unwrap_or_else(PoisonError::into_inner).recv();
             let Ok((strip, answer)) = next else { break };
             let read = match &engine {
-                Ok(engine) => recognise(engine, &strip).map_err(told),
+                Ok(engine) => { let t = Instant::now(); let r = recognise(engine, &strip).map_err(told); dump(&strip, &r); OCRN.fetch_add(1, std::sync::atomic::Ordering::Relaxed); OCRT.fetch_add(t.elapsed().as_micros() as usize, std::sync::atomic::Ordering::Relaxed); r }
                 Err(_) => Err("Windows' text recognition isn't installed. Add it in Settings, \
                                under Language & region."
                     .into()),
@@ -378,6 +382,7 @@ pub fn type_what_shows<P: Page>(
     let waiting = std::collections::VecDeque::new();
     let mut desk = Desk { strips, waiting, writer: Writer::default(), typist };
     let read = scroll_through(window, &mut desk);
+    println!("TRACE looks {LOOKS:?} {LOOKT:?}us ocr {OCRN:?} {OCRT:?}us from_screen?");
     // What was seen before the scrolling ended early is typed. After trouble with typing
     // or recognising, no more is, because that would leave a hole.
     let end = match read {
@@ -415,4 +420,22 @@ fn scroll_through<P: Page>(window: HWND, desk: &mut Desk<'_, P>) -> Result<End, 
     let mut in_desk = false;
     let end = picture::read(&mut view, |strip| desk.take(strip).inspect_err(|_| in_desk = true));
     end.map_err(|why| if in_desk { Trouble::Desk(why) } else { Trouble::Window(why) })
+}
+
+fn dump(strip: &Strip, words: &Read) {
+    use std::io::Write as _;
+    static RUN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let Ok(folder) = std::env::var("JARVIS_DUMP") else { return };
+    let _ = RUN;
+    let folder = format!("{folder}/{}", std::env::var("JARVIS_RUN").unwrap_or_default());
+    let _ = std::fs::create_dir_all(&folder);
+    let name = format!("{folder}/{:07}", strip.down);
+    let mut file = std::fs::File::create(format!("{name}.pgm")).expect("file");
+    write!(file, "P5\n# {}\n{} {}\n255\n", strip.left, strip.picture.width, strip.picture.height).expect("w");
+    file.write_all(&strip.picture.pixels).expect("w");
+    let mut text = String::new();
+    for w in words.as_ref().map_or(&[][..], |w| &w[..]) {
+        text += &format!("{}\t{}\t{}\t{}\t{}\n", w.left, w.top, w.right, w.bottom, w.text);
+    }
+    std::fs::write(format!("{name}.tsv"), text).expect("w");
 }

@@ -252,6 +252,8 @@ fn from_a_picture(style: &str, delay_ms: usize) {
     unsafe { SetWindowPos(right.window, None, RIGHT, 0, 514, 740, SWP_NOZORDER) }.expect("larger");
     thread::sleep(Duration::from_secs(1));
     let left = empty_notepad(LEFT);
+    // SAFETY: tests run one at a time.
+    unsafe { env::set_var("JARVIS_RUN", format!("{}-{delay_ms}", style.replace(' ', "-"))) };
     let said = retype(&format!("Picture ({style}, {delay_ms} ms)"), LINES);
     let found = typed(&left, "Edit");
     let (wanted, found): (Vec<_>, Vec<_>) = (text.lines().collect(), found.lines().collect());

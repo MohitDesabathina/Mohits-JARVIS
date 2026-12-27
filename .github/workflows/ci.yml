@@ -61,7 +61,13 @@ jobs:
         timeout-minutes: 10
         env:
           JARVIS_TEST_LINES: 1000000
+          JARVIS_DUMP: ${{ github.workspace }}/dump
         run: cargo test --locked --release -p jarvis-platform --test retype -- --ignored --nocapture --test-threads=1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: dump
+          path: dump
 
   installer:
     runs-on: windows-latest
