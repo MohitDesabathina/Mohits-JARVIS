@@ -38,7 +38,7 @@ use windows::core::{BOOL, GUID, HSTRING, PCWSTR, PWSTR, w};
 mod document;
 mod panes;
 
-use crate::names::{Match, closest, owns_window, pick};
+use crate::names::{Match, closest, owns_window, pick, site};
 
 const OPEN_WAIT: Duration = Duration::from_secs(6);
 const CLOSE_WAIT: Duration = Duration::from_secs(4);
@@ -97,7 +97,8 @@ pub fn app_called(name: &str) -> Option<String> {
     }
     let _com = Com::start().ok()?;
     let names: Vec<_> = installed_apps().ok()?.into_iter().map(|app| app.name).collect();
-    closest(name, &names).map(|index| names[index].clone())
+    let app = closest(name, &names).map(|index| names[index].clone());
+    app.or_else(|| site(name).map(|(site, _)| site.into()))
 }
 
 /// Only the query goes in the address, with everything but letters and digits escaped.
@@ -245,7 +246,13 @@ fn open(name: &str) -> Done {
     let names: Vec<_> = apps.iter().map(|app| app.name.clone()).collect();
     let app = match pick(name, &names) {
         Match::One(index) => &apps[index],
-        Match::None => return Err(format!("I can't find an app called \"{name}\".")),
+        Match::None => {
+            let Some((site, address)) = site(name) else {
+                return Err(format!("I can't find an app called \"{name}\"."));
+            };
+            launch(address)?;
+            return Ok(format!("I opened {site} in your browser."));
+        }
         Match::Several(found) => {
             let list: Vec<_> = found.iter().take(6).map(|i| names[*i].as_str()).collect();
             return Err(format!("Which one do you mean: {}?", list.join(", ")));

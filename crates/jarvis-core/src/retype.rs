@@ -49,12 +49,14 @@ const ENGLISH: Language = Language {
     left: &["left", "left-hand"],
     right: &["right", "right-hand"],
     verbs: &["type", "retype", "copy", "write", "rewrite", "transcribe"],
-    from: &["from", "what", "what's", "whatever"],
+    from: &["from", "what", "what's", "whatever", "see", "look", "read"],
     to: &["to", "into", "onto"],
     things: &["side", "hand", "window", "one", "notepad"],
     others: &[
-        "out", "the", "all", "everything", "of", "text", "words", "lines", "content", "contents",
-        "is", "you", "see", "on", "in", "it", "that", "that's", "and", "exactly", "same",
+        "out", "at", "then", "whole", "fast", "quickly", "automatically", "screen", "page",
+        "chrome", "browser", "citrix", "plus", "notepad++", "the", "all", "everything", "of",
+        "text", "words", "lines", "content", "contents", "is", "you", "on", "in", "it", "that",
+        "that's", "and", "exactly", "same",
     ],
     endings: &[],
     marks_follow: false,
@@ -67,15 +69,18 @@ const HINDI: Language = Language {
         "करो", "कर", "दो", "लिखो", "लिख", "दीजिए", "करें", "कीजिए", "karen", "kijiye", "karo", "kar",
         "do", "likho", "likh", "dijiye",
     ],
-    from: &["से", "का", "की", "वाला", "वाली", "se", "ka", "ki", "wala", "wali"],
+    from: &[
+        "से", "का", "की", "वाला", "वाली", "देखो", "देखकर", "dekho", "dekhkar", "se", "ka", "ki",
+        "wala", "wali",
+    ],
     to: &["में", "पर", "mein", "me", "par"],
     things: &[
         "तरफ", "ओर", "विंडो", "नोटपैड", "का", "की", "वाला", "वाली", "taraf", "side", "window",
         "notepad", "ka", "ki", "wala", "wali",
     ],
     others: &[
-        "टेक्स्ट", "text", "सब", "सारा", "पूरा", "कुछ", "टाइप", "कॉपी", "sab", "saara", "poora", "kuch",
-        "type", "copy",
+        "और", "aur", "जल्दी", "jaldi", "टेक्स्ट", "text", "सब", "सारा", "पूरा", "कुछ", "टाइप", "कॉपी",
+        "sab", "saara", "poora", "kuch", "type", "copy",
     ],
     endings: &[],
     marks_follow: true,
@@ -85,12 +90,15 @@ const TELUGU: Language = Language {
     left: &["ఎడమ", "లెఫ్ట్", "left", "edama"],
     right: &["కుడి", "రైట్", "right", "kudi"],
     verbs: &["చెయ్యి", "చేయి", "చేయండి", "రాయి", "cheyyi", "cheyi", "chey", "cheyandi", "raayi"],
-    from: &["నుండి", "నుంచి", "ఉన్న", "లోని", "nundi", "nunchi", "unna", "loni"],
+    from: &["నుండి", "నుంచి", "ఉన్న", "లోని", "nundi", "nunchi", "unna", "loni", "చూసి", "choosi"],
     to: &["లో", "లోకి", "కి", "lo", "loki", "ki"],
     things: &[
         "వైపు", "విండో", "నోట్ప్యాడ్", "ఉన్న", "లోని", "vaipu", "side", "window", "notepad", "unna", "loni",
     ],
-    others: &["టెక్స్ట్", "text", "అంతా", "మొత్తం", "టైప్", "కాపీ", "antha", "mottam", "type", "copy"],
+    others: &[
+        "త్వరగా", "twaraga", "టెక్స్ట్", "text", "అంతా", "మొత్తం", "టైప్", "కాపీ", "antha", "mottam", "type",
+        "copy",
+    ],
     endings: &[
         "లోకి", "లోని", "లో", "కి", "నుండి", "నుంచి", "వైపు", "loki", "loni", "lo", "ki", "nundi", "nunchi",
     ],
@@ -121,11 +129,18 @@ impl Language {
             parts.insert(at, stem);
         }
         let words = parts;
-        let verb = if self.marks_follow { words.last() } else { words.first() }?;
+        // "See the right side and type it on the left" begins with where to look.
+        let looks = !self.marks_follow && matches!(words.first(), Some(&("see" | "look" | "read")));
+        let verb = if self.marks_follow { words.last() } else { words.get(usize::from(looks)) };
+        let commands = if looks {
+            words.iter().any(|word| is(self.verbs, word))
+        } else {
+            verb.is_some_and(|verb| is(self.verbs, verb))
+        };
         let sided = |word: &str| is(self.left, word) || is(self.right, word);
         let about_windows = words.iter().any(|word| is(self.things, word))
             || words.windows(2).any(|two| two[0] == "the" && sided(two[1]));
-        if !is(self.verbs, verb) || !about_windows || !words.iter().all(|word| knows(word)) {
+        if !commands || !about_windows || !words.iter().all(|word| knows(word)) {
             return None;
         }
         let sides: Vec<_> = words
@@ -136,6 +151,11 @@ impl Language {
                 left.or(is(self.right, word).then_some(Side::Right)).map(|side| (at, side))
             })
             .collect();
+        if let ([(at, side)], false) = (&sides[..], self.marks_follow) {
+            // "Type what's on the right side": there is only one other side to type into.
+            let is_source = words[..*at].iter().any(|word| is(self.from, word));
+            return (is_source && !words.iter().any(|word| is(self.to, word))).then_some(*side);
+        }
         let [(first, one), (second, two)] = sides[..] else { return None };
         let marks = if self.marks_follow {
             [&words[first..second], &words[second..]]
@@ -157,7 +177,7 @@ impl Language {
         } else if to == [false; 2] {
             // "Type in the left ..." and "... in the left" also say where to type.
             let starts = words[1] == "in" && (first == 2 || first == 3 && words[2] == "the");
-            to = [starts, !starts && marks[1].contains(&"in")];
+            to = [starts, !starts && ["in", "on"].iter().any(|word| marks[1].contains(word))];
         }
         // Where it goes is the clearer sign. "Right ka text left mein" has both.
         match (to, from) {
@@ -204,6 +224,14 @@ mod tests {
             ("right side ka text left side mein likh do", Side::Right),
             ("right window se left window mein type kar dijiye", Side::Right),
             ("type in the left window the text on the right", Side::Right),
+            ("see the right side and type it fast on the left side", Side::Right),
+            ("look at the right window and type it in the left notepad", Side::Right),
+            ("read the left screen and copy it to the right notepad++", Side::Left),
+            ("type what's on the right side", Side::Right),
+            ("type the right side in the left notepad plus plus fast", Side::Right),
+            ("right side dekho aur left side mein type karo", Side::Right),
+            ("दाईं तरफ देखकर बाईं तरफ जल्दी टाइप करो", Side::Right),
+            ("కుడి వైపు చూసి ఎడమ వైపు త్వరగా టైప్ చేయి", Side::Right),
             ("type in the text from the right window into the left window", Side::Right),
             ("type in the text on the right to the left", Side::Right),
             ("write in the text from the left window to the right window", Side::Left),
@@ -224,6 +252,10 @@ mod tests {
     fn anything_unclear_is_not_a_command() {
         for text in [
             "copy the right window",
+            "see the right side",
+            "look at the right and the left",
+            "read what's on the left",
+            "type it into the right window",
             "type the right and the left",
             "copy right to right",
             "write a poem about the right to vote and the left",

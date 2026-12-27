@@ -12,6 +12,7 @@ use jarvis_voice::{Language, Progress, Voice};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
+use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, async_runtime};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt as _, ShortcutState};
@@ -50,6 +51,12 @@ async fn away<T: Send + 'static>(
     async_runtime::spawn_blocking(move || work(&engine)).await.map_err(told)?.map_err(told)
 }
 
+fn stop_everything(app: &AppHandle, engine: &Engine) -> jarvis_core::store::Result<()> {
+    app.state::<Arc<Voice>>().cancel();
+    let _ = app.emit("stopped", ()); // The interface stops talking. Fails only while closing.
+    engine.stop_all().map(drop)
+}
+
 #[tauri::command]
 async fn snapshot(engine: Shared<'_>) -> Reply<Snapshot> {
     away(engine, |engine| engine.snapshot()).await
@@ -61,9 +68,8 @@ async fn submit(engine: Shared<'_>, text: String) -> Reply<()> {
 }
 
 #[tauri::command]
-async fn stop_all(engine: Shared<'_>, voice: State<'_, Arc<Voice>>) -> Reply<()> {
-    voice.cancel();
-    away(engine, |engine| engine.stop_all().map(drop)).await
+async fn stop_all(app: AppHandle, engine: Shared<'_>) -> Reply<()> {
+    away(engine, move |engine| stop_everything(&app, engine)).await
 }
 
 #[tauri::command]
@@ -129,14 +135,19 @@ async fn install_speech(
     .await?
 }
 
-/// Listens to one request and returns its words. The interface submits them, as if
-/// they were typed.
+/// Listens to one request and submits it, as if it was typed. False if nobody spoke
+/// or it was stopped.
 #[tauri::command]
-async fn listen(
-    app: AppHandle,
-    engine: Shared<'_>,
-    voice: State<'_, Arc<Voice>>,
-) -> Reply<Option<String>> {
+async fn listen(app: AppHandle, engine: Shared<'_>, voice: State<'_, Arc<Voice>>) -> Reply<bool> {
+    // Read first, so a stop from here on ends this request.
+    let ticket = voice.ticket();
+    let stops = engine.as_ref().map_err(Clone::clone)?.stops();
+    let shows = |window: &tauri::WebviewWindow| {
+        window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true)
+    };
+    if !app.get_webview_window("main").is_some_and(|window| shows(&window)) {
+        return Ok(false); // Closed just after Talk was pressed.
+    }
     let voice = Arc::clone(&voice);
     away(engine, move |engine| {
         let (_, languages) = languages(engine)?;
@@ -152,7 +163,11 @@ async fn listen(
             Understood::Partly => 1,
             Understood::Yes => 2,
         };
-        Ok(voice.listen(&languages, progress, score))
+        Ok(match voice.listen(ticket, &languages, progress, score) {
+            Ok(Some(words)) => engine.submit_since(&words, stops).map(|()| true).map_err(told),
+            Ok(None) => Ok(false),
+            Err(error) => Err(error),
+        })
     })
     .await?
 }
@@ -284,7 +299,7 @@ fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     app.manage::<KeptAwake>(Arc::new(Mutex::new(awake)));
     let models = app.path().app_local_data_dir().unwrap_or_default().join("speech");
     let voice = Arc::new(Voice::new(models));
-    app.manage(Arc::clone(&voice));
+    app.manage(voice);
     let Ok(engine) = engine else {
         if let Some(window) = app.get_webview_window("main") {
             window.set_title("JARVIS could not start")?;
@@ -294,13 +309,11 @@ fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     watch_reminders(app.handle().clone(), Arc::clone(&engine));
 
     let stopper = Arc::clone(&engine);
-    let quiet = Arc::clone(&voice);
-    let shortcut = app.global_shortcut().on_shortcut(STOP_SHORTCUT, move |_, _, event| {
-        if event.state == ShortcutState::Pressed {
-            quiet.cancel();
-            if let Err(error) = stopper.stop_all() {
-                eprintln!("stop: {error}");
-            }
+    let shortcut = app.global_shortcut().on_shortcut(STOP_SHORTCUT, move |app, _, event| {
+        if event.state == ShortcutState::Pressed
+            && let Err(error) = stop_everything(app, &stopper)
+        {
+            eprintln!("stop: {error}");
         }
     });
     if let Err(error) = shortcut {
@@ -316,14 +329,14 @@ fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     if let Err(error) = talk {
         eprintln!("the talk shortcut is unavailable: {error}");
     }
-    if let Err(error) = add_tray(app, engine, voice) {
+    if let Err(error) = add_tray(app, engine) {
         // The window still works, and opening JARVIS again brings it back.
         eprintln!("the tray icon is unavailable: {error}");
     }
     Ok(())
 }
 
-fn add_tray(app: &tauri::App, engine: Arc<Engine>, voice: Arc<Voice>) -> tauri::Result<()> {
+fn add_tray(app: &tauri::App, engine: Arc<Engine>) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open JARVIS", true, None::<&str>)?;
     let stop = MenuItem::with_id(app, "stop", "Stop everything", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -333,8 +346,7 @@ fn add_tray(app: &tauri::App, engine: Arc<Engine>, voice: Arc<Voice>) -> tauri::
         .on_menu_event(move |app, event| match event.id().as_ref() {
             "open" => show(app),
             "stop" => {
-                voice.cancel();
-                if let Err(error) = engine.stop_all() {
+                if let Err(error) = stop_everything(app, &engine) {
                     eprintln!("stop: {error}");
                 }
             }
@@ -357,7 +369,25 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .setup(set_up)
+        // A reloaded window doesn't know that it was listening.
+        .on_page_load(|webview, page| {
+            if page.event() == PageLoadEvent::Started
+                && let Some(voice) = webview.try_state::<Arc<Voice>>()
+            {
+                voice.cancel();
+            }
+        })
         .on_window_event(|window, event| {
+            // The microphone is on only while the window can say so.
+            let gone = match event {
+                WindowEvent::CloseRequested { .. } => true,
+                WindowEvent::Resized(_) => window.is_minimized().unwrap_or(false),
+                _ => false,
+            };
+            if gone && let Some(voice) = window.try_state::<Arc<Voice>>() {
+                voice.cancel();
+                let _ = window.emit("stopped", ()); // Fails only while closing.
+            }
             // Closing the window keeps reminders running; the tray menu quits.
             // Without an engine there is no tray, so closing really closes.
             let started = window.try_state::<Startup>().is_some_and(|engine| engine.is_ok());

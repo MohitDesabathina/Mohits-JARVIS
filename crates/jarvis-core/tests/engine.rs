@@ -20,6 +20,9 @@ struct Seen {
     actions: Mutex<Vec<Action>>,
     /// While set, an action doesn't finish.
     busy: AtomicBool,
+    /// While set, finding an app doesn't finish.
+    slow_lookup: AtomicBool,
+    looking: AtomicBool,
 }
 
 struct Computer(Arc<Seen>);
@@ -42,6 +45,10 @@ impl Desktop for Computer {
         }
     }
     fn app_called(&self, name: &str) -> Option<String> {
+        self.0.looking.store(true, Ordering::SeqCst);
+        while self.0.slow_lookup.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(2));
+        }
         ["क्रोम", "chrome"].contains(&name).then(|| "Google Chrome".into())
     }
 }
@@ -211,4 +218,40 @@ fn a_refused_request_changes_nothing() {
     let long = format!("remind me to {} in 5 minutes", "x".repeat(60_000));
     assert!(world.engine.submit(&long).is_err());
     assert!(world.engine.store().reminders().expect("reminders").is_empty());
+}
+
+#[test]
+fn a_stop_while_a_request_is_being_understood_wins() {
+    let world = World::new();
+    world.seen.slow_lookup.store(true, Ordering::SeqCst);
+    thread::scope(|scope| {
+        let request = scope.spawn(|| world.engine.submit("open Chrome"));
+        world.until("looking", || world.seen.looking.load(Ordering::SeqCst));
+        world.engine.stop_all().expect("stop");
+        world.seen.slow_lookup.store(false, Ordering::SeqCst);
+        request.join().expect("no panic").expect("accepted");
+    });
+    let before = world.engine.stops();
+    world.engine.stop_all().expect("stop");
+    world.engine.submit_since("open Chrome", before).expect("accepted");
+    world.engine.submit_since("remember that I like tea", before).expect("accepted");
+    assert!(world.engine.store().recall("", 5).expect("memories").is_empty());
+    world.until("idle", || world.engine.snapshot().expect("a snapshot").phase == Phase::Idle);
+    assert!(world.actions().is_empty());
+}
+
+#[test]
+fn a_yes_answers_only_a_question_just_asked() {
+    let world = World::new();
+    let old = world.say("close Notepad").id;
+    world.say("what is 1+1");
+    let answer = world.say("sure").answer.expect("an answer");
+    assert!(answer.contains("close every Notepad window"), "{answer}");
+    assert_eq!(world.engine.store().task(old).expect("a task").state, "awaiting_approval");
+    assert!(world.actions().is_empty());
+    world.say("no");
+    let new = world.say("close Notepad").id;
+    world.say("yez"); // Misheard, so the question still stands.
+    world.say("yes");
+    world.until("closed", || world.engine.store().task(new).expect("a task").state == "succeeded");
 }

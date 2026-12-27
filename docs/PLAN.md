@@ -25,6 +25,13 @@ States: DONE (tested here), BUILT (written, not verified on the platform), NEXT,
 | T16 | Encrypted backup, export, retention | LATER | Restore tested |
 | T17 | Benchmarks against reference apps | LATER | Same tasks, same PC |
 
+## Known gaps
+
+- Closing Chrome also closes web apps that run in it, such as an installed ChatGPT.
+- "Close X" asks even when X isn't an app ("बत्ती बंद करो"). A yes then finds nothing.
+- A model download can't be stopped, only refused before it starts.
+- Outside Windows, the speech library that the build fetches isn't checked by us.
+
 ## Limits on Mohit's PC
 
 Smart App Control blocks unsigned programs, including Rust build scripts and JARVIS.

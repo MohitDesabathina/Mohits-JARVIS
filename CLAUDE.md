@@ -32,7 +32,8 @@ From Linux, check the Windows code with
 - Never read, copy or store credentials or a browser's cookies.
 - The microphone is on only while the window says Listening. Sound stays in memory,
   on this computer.
-- Every download is pinned by address, size and SHA-256.
+- Every speech model is pinned by address, size and SHA-256, and so is the Windows
+  speech library by SHA-256.
 - Every retry, queue, wait and output has a limit.
 - Use fixed argument lists, never a shell.
 - Logs and events never hold what was asked, answered or remembered.

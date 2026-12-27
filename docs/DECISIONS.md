@@ -18,6 +18,11 @@ Telugu use AI4Bharat's IndicConformer, converted by two small GitHub projects an
 pinned by hash. Telugu is unproven here: its publisher reports about one word in four
 wrong, and we had only a robotic test voice.
 
+**A better English model waits for real speech.** On 16 clips of synthetic Indian-accented
+English, NVIDIA's Parakeet 0.6B heard more than Whisper base and was as fast, but it adds
+480 MB and Whisper must stay to tell languages apart. Switch if Mohit's own voice shows
+that base isn't good enough.
+
 **Push to talk, no wake word yet.** The wake-word model missed most of our "Hey
 Jarvis" recordings, and an always-on microphone needs to be worth it.
 

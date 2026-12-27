@@ -137,12 +137,17 @@ fn assistant(name: &str) -> Option<Assistant> {
 /// "ask ChatGPT to explain X", "use Claude".
 fn ask(text: &str) -> Option<Action> {
     let rest = strip(text, &["use ", "ask ", "tell "])?;
+    let uses = strip(text, &["use "]).is_some();
     if let Some(assistant) = assistant(rest.trim_end_matches(['.', '!', '?', ' '])) {
         return Some(Action::Open(assistant.app().into()));
     }
     // Longest first, so "chat gpt" is not read as something else.
     rest.rmatch_indices([' ', ':', ',']).find_map(|(index, _)| {
-        let assistant = assistant(&rest[..index])?;
+        let name = &rest[..index];
+        if uses && name.eq_ignore_ascii_case("cloud") {
+            return None; // "use cloud storage"
+        }
+        let assistant = assistant(name)?;
         let question = rest[index..].trim_start_matches([' ', ':', ',']);
         let question = strip(question, &["to ", "for ", "about "]).unwrap_or(question);
         (!question.is_empty()).then(|| Action::Ask { assistant, question: question.into() })
@@ -247,6 +252,11 @@ fn small_number(text: &str) -> Option<i64> {
 /// A time that can mean only one thing: "6 pm" or "18:00", but not "6".
 fn clock_time(text: &str) -> Option<Time> {
     let text = text.trim().to_ascii_lowercase().replace('.', "");
+    match text.as_str() {
+        "noon" => return Time::new(12, 0, 0, 0).ok(),
+        "midnight" => return Time::new(0, 0, 0, 0).ok(),
+        _ => {}
+    }
     let (digits, half) = if let Some(digits) = text.strip_suffix("am") {
         (digits.trim(), Some(0))
     } else if let Some(digits) = text.strip_suffix("pm") {
@@ -269,6 +279,15 @@ fn delay(text: &str) -> Option<i64> {
     if text.trim() == "half an hour" {
         return Some(30);
     }
+    // "1 hour and 30 minutes"
+    if let Some((hours, minutes)) = text.trim().split_once(" hour")
+        && let Some((_, minutes)) = minutes.split_once(' ')
+    {
+        let minutes = minutes.strip_prefix("and ").unwrap_or(minutes);
+        let is_minutes = minutes.split(' ').nth(1).is_some_and(|unit| unit.starts_with("min"));
+        return delay(&format!("{hours} hour"))?
+            .checked_add(delay(minutes).filter(|_| is_minutes)?);
+    }
     let (count, unit) = text.trim().split_once(' ')?;
     let count = match count {
         "a" | "an" | "one" => 1,
@@ -287,7 +306,7 @@ const DAYS: &str = " monday tuesday wednesday thursday friday saturday sunday mo
     weds thu thur thurs fri sat sun day daily everyday week weekly weekday weekend fortnight \
     fortnightly month monthly quarterly year yearly annually every each hourly nightly tomorrow \
     tmr tmrw january february march april may june july august september october november december \
-    jan feb mar apr jun jul aug sep sept oct nov dec christmas easter ";
+    jan feb mar apr jun jul aug sep sept oct nov dec christmas easter diwali holi ";
 
 const ORDINALS: &str = " first second third fourth fifth sixth seventh eighth ninth tenth eleventh \
     twelfth thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth twentieth \
@@ -295,7 +314,7 @@ const ORDINALS: &str = " first second third fourth fifth sixth seventh eighth ni
 
 /// Whether the text names a day, as in "on Friday", "on the 5th" or "every day".
 /// "Friday's cake" does not.
-fn names_a_day(text: &str) -> bool {
+pub(crate) fn names_a_day(text: &str) -> bool {
     let text = text.to_ascii_lowercase().replace('\u{2019}', "'");
     let listed = |list: &str, word: &str| !word.is_empty() && list.contains(&format!(" {word} "));
     let words: Vec<_> = text
@@ -307,6 +326,7 @@ fn names_a_day(text: &str) -> bool {
         three[..2] == ["on", "the"] && three[2].split('-').any(|word| listed(ORDINALS, word))
     });
     on_the_nth
+        || text.contains("new year")
         || words.iter().any(|word| {
             let digits = word.trim_end_matches(|c: char| c.is_ascii_alphabetic());
             let is_nth = digits.parse::<u32>().is_ok()
@@ -321,14 +341,50 @@ fn names_a_day(text: &str) -> bool {
         })
 }
 
+/// Whether the text has a time of its own, as in "at 5 pm and". Setting only the other
+/// one would be wrong.
+fn holds_a_time(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let words: Vec<_> = text.split_whitespace().map(|word| word.trim_matches([',', '.'])).collect();
+    let has_time = |at: usize| {
+        let next = |count: usize| words.get(at + 1..at + 1 + count).map(|some| some.join(" "));
+        let clock = |time: String| {
+            let clear = time.contains(':') || time.ends_with(['m', 'n', 't']);
+            clear && clock_time(&time).is_some()
+        };
+        // "at 5 and at 6 pm"
+        let bare = words.get(at + 2) == Some(&"and")
+            && words.get(at + 1).is_some_and(|hour| small_number(hour).is_some());
+        match words[at] {
+            "at" => bare || (1..=2).filter_map(next).any(clock),
+            "in" => (2..=3).filter_map(next).any(|time| delay(&time).is_some()),
+            _ => false,
+        }
+    };
+    (0..words.len()).any(has_time)
+}
+
+/// Such as "10 minutes before the show".
+fn holds_a_gap(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let words: Vec<_> = text.split_whitespace().collect();
+    words.windows(3).any(|three| {
+        delay(&three[..2].join(" ")).is_some()
+            && ["before", "after", "until", "past"].contains(&three[2])
+    })
+}
+
 /// `what` is the rest of the reminder. If it names a day there is no answer, because
 /// a reminder on the wrong day is worse than a question.
 fn moment(when: &str, what: &str, now: &Zoned) -> Option<Zoned> {
-    if names_a_day(what) {
+    if names_a_day(what) || holds_a_time(what) {
         return None;
     }
-    if let Some(minutes) = strip(when, &["in "]).and_then(delay) {
+    if let Some(minutes) = strip(when, &["in ", "after "]).and_then(delay) {
         return now.checked_add(minutes.minutes()).ok();
+    }
+    if holds_a_gap(what) {
+        return None;
     }
     let (when, last) = match when.strip_suffix(" tomorrow") {
         Some(when) => (when, true),
@@ -363,7 +419,12 @@ fn reminder(text: &str, now: &Zoned) -> Option<Intent> {
     let timed = |starts: &[&str], what: &str| strip(text, starts).map(|t| format!("{what} {t}"));
     let rest = strip(text, &["remind me "])
         .map(Into::into)
-        .or_else(|| timed(&["set a reminder ", "set reminder ", "don't let me forget "], ""))
+        .or_else(|| {
+            timed(
+                &["set a reminder ", "set reminder ", "don't let me forget ", "don't forget "],
+                "",
+            )
+        })
         .or_else(|| {
             timed(&["set a timer for ", "set timer for ", "start a timer for "], "Timer in")
         })
@@ -388,7 +449,7 @@ fn parse_reminder(rest: &str, now: &Zoned) -> Option<Intent> {
     {
         return Some(intent);
     }
-    [" tomorrow ", " in ", " at "]
+    [" tomorrow ", " in ", " after ", " at "]
         .iter()
         .filter_map(|word| rest.rfind(word))
         .find_map(|split| build(&rest[..split], &rest[split + 1..]))
@@ -406,7 +467,8 @@ fn fixed_reply(text: &str, now: &Zoned) -> Option<Intent> {
         | "nevermind" | "forget it" => {
             return Some(Intent::Stop);
         }
-        "yes" | "yeah" | "yep" | "yes do it" | "do it" | "go ahead" | "yes go ahead" | "sure" => {
+        "yes" | "yeah" | "yep" | "yes do it" | "do it" | "go ahead" | "yes go ahead" | "sure"
+        | "okay" | "ok" | "yes yes" => {
             return Some(Intent::Yes);
         }
         "no" | "nope" | "no don't" | "don't" | "don't do it" => return Some(Intent::No),
@@ -469,8 +531,11 @@ pub fn parse(text: &str, now: &Zoned) -> Intent {
     let full = without_name(&tidy);
     let short = without_manners(&tidy);
     let lower = short.to_ascii_lowercase();
-    if let Some(intent) = fixed_reply(&lower, now) {
-        return intent;
+    let asks = full.trim_end().ends_with('?') && short.len() + 1 >= full.trim_end().len();
+    match fixed_reply(&lower.replace(',', ""), now) {
+        Some(Intent::Yes) if asks => return Intent::Unknown(full.into()), // "Sure?" isn't a yes.
+        Some(intent) => return intent,
+        None => {}
     }
     if let Some(change) = volume(&lower) {
         return Intent::Act(Action::Volume(change));
@@ -480,8 +545,9 @@ pub fn parse(text: &str, now: &Zoned) -> Intent {
     if !is_phrase && let Some(answer) = crate::arithmetic::answer(sum) {
         return Intent::Say(answer);
     }
-    let asks = full.trim_end().ends_with('?') && short.len() + 1 >= full.trim_end().len();
-    if !asks && let Some(fact) = strip(short, &["remember that ", "remember "]) {
+    if !asks
+        && let Some(fact) = strip(short, &["remember that ", "remember ", "don't forget that "])
+    {
         return Intent::Remember(fact.into());
     }
     if let Some(topic) = strip(short, &["what do you remember about "]) {
@@ -490,11 +556,27 @@ pub fn parse(text: &str, now: &Zoned) -> Intent {
     if let Some(intent) = reminder(short, now) {
         return intent;
     }
+    // Commands are short, and the limit keeps "don't don't don't ..." from nesting deeply.
+    let refused = strip(short, &["don't ", "dont ", "do not ", "never "])
+        .filter(|rest| rest.len() < 200)
+        .is_some_and(
+        |rest| matches!(parse(rest, now), Intent::Act(action) if !matches!(action, Action::Search(_))),
+    );
+    if refused || crate::indic::is_refusal(&tidy) {
+        return Intent::No;
+    }
     if let Some(from) = crate::retype::parse(short) {
         return Intent::Act(Action::Retype(from));
     }
     if let Some(action) = ask(short) {
         return Intent::Act(action);
+    }
+    // "Google kholo" opens Google. "Google cricket score" searches.
+    if strip(short, &["google "]).is_some()
+        && let Some(intent @ Intent::Act(Action::Open(_) | Action::Close(_))) =
+            crate::indic::parse(&tidy, now)
+    {
+        return intent;
     }
     if let Some(query) = search(short) {
         return Intent::Act(Action::Search(query));
@@ -574,6 +656,20 @@ mod tests {
                 "Type the text from the right window into the left one?",
                 Intent::Act(Action::Retype(Side::Right)),
             ),
+            ("Google kholo", open("google")),
+            ("google ko band karo", close("google")),
+            ("google cricket score", search("cricket score")),
+            ("don't close Chrome", Intent::No),
+            ("don't type the right window into the left window", Intent::No),
+            ("Please do not close Chrome.", Intent::No),
+            ("search mat karo", Intent::No),
+            ("Yes, do it.", Intent::Yes),
+            ("don't forget that I like tea", Intent::Remember("I like tea".into())),
+            ("don't know what to do", Intent::Unknown("don't know what to do".into())),
+            ("never gonna give you up", Intent::Unknown("never gonna give you up".into())),
+            ("sure?", Intent::Unknown("sure?".into())),
+            ("use cloud storage", Intent::Unknown("use cloud storage".into())),
+            ("ask cloud to explain monads", ask(Assistant::Claude, "explain monads")),
         ] {
             assert_eq!(parse(text, &now()), expected, "{text}");
         }
@@ -624,6 +720,17 @@ mod tests {
                 "2026-12-27T18:00",
             ),
             ("remind me to call Sam at 18:15", "call Sam", "2026-12-27T18:15"),
+            ("don't forget to call mom at 9 pm", "call mom", "2026-12-27T21:00"),
+            ("remind me at 6 pm to look at 20 photos", "look at 20 photos", "2026-12-27T18:00"),
+            (
+                "remind me in 5 minutes to take medicine 30 minutes before food",
+                "take medicine 30 minutes before food", "2026-12-27T17:35",
+            ),
+            ("remind me at 6 pm to join the 7 pm call", "join the 7 pm call", "2026-12-27T18:00"),
+            ("remind me to eat in 2 hours 30 minutes", "eat", "2026-12-27T20:00"),
+            ("set a timer for 1 hour and 30 minutes", "Timer", "2026-12-27T19:00"),
+            ("remind me to eat after 10 minutes", "eat", "2026-12-27T17:40"),
+            ("remind me to eat at noon", "eat", "2026-12-28T12:00"),
         ] {
             let at = format!("{at}:00[America/New_York]").parse().expect("a valid time");
             assert_eq!(parse(text, &now()), Intent::Remind { text: what.into(), at }, "{text}");
@@ -646,11 +753,22 @@ mod tests {
             "remind me on Friday to call Sam in 20 minutes",
             "remind me to stretch every day tomorrow at 9am",
             "remind me to call Sam this evening at 5pm", "remind me to call Sam at 5pm today",
-            "remind me to call Sam today at 5pm",
+            "remind me to call Sam today at 5pm", "remind me 10 minutes before the show at 6 pm",
+            "remind me to call Sam at 5 pm and at 9 pm",
+            "remind me to call Sam at 18:30 and at 9 pm",
+            "remind me to call Sam at noon and at 8 pm", "remind me to call Sam at 5 and at 6 pm",
+            "remind me to call Sam at 7 pm, at 9 pm", "remind me to eat in an hour and at 9 pm",
+            "remind me to eat in 10 minutes and in 20 minutes",
+            "remind me to call Sam on New Year's Eve at 6 pm",
         ] {
             let Intent::Say(reply) = parse(text, &now()) else { panic!("{text}") };
             assert!(reply.starts_with("When"), "{text}");
         }
+    }
+
+    #[test]
+    fn repeated_words_do_not_nest() {
+        let _ = parse(&"please don't ".repeat(4_000), &now());
     }
 
     proptest! {
