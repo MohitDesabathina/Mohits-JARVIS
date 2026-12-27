@@ -4,7 +4,6 @@
 
 pub mod arithmetic;
 pub mod engine;
+mod indic;
 pub mod intent;
-pub mod process;
-pub mod provider;
 pub mod store;

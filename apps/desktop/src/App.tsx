@@ -1,22 +1,44 @@
 import { type FormEvent, type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
-import { api, type Snapshot } from "./api";
+import { api, type Language, type Snapshot, type Speech, type Task } from "./api";
 import { Conversation } from "./Conversation";
 import { Orb, type OrbState } from "./Orb";
-import { Memory, Providers, Reminders, Settings } from "./Panels";
+import { Memory, Reminders, Settings } from "./Panels";
 import { hush, speak } from "./speech";
 
-const TABS = ["Providers", "Memory", "Reminders", "Settings"] as const;
+const TABS = ["Reminders", "Memory", "Settings"] as const;
 type Tab = (typeof TABS)[number];
+
+function toSay(task: Task): string | null {
+  switch (task.state) {
+    case "succeeded":
+      return task.answer;
+    case "failed":
+      return task.error;
+    case "awaiting_approval":
+      return task.effect && `${task.effect}?`;
+    default:
+      return null;
+  }
+}
 
 export function App() {
   const [data, setData] = useState<Snapshot | null>(null);
   const [problem, setProblem] = useState("");
   const [text, setText] = useState("");
-  const [tab, setTab] = useState<Tab>("Providers");
+  const [tab, setTab] = useState<Tab>("Reminders");
   const [speaking, setSpeaking] = useState(false);
   const [aloud, setAloud] = useState(() => localStorage.getItem("aloud") === "yes");
+  const [speech, setSpeech] = useState<Speech | null>(null);
+  const [offer, setOffer] = useState(false);
+  const [download, setDownload] = useState<number | null>(null);
+  const [mic, setMic] = useState<"off" | "listening" | "transcribing">("off");
+  const [level, setLevel] = useState(0);
+  const micOn = useRef(false);
+  const stopped = useRef(false);
+  /** Whether the last request was spoken, so its answer should be too. */
+  const spoke = useRef(false);
   const loads = useRef(0);
-  const heard = useRef<Set<number> | null>(null);
+  const heard = useRef<Set<string> | null>(null);
 
   const load = useCallback(async () => {
     const turn = ++loads.current;
@@ -46,25 +68,103 @@ export function App() {
     };
   }, [load]);
 
-  // Reads each new answer once, in the order they arrive, and never the ones
-  // from before this launch.
+  // Says each new answer, failure and question once, in the order they arrive, and
+  // never the ones from before this launch.
   useEffect(() => {
     if (!data) return;
-    const answered = data.tasks.filter((task) => task.state === "succeeded");
+    const news = data.tasks.flatMap((task) => {
+      const words = toSay(task);
+      return words ? [{ key: `${task.id} ${task.state}`, words }] : [];
+    });
     const before = heard.current;
-    heard.current = new Set(answered.map((task) => task.id));
-    if (!before || !aloud) return;
-    for (const task of answered.filter(({ id }) => !before.has(id))) {
-      speak(task.answer ?? "", setSpeaking).then((spoke) => {
-        if (!spoke) setProblem("This computer has no installed voice to read answers with.");
+    heard.current = new Set(news.map(({ key }) => key));
+    // The microphone would hear JARVIS too.
+    if (!before || !(aloud || spoke.current) || micOn.current) return;
+    for (const { words } of news.filter(({ key }) => !before.has(key))) {
+      speak(words, setSpeaking).then((said) => {
+        if (!said) setProblem("This computer has no installed voice to read answers with.");
       });
     }
   }, [data, aloud]);
+
+  const loadSpeech = useCallback(
+    () => api.speech().then(setSpeech, (error: unknown) => setProblem(String(error))),
+    [],
+  );
+
+  const talk = useCallback(async () => {
+    if (micOn.current) {
+      act(api.finishListening()); // A second press means "that's all".
+      return;
+    }
+    if (!speech) return;
+    if (speech.download_mb > 0) {
+      setOffer(true);
+      return;
+    }
+    micOn.current = true;
+    stopped.current = false;
+    hush(); // JARVIS stops talking when you start.
+    setProblem("");
+    setLevel(0);
+    setMic("listening");
+    try {
+      const words = await api.listen();
+      if (words) {
+        spoke.current = true;
+        act(api.submit(words));
+      } else if (!stopped.current) {
+        setProblem("I didn't hear anything.");
+      }
+    } catch (error) {
+      setProblem(String(error));
+    } finally {
+      micOn.current = false;
+      setMic("off");
+    }
+  }, [act, speech]);
+
+  useEffect(() => {
+    loadSpeech();
+  }, [loadSpeech]);
+
+  useEffect(() => {
+    const events = [
+      api.onTalk(talk),
+      api.onHearing((heard) => {
+        if (!micOn.current) return;
+        if (heard === null) setMic("transcribing");
+        else setLevel(heard);
+      }),
+      api.onDownload(setDownload),
+    ];
+    for (const event of events) event.catch((error: unknown) => setProblem(String(error)));
+    return () => {
+      for (const event of events) event.then((stop) => stop()).catch(() => undefined);
+    };
+  }, [talk]);
+
+  const install = () => {
+    setDownload(0);
+    act(
+      api
+        .installSpeech()
+        .then(() => setOffer(false))
+        .finally(() => {
+          setDownload(null);
+          loadSpeech();
+        }),
+    );
+  };
+
+  const setLanguage = (language: Language) =>
+    act(api.setSpeechLanguage(language).finally(loadSpeech));
 
   const send = (event?: FormEvent) => {
     event?.preventDefault();
     const request = text.trim();
     if (!request) return;
+    spoke.current = false;
     hush();
     setText("");
     act(
@@ -84,14 +184,22 @@ export function App() {
 
   const stopEverything = () => {
     hush();
+    stopped.current = true;
     act(api.stopAll());
   };
 
   if (!data) return <main className="loading">{problem || "Starting…"}</main>;
 
   const phase: OrbState =
-    data.phase === "idle" ? (problem ? "error" : speaking ? "speaking" : "idle") : data.phase;
-  const needsProvider = data.route !== "local" && !data.providers.some((p) => p.allowed);
+    mic !== "off"
+      ? mic
+      : data.phase !== "idle"
+        ? data.phase
+        : problem
+          ? "error"
+          : speaking
+            ? "speaking"
+            : "idle";
 
   return (
     <div className="layout">
@@ -115,7 +223,6 @@ export function App() {
           ))}
         </div>
         <div role="tabpanel" id="panel" aria-labelledby={`tab-${tab}`} className="panel">
-          {tab === "Providers" && <Providers data={data} act={act} />}
           {tab === "Memory" && <Memory data={data} act={act} />}
           {tab === "Reminders" && <Reminders data={data} act={act} />}
           {tab === "Settings" && (
@@ -123,6 +230,8 @@ export function App() {
               data={data}
               act={act}
               aloud={aloud}
+              language={speech?.language ?? "automatic"}
+              setLanguage={setLanguage}
               setAloud={(on) => {
                 localStorage.setItem("aloud", on ? "yes" : "no");
                 if (!on) hush();
@@ -137,11 +246,26 @@ export function App() {
         <div className="scroll">
           <Conversation tasks={data.tasks} act={act} />
         </div>
-        {needsProvider && (
-          <p className="notice">
-            Questions need an AI. Turn on Claude or ChatGPT under{" "}
-            <button onClick={() => setTab("Providers")}>Providers</button>
-          </p>
+        {offer && speech && speech.download_mb > 0 && (
+          <div className="notice">
+            {download === null ? (
+              <>
+                <p>
+                  To understand speech on this PC, JARVIS needs a free, one-time download of{" "}
+                  {speech.download_mb} MB. Your voice then never leaves the PC.
+                </p>
+                <button className="primary" onClick={install}>
+                  Download
+                </button>
+                <button onClick={() => setOffer(false)}>Not now</button>
+              </>
+            ) : (
+              <label>
+                Downloading speech understanding: {download}%
+                <progress max={100} value={download} />
+              </label>
+            )}
+          </div>
         )}
         {problem && (
           <p className="problem" role="alert">
@@ -151,14 +275,25 @@ export function App() {
         <form onSubmit={send}>
           <textarea
             aria-label="Ask or tell JARVIS"
-            placeholder="Ask or tell JARVIS…"
+            placeholder="Press Talk, or type here…"
             rows={2}
             value={text}
             onChange={(event) => setText(event.target.value)}
             onKeyDown={onKey}
             autoFocus
           />
-          <button className="primary" disabled={!text.trim()}>
+          <button
+            type="button"
+            className={mic === "listening" ? "mic on" : "mic primary"}
+            aria-pressed={mic === "listening"}
+            disabled={mic === "transcribing"}
+            onClick={talk}
+            title="Ctrl+Alt+Space"
+          >
+            {mic === "listening" ? "Done" : "Talk"}
+            <meter max={1} value={mic === "listening" ? level : 0} aria-hidden="true" />
+          </button>
+          <button disabled={!text.trim()}>
             Send
           </button>
         </form>

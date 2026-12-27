@@ -3,27 +3,28 @@
 **Tauri 2, Rust, React, SQLite.** Mohit's preferred stack. Small installer, one
 language for all privileged code.
 
-**Threads, not Tokio, in the core.** At most two AI calls run at once and each
-waits on one process. Tauri brings its own runtime for the window.
+**Threads, not Tokio, in the core.** Little runs at once. Tauri brings its own
+runtime for the window.
 
-**Subscriptions through the official tools.** Anthropic's
-[legal page](https://code.claude.com/docs/en/legal-and-compliance) allows a
-person to sign in to the unmodified Claude Code with their own plan, and forbids
-an app from offering that login or passing plan credentials on for its users.
-`claude -p` [counts against plan limits](https://support.claude.com/en/articles/15036540).
-Codex is [included in ChatGPT plans](https://help.openai.com/en/articles/11369540).
-So JARVIS runs the tools on Mohit's own computer and never handles a sign-in. It
-is personal software: giving it to other people needs a fresh look at the terms.
+**No AI providers** (Mohit, 2026-12-27, replacing the brief's section 24). ChatGPT and
+Claude are ordinary apps. JARVIS copies the question and opens the app, and the person
+pastes it. It doesn't type or read there, which keeps to the providers' terms and
+needs no setup. The price is that JARVIS itself understands only the phrasings it was
+given. Questions it can't answer go to a web search.
 
-**Web research uses the tools' own search.** It is supported, gives sources and
-needs no scraping. Reading pages in Chrome comes with browser control.
+**Speech runs on the computer.** It is free, private and works offline. Whisper base
+handles English. Whisper small dropped and misheard Hindi in our tests, so Hindi and
+Telugu use AI4Bharat's IndicConformer, converted by two small GitHub projects and
+pinned by hash. Telugu is unproven here: its publisher reports about one word in four
+wrong, and we had only a robotic test voice.
 
-**Allowance is shown as unknown.** Neither tool reports it in the mode we use.
+**Push to talk, no wake word yet.** The wake-word model missed most of our "Hey
+Jarvis" recordings, and an always-on microphone needs to be worth it.
+
+**The Windows build links the C runtime statically**, because the ready-made speech
+library does.
 
 **Closing an app always asks.** It can lose work. Opening one never does.
-
-**No AI-driven actions yet.** They need the approval, takeover and verification
-work in `docs/PLAN.md` first.
 
 **Reference code.** Nothing was copied. EricTechPro/jarvis is AGPL, so it is for
 ideas only. OpenUltron is a renamed fork of Stanford's OpenJarvis (Apache 2.0).
@@ -33,9 +34,12 @@ ideas only. OpenUltron is a renamed fork of Stanford's OpenJarvis (Apache 2.0).
 | Dependency | Purpose |
 | --- | --- |
 | rusqlite (bundled) | SQLite with full-text search, same version everywhere |
-| serde, serde_json | Typed data between store, tools and interface |
+| serde, serde_json | Typed data between store and interface |
 | jiff | Correct local time and daylight saving for reminders |
-| libc, windows | Process-tree control; Windows apps, windows and volume |
+| windows | Windows apps, windows, volume, clipboard and staying awake |
+| sherpa-onnx | Runs the speech models |
+| cpal | Microphone on Windows and macOS |
+| ureq, sha2, bzip2, tar | Fetch, check and unpack the speech models |
 | tauri and its official plugins | Window, tray, shortcut, notifications, startup, links |
 | react, react-dom | Interface |
 | react-markdown, remark-gfm | Shows answers without ever rendering raw HTML |

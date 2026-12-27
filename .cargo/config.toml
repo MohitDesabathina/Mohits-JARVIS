@@ -1,0 +1,4 @@
+# The speech library is built with the static C runtime, and one program can't mix
+# two. It also means JARVIS needs no separate Visual C++ download.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -5,11 +5,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use jarvis_core::engine::{Engine, Snapshot};
-use jarvis_core::intent::Route;
-use jarvis_core::provider::{Claude, Codex};
+use jarvis_core::engine::{Engine, Snapshot, Understood};
 use jarvis_core::store::Store;
 use jarvis_platform::{Awake, ThisComputer};
+use jarvis_voice::{Language, Progress, Voice};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -19,6 +18,8 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt as _, ShortcutState};
 use tauri_plugin_notification::NotificationExt as _;
 
 const STOP_SHORTCUT: &str = "Ctrl+Alt+Backspace";
+const TALK_SHORTCUT: &str = "Ctrl+Alt+Space";
+const SPEECH: &str = "speech_language";
 const KEEP_AWAKE: &str = "keep_awake";
 const REMINDER_CHECK: Duration = Duration::from_secs(5);
 
@@ -60,7 +61,8 @@ async fn submit(engine: Shared<'_>, text: String) -> Reply<()> {
 }
 
 #[tauri::command]
-async fn stop_all(engine: Shared<'_>) -> Reply<()> {
+async fn stop_all(engine: Shared<'_>, voice: State<'_, Arc<Voice>>) -> Reply<()> {
+    voice.cancel();
     away(engine, |engine| engine.stop_all().map(drop)).await
 }
 
@@ -74,40 +76,90 @@ async fn approve(engine: Shared<'_>, id: i64) -> Reply<()> {
     away(engine, move |engine| engine.approve(id)).await
 }
 
-#[tauri::command]
-async fn resume(engine: Shared<'_>, id: i64) -> Reply<()> {
-    away(engine, move |engine| engine.resume(id)).await
-}
-
-#[tauri::command]
-async fn set_route(engine: Shared<'_>, route: Route) -> Reply<()> {
-    away(engine, move |engine| engine.set_route(route)).await
-}
-
-#[tauri::command]
-async fn set_provider(
-    engine: Shared<'_>,
-    name: String,
-    allowed: bool,
-    daily_calls: i64,
-) -> Reply<()> {
-    away(engine, move |engine| engine.store().set_provider(&name, allowed, daily_calls)).await
+/// The languages to listen for. "automatic" is all of them.
+fn languages(engine: &Engine) -> jarvis_core::store::Result<(String, Vec<Language>)> {
+    let choice = engine.store().setting(SPEECH)?.unwrap_or_else(|| "automatic".into());
+    let languages = match choice.as_str() {
+        "english" => vec![Language::English],
+        "hindi" => vec![Language::Hindi],
+        "telugu" => vec![Language::Telugu],
+        _ => Language::ALL.to_vec(),
+    };
+    Ok((choice, languages))
 }
 
 #[derive(Serialize)]
-struct SignIn {
-    name: String,
-    /// `None` when the sign-in is good.
-    problem: Option<String>,
+struct Speech {
+    language: String,
+    /// What is left to download before JARVIS can listen. 0 means it is ready.
+    download_mb: u64,
 }
 
 #[tauri::command]
-async fn check_sign_ins(engine: Shared<'_>) -> Reply<Vec<SignIn>> {
-    away(engine, |engine| {
-        let results = engine.check_sign_ins().into_iter();
-        Ok(results.map(|(name, result)| SignIn { name, problem: result.err() }).collect())
+async fn speech(engine: Shared<'_>, voice: State<'_, Arc<Voice>>) -> Reply<Speech> {
+    let voice = Arc::clone(&voice);
+    away(engine, move |engine| {
+        let (language, languages) = languages(engine)?;
+        Ok(Speech { language, download_mb: voice.megabytes(&languages) })
     })
     .await
+}
+
+#[tauri::command]
+async fn set_speech_language(engine: Shared<'_>, language: String) -> Reply<()> {
+    if !["automatic", "english", "hindi", "telugu"].contains(&language.as_str()) {
+        return Err("That language isn't available.".into());
+    }
+    away(engine, move |engine| engine.store().set_setting(SPEECH, &language)).await
+}
+
+#[tauri::command]
+async fn install_speech(
+    app: AppHandle,
+    engine: Shared<'_>,
+    voice: State<'_, Arc<Voice>>,
+) -> Reply<()> {
+    let voice = Arc::clone(&voice);
+    away(engine, move |engine| {
+        let (_, languages) = languages(engine)?;
+        Ok(voice.install(&languages, |percent| {
+            let _ = app.emit("speech-download", percent); // Fails only while closing.
+        }))
+    })
+    .await?
+}
+
+/// Listens to one request and returns its words. The interface submits them, as if
+/// they were typed.
+#[tauri::command]
+async fn listen(
+    app: AppHandle,
+    engine: Shared<'_>,
+    voice: State<'_, Arc<Voice>>,
+) -> Reply<Option<String>> {
+    let voice = Arc::clone(&voice);
+    away(engine, move |engine| {
+        let (_, languages) = languages(engine)?;
+        let progress = |progress| {
+            let level = match progress {
+                Progress::Listening(level) => Some(level),
+                Progress::Transcribing => None,
+            };
+            let _ = app.emit("hearing", level); // Fails only while closing.
+        };
+        let score = |text: &str| match engine.understands(text) {
+            Understood::No => 0,
+            Understood::Partly => 1,
+            Understood::Yes => 2,
+        };
+        Ok(voice.listen(&languages, progress, score))
+    })
+    .await?
+}
+
+#[tauri::command]
+fn finish_listening(voice: State<'_, Arc<Voice>>) {
+    voice.finish();
 }
 
 #[tauri::command]
@@ -200,6 +252,9 @@ fn watch_reminders(app: AppHandle, engine: Arc<Engine>) {
                         let notice = notice.title("Reminder from JARVIS").body(&reminder.text);
                         if let Err(error) = notice.show() {
                             eprintln!("a reminder could not be announced: {error}");
+                            if let Err(error) = engine.store().announce_again(reminder.id) {
+                                eprintln!("and it can't be tried again: {error}");
+                            }
                         }
                     }
                     if !due.is_empty() {
@@ -217,15 +272,9 @@ fn start_engine(app: &AppHandle) -> Startup {
     let folder = app.path().app_local_data_dir().map_err(told)?;
     let store = Store::open(&folder, now_ms).map_err(told)?;
     let handle = app.clone();
-    Ok(Engine::new(
-        store,
-        vec![Box::new(Claude), Box::new(Codex)],
-        Box::new(ThisComputer),
-        Duration::from_secs(1),
-        move || {
-            let _ = handle.emit("changed", ()); // Fails only while the app is closing.
-        },
-    ))
+    Ok(Engine::new(store, Box::new(ThisComputer), move || {
+        let _ = handle.emit("changed", ()); // Fails only while the app is closing.
+    }))
 }
 
 fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
@@ -233,6 +282,9 @@ fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(engine.clone());
     let awake = engine.as_ref().ok().and_then(|engine| keep_awake(engine));
     app.manage::<KeptAwake>(Arc::new(Mutex::new(awake)));
+    let models = app.path().app_local_data_dir().unwrap_or_default().join("speech");
+    let voice = Arc::new(Voice::new(models));
+    app.manage(Arc::clone(&voice));
     let Ok(engine) = engine else {
         if let Some(window) = app.get_webview_window("main") {
             window.set_title("JARVIS could not start")?;
@@ -242,25 +294,36 @@ fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     watch_reminders(app.handle().clone(), Arc::clone(&engine));
 
     let stopper = Arc::clone(&engine);
+    let quiet = Arc::clone(&voice);
     let shortcut = app.global_shortcut().on_shortcut(STOP_SHORTCUT, move |_, _, event| {
-        if event.state == ShortcutState::Pressed
-            && let Err(error) = stopper.stop_all()
-        {
-            eprintln!("stop: {error}");
+        if event.state == ShortcutState::Pressed {
+            quiet.cancel();
+            if let Err(error) = stopper.stop_all() {
+                eprintln!("stop: {error}");
+            }
         }
     });
     if let Err(error) = shortcut {
         // Another app may hold the keys. The Stop button and tray still work.
         eprintln!("the stop shortcut is unavailable: {error}");
     }
-    if let Err(error) = add_tray(app, engine) {
+    let talk = app.global_shortcut().on_shortcut(TALK_SHORTCUT, |app, _, event| {
+        if event.state == ShortcutState::Pressed {
+            show(app);
+            let _ = app.emit("talk", ()); // The interface listens, so its state stays true.
+        }
+    });
+    if let Err(error) = talk {
+        eprintln!("the talk shortcut is unavailable: {error}");
+    }
+    if let Err(error) = add_tray(app, engine, voice) {
         // The window still works, and opening JARVIS again brings it back.
         eprintln!("the tray icon is unavailable: {error}");
     }
     Ok(())
 }
 
-fn add_tray(app: &tauri::App, engine: Arc<Engine>) -> tauri::Result<()> {
+fn add_tray(app: &tauri::App, engine: Arc<Engine>, voice: Arc<Voice>) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open JARVIS", true, None::<&str>)?;
     let stop = MenuItem::with_id(app, "stop", "Stop everything", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -270,6 +333,7 @@ fn add_tray(app: &tauri::App, engine: Arc<Engine>) -> tauri::Result<()> {
         .on_menu_event(move |app, event| match event.id().as_ref() {
             "open" => show(app),
             "stop" => {
+                voice.cancel();
                 if let Err(error) = engine.stop_all() {
                     eprintln!("stop: {error}");
                 }
@@ -305,23 +369,9 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            snapshot,
-            submit,
-            stop_all,
-            stop,
-            approve,
-            resume,
-            set_route,
-            set_provider,
-            check_sign_ins,
-            set_owner,
-            forget,
-            delete_reminder,
-            clear_history,
-            starts_with_computer,
-            set_starts_with_computer,
-            keeps_awake,
-            set_keeps_awake
+            snapshot, submit, stop_all, stop, approve, speech, set_speech_language, install_speech,
+            listen, finish_listening, set_owner, forget, delete_reminder, clear_history,
+            starts_with_computer, set_starts_with_computer, keeps_awake, set_keeps_awake
         ])
         .run(tauri::generate_context!());
     if let Err(error) = result {

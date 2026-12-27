@@ -224,18 +224,8 @@ mod tests {
     fn declines_what_is_not_a_sum() {
         let long = "1+".repeat(150) + "1";
         for text in [
-            "",
-            "42",
-            "1+",
-            "(1+2",
-            "1 2",
-            "1..2+1",
-            "1.+2",
-            "2^999",
-            "2^0.5",
-            "9^200",
-            "1/0 or not",
-            &long,
+            "", "42", "1+", "(1+2", "1 2", "1..2+1", "1.+2", "2^999", "2^0.5", "9^200",
+            "1/0 or not", &long,
         ] {
             assert_eq!(answer(text), None, "{text}");
         }

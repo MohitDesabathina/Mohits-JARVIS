@@ -30,7 +30,9 @@ let turn = 0;
 export async function speak(text: string, onChange: (on: boolean) => void): Promise<boolean> {
   const mine = turn;
   const voices = await installedVoices();
-  const voice = voices.find((each) => each.lang.startsWith("en")) ?? voices[0];
+  const language = /[\u0c00-\u0c7f]/.test(text) ? "te" : /[\u0900-\u097f]/.test(text) ? "hi" : "en";
+  const speaks = (code: string) => voices.find((each) => each.lang.startsWith(code));
+  const voice = speaks(language) ?? speaks("en") ?? voices[0];
   if (!voice) return false;
   if (mine !== turn) return true; // Silenced while the voices loaded.
   const speech = new SpeechSynthesisUtterance(spoken(text));

@@ -4,8 +4,8 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use jarvis_core::intent::{Action, Volume};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+use jarvis_core::intent::{Action, Assistant, Volume};
+use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
@@ -13,6 +13,11 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize, IBindCtx,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
@@ -29,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, GUID, HSTRING, PCWSTR, PWSTR, w};
 
-use crate::names::{Match, owns_window, pick};
+use crate::names::{Match, closest, owns_window, pick};
 
 const OPEN_WAIT: Duration = Duration::from_secs(6);
 const CLOSE_WAIT: Duration = Duration::from_secs(4);
@@ -65,6 +70,8 @@ pub fn run(action: &Action) -> Done {
         Action::Open(name) => open(name),
         Action::Close(name) => close(name),
         Action::Volume(change) => volume(*change),
+        Action::Search(query) => search(query),
+        Action::Ask { assistant, question } => ask(*assistant, question),
     }
 }
 
@@ -76,6 +83,78 @@ fn take(text: PWSTR) -> String {
         let copy = text.to_string().unwrap_or_default();
         CoTaskMemFree(Some(text.0.cast()));
         copy
+    }
+}
+
+pub fn app_called(name: &str) -> Option<String> {
+    if let Some((label, _)) = known_folder(name) {
+        return Some(label.into());
+    }
+    let _com = Com::start().ok()?;
+    let names: Vec<_> = installed_apps().ok()?.into_iter().map(|app| app.name).collect();
+    closest(name, &names).map(|index| names[index].clone())
+}
+
+/// Only the query goes in the address, with everything but letters and digits escaped.
+fn search(query: &str) -> Done {
+    let escaped: String = query
+        .bytes()
+        .map(|byte| match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => char::from(byte).to_string(),
+            _ => format!("%{byte:02X}"),
+        })
+        .collect();
+    launch(&format!("https://www.google.com/search?q={escaped}"))?;
+    Ok(format!("I searched the web for \"{query}\" in your browser."))
+}
+
+/// Hands a question over by the clipboard. The person pastes and sends it, so JARVIS
+/// never operates the other app.
+fn ask(assistant: Assistant, question: &str) -> Done {
+    copy(question)?;
+    let app = assistant.app();
+    let site = match assistant {
+        Assistant::ChatGpt => "https://chatgpt.com/",
+        Assistant::Claude => "https://claude.ai/new",
+    };
+    let place = if app_called(app).as_deref() == Some(app) {
+        open(app)?;
+        app.to_string()
+    } else {
+        launch(site)?;
+        format!("{app}'s website")
+    };
+    Ok(format!("I opened {place} and copied your question. Press Ctrl+V there, then Enter."))
+}
+
+fn copy(text: &str) -> Result<(), String> {
+    let text: Vec<u16> = text.encode_utf16().filter(|unit| *unit != 0).chain([0]).collect();
+    let refused = |error| format!("I couldn't copy your question. {}", told(error));
+    // SAFETY: the memory is as long as the text and is unlocked before Windows takes
+    // it. If Windows doesn't take it, this frees it. The clipboard is always closed.
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, size_of_val(&text[..])).map_err(refused)?;
+        let target = GlobalLock(memory).cast::<u16>();
+        if target.is_null() {
+            let _ = GlobalFree(Some(memory));
+            return Err("I couldn't copy your question.".into());
+        }
+        std::ptr::copy_nonoverlapping(text.as_ptr(), target, text.len());
+        let _ = GlobalUnlock(memory); // Reports "not locked", which is what is wanted.
+        let opened = wait_until(Duration::from_secs(1), || OpenClipboard(None).is_ok());
+        let result = if opened {
+            let result = EmptyClipboard().and_then(|()| {
+                SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(memory.0))).map(drop)
+            });
+            let _ = CloseClipboard();
+            result.map_err(refused)
+        } else {
+            Err("Another app is using the clipboard, so I couldn't copy your question.".into())
+        };
+        if result.is_err() {
+            let _ = GlobalFree(Some(memory));
+        }
+        result
     }
 }
 
@@ -303,6 +382,8 @@ fn volume(change: Volume) -> Done {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::GetClipboardData;
 
     #[test]
     fn finds_installed_apps() {
@@ -310,6 +391,23 @@ mod tests {
         let apps = installed_apps().expect("the Start menu");
         assert!(!apps.is_empty());
         assert!(apps.iter().all(|app| !app.id.is_empty()));
+    }
+
+    #[test]
+    fn copies_text_in_any_script() {
+        for text in ["What is recursion?", "क्रोम తెలుగు 🙂"] {
+            copy(text).expect("copied");
+            // SAFETY: the clipboard is open while its memory is read, then closed.
+            let found = unsafe {
+                OpenClipboard(None).expect("the clipboard");
+                let data = GetClipboardData(u32::from(CF_UNICODETEXT.0)).expect("text");
+                let found = PWSTR(GlobalLock(HGLOBAL(data.0)).cast()).to_string();
+                let _ = GlobalUnlock(HGLOBAL(data.0));
+                CloseClipboard().expect("closed");
+                found
+            };
+            assert_eq!(found.expect("valid text"), text);
+        }
     }
 
     #[test]

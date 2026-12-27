@@ -1,0 +1,517 @@
+//! Hindi and Telugu requests, in their own scripts or in English letters.
+//!
+//! Both languages put the verb last, so most patterns match the end of a request:
+//! what comes before the verb is what to open, search for or remember.
+
+use jiff::{ToSpan as _, Zoned, civil::Time};
+
+use crate::intent::{Action, Assistant, Intent, Volume, WHEN};
+
+const OPEN: &[&str] = &[
+    "खोलो", "खोल दो", "खोल", "खोलना", "खोलिए", "खोल दीजिए", "ओपन करो", "ओपन कर दो", "चालू करो",
+    "चला दो", "kholo", "khol do", "kholna", "kholiye", "open karo", "open kar do", "chalu karo",
+    "తెరువు", "తెరవండి", "తెరువండి", "తెరిచి పెట్టు", "ఓపెన్ చెయ్యి", "ఓపెన్ చేయి", "ఓపెన్ చేయండి", "ఓపెన్ చెయ్", "teruvu",
+    "teravandi", "open cheyyi", "open cheyi", "open chey", "open cheyandi",
+];
+const CLOSE: &[&str] = &[
+    "बंद करो", "बंद कर दो", "बंद करना", "बंद कीजिए", "बंद कर", "बन्द करो", "क्लोज करो", "क्लोज कर दो",
+    "band karo", "band kar do", "bandh karo", "close karo", "close kar do", "మూసెయ్యి", "మూసేయి",
+    "మూసివేయి", "మూసేయండి", "మూయి", "క్లోజ్ చెయ్యి", "క్లోజ్ చేయి", "క్లోజ్ చేయండి", "museyyi", "museyi", "moosey",
+    "close cheyyi", "close cheyi", "close chey", "close cheyandi",
+];
+const UP: &[&str] = &[
+    "बढ़ाओ", "बढ़ा दो", "बढ़ाना", "तेज करो", "तेज कर दो", "badhao", "badha do", "tez karo", "పెంచు",
+    "పెంచండి", "penchu", "penchandi",
+];
+const DOWN: &[&str] = &[
+    "कम करो", "कम कर दो", "घटाओ", "घटा दो", "धीमी करो", "kam karo", "kam kar do", "ghatao",
+    "తగ్గించు", "తగ్గించండి", "tagginchu", "tagginchandi", "tagginchu",
+];
+const SET: &[&str] = &[
+    "करो", "कर दो", "पर करो", "पर रखो", "karo", "kar do", "par karo", "చెయ్యి", "చేయి", "చేయండి", "పెట్టు",
+    "cheyyi", "cheyi", "chey", "pettu",
+];
+const LOUDNESS: &[&str] = &[
+    "आवाज", "आवाज़", "वॉल्यूम", "वोल्यूम", "साउंड", "awaaz", "awaz", "aawaz", "avaaz", "volume", "sound",
+    "సౌండ్", "వాల్యూమ్", "వాల్యూం", "శబ్దం",
+];
+const SEARCH: &[&str] = &[
+    "ढूंढो", "ढूंढ दो", "ढूंढना", "खोजो", "सर्च करो", "सर्च कर दो", "dhundo", "dhoondo", "khojo",
+    "search karo", "search kar do", "వెతుకు", "వెతకండి", "వెతుకండి", "సెర్చ్ చెయ్యి", "సెర్చ్ చేయి", "vetuku",
+    "vethuku", "search cheyyi", "search cheyi", "search chey",
+];
+const REMIND: &[&str] = &[
+    "याद दिलाना", "याद दिलाओ", "याद दिला देना", "याद दिला दो", "याद दिलाइए", "yaad dilana",
+    "yaad dilao", "yaad dila dena", "yaad dila do", "yad dilana", "గుర్తు చెయ్యి", "గుర్తు చేయి",
+    "గుర్తుచెయ్యి", "గుర్తుచేయి", "గుర్తు చేయండి", "gurthu cheyyi", "gurthu cheyi", "gurthu chey",
+    "gurtu cheyyi",
+];
+const REMEMBER_FIRST: &[&str] = &[
+    "याद रखना कि ", "याद रखो कि ", "याद रखना ", "याद रखो ", "yaad rakhna ki ", "yaad rakho ki ",
+    "yaad rakhna ", "yaad rakho ",
+];
+const REMEMBER_LAST: &[&str] = &[
+    "याद रखना", "याद रखो", "yaad rakhna", "yaad rakho", "అని గుర్తుపెట్టుకో", "అని గుర్తు పెట్టుకో",
+    "గుర్తుపెట్టుకో", "గుర్తు పెట్టుకో", "గుర్తుంచుకో", "ani gurthu pettuko", "gurthu pettuko",
+];
+const RECALL: &[&str] = &[
+    "तुम्हें क्या याद है", "क्या याद है", "tumhe kya yaad hai", "kya yaad hai", "నీకు ఏం గుర్తుంది",
+    "నీకు ఏమి గుర్తుంది", "neeku em gurthundi",
+];
+const TIME: &[&str] = &[
+    "कितने बजे हैं", "कितने बजे है", "कितने बजे", "कितना बजा है", "टाइम क्या है", "टाइम क्या हुआ",
+    "टाइम क्या हुआ है", "समय क्या है", "समय क्या हुआ है", "kitne baje hain", "kitne baje hai",
+    "time kya hua", "time kya hua hai", "time kya hai", "samay kya hai", "టైమ్ ఎంత", "టైం ఎంత",
+    "టైమ్ ఎంతయింది", "టైం ఎంతయింది", "టైమ్ ఎంత అయింది", "టైం ఎంత అయింది", "సమయం ఎంత", "time entha", "time enta",
+    "time entha ayindi", "time entayindi", "samayam entha",
+];
+const DATE: &[&str] = &[
+    "आज कौन सा दिन है", "आज तारीख क्या है", "आज क्या तारीख है", "aaj kaun sa din hai",
+    "aaj tareekh kya hai", "ఈరోజు ఏ రోజు", "ఈ రోజు ఏ రోజు", "ఈరోజు తేదీ ఎంత", "ఈరోజు తేదీ ఏంటి",
+    "eeroju e roju",
+];
+const STOP: &[&str] = &[
+    "रुको", "रुक जाओ", "बस", "बस करो", "बंद करो", "ruko", "ruk jao", "bas", "bas karo", "ఆపు", "ఆపండి",
+    "ఆగు", "చాలు", "aapu", "aagu", "chaalu", "chalu",
+];
+const YES: &[&str] = &[
+    "हां", "हां जी", "जी हां", "जी", "ठीक है", "कर दो", "haan", "han", "haan ji", "ji haan",
+    "theek hai", "kar do", "అవును", "సరే", "చెయ్యి", "avunu", "sare", "cheyyi",
+];
+const NO: &[&str] = &[
+    "नहीं", "नही", "मत करो", "रहने दो", "nahi", "nahin", "mat karo", "rehne do", "వద్దు", "లేదు",
+    "కాదు", "vaddu", "oddu", "ledu", "kaadu",
+];
+const QUESTION: &[&str] = &[
+    "क्या", "कौन", "कब", "कहां", "क्यों", "कैसे", "कितना", "कितने", "कितनी", "कौनसा", "kya", "kaun",
+    "kab", "kahan", "kyon", "kyun", "kaise", "kitna", "kitne", "ఏమిటి", "ఏంటి", "ఎవరు", "ఎప్పుడు",
+    "ఎక్కడ", "ఎందుకు", "ఎలా", "ఎంత", "ఎన్ని", "enti", "evaru", "eppudu", "ekkada", "enduku", "ela",
+    "entha",
+];
+/// Small words after the object, or before the request, that carry no meaning here.
+const PARTICLES: &[&str] = &["को", "ko", "ని", "ను", "ni", "nu"];
+const ABOUT: &[&str] = &[
+    "के बारे में", "ke baare mein", "ke bare mein", "ke baare me", "గురించి", "gurinchi", "गूगल पर",
+    "google par", "google pe", "గూగుల్ లో", "గూగుల్‌లో", "google lo", "इंटरनेट पर",
+];
+const ASK: &[&str] = &[
+    "पूछो", "पूछ लो", "पूछना", "से पूछो", "poocho", "poochho", "pucho", "puchho", "అడుగు", "అడగండి",
+    "adugu", "adagandi",
+];
+const CHATGPT: &[&str] =
+    &["chatgpt", "chat gpt", "चैट जीपीटी", "चैटजीपीटी", "चैट जी पी टी", "చాట్ జీపీటీ", "చాట్‌జీపీటీ", "చాట్ జిపిటి"];
+const CLAUDE: &[&str] = &["claude", "क्लॉड", "क्लाउड", "क्लोड", "క్లాడ్", "క్లౌడ్"];
+
+/// Spellings that mean the same thing become one: dots under letters, the two
+/// nasal signs, joiners, case and closing punctuation.
+pub(crate) fn plain(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.to_lowercase().chars() {
+        match c {
+            '\u{0958}'..='\u{095F}' => out.push(match c {
+                '\u{0958}' => 'क',
+                '\u{0959}' => 'ख',
+                '\u{095A}' => 'ग',
+                '\u{095B}' => 'ज',
+                '\u{095C}' => 'ड',
+                '\u{095D}' => 'ढ',
+                '\u{095E}' => 'फ',
+                _ => 'य',
+            }),
+            '\u{093C}' | '\u{200C}' | '\u{200D}' => {}
+            '\u{0901}' => out.push('\u{0902}'),
+            '।' | '?' | '!' | ',' | '"' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    let words: Vec<_> = out.split_whitespace().map(|word| word.trim_end_matches('.')).collect();
+    words.join(" ")
+}
+
+fn is(text: &str, list: &[&str]) -> bool {
+    list.iter().any(|phrase| plain(phrase) == text)
+}
+
+/// What comes before the longest phrase of `list` that ends `text`.
+fn before<'a>(text: &'a str, list: &[&str]) -> Option<&'a str> {
+    let ends = |phrase: &&str| {
+        let rest = text.strip_suffix(plain(phrase).as_str())?;
+        (rest.ends_with(' ') && !rest.trim().is_empty()).then(|| rest.trim())
+    };
+    list.iter().filter_map(ends).min_by_key(|rest| rest.len())
+}
+
+fn object(text: &str) -> &str {
+    let text = before(text, PARTICLES).unwrap_or(text);
+    // Telugu joins the particle to the word.
+    text.strip_suffix("ని").or(text.strip_suffix("ను")).filter(|t| t.len() > 6).unwrap_or(text)
+}
+
+fn number(word: &str) -> Option<i64> {
+    const WORDS: &[(i64, &[&str])] = &[
+        (1, &["एक", "ek", "ఒకటి", "ఒక", "oka", "okati", "one"]),
+        (2, &["दो", "do", "రెండు", "rendu", "two"]),
+        (3, &["तीन", "teen", "మూడు", "moodu", "three"]),
+        (4, &["चार", "char", "chaar", "నాలుగు", "naalugu", "four"]),
+        (5, &["पांच", "paanch", "panch", "ఐదు", "aidu", "five"]),
+        (6, &["छह", "छः", "छे", "छै", "छ", "chhe", "che", "chah", "ఆరు", "aaru", "aru", "six"]),
+        (7, &["सात", "saat", "ఏడు", "edu", "yedu", "seven"]),
+        (8, &["आठ", "aath", "ఎనిమిది", "enimidi", "eight"]),
+        (9, &["नौ", "nau", "తొమ్మిది", "tommidi", "nine"]),
+        (10, &["दस", "das", "పది", "padi", "ten"]),
+        (11, &["ग्यारह", "gyarah", "పదకొండు", "padakondu", "eleven"]),
+        (12, &["बारह", "barah", "పన్నెండు", "pannendu", "twelve"]),
+        (15, &["पंद्रह", "पन्द्रह", "pandrah", "పదిహేను", "padihenu", "fifteen"]),
+        (20, &["बीस", "bees", "ఇరవై", "iravai", "twenty"]),
+        (25, &["पच्चीस", "pachees", "ఇరవై ఐదు"]),
+        (30, &["तीस", "tees", "ముప్పై", "muppai", "thirty"]),
+        (40, &["चालीस", "chalis", "chaalis", "నలభై", "nalabhai", "forty"]),
+        (45, &["पैंतालीस", "paintalis"]),
+        (50, &["पचास", "pachas", "pachaas", "యాభై", "yaabhai", "fifty"]),
+        (60, &["साठ", "saath", "అరవై", "aravai", "sixty"]),
+        (70, &["सत्तर", "sattar", "డెబ్బై", "debbai", "seventy"]),
+        (80, &["अस्सी", "assi", "ఎనభై", "enabhai", "eighty"]),
+        (90, &["नब्बे", "nabbe", "తొంభై", "tombhai", "ninety"]),
+        (100, &["सौ", "sau", "వంద", "vanda", "hundred"]),
+    ];
+    // Hindi and Telugu digits count too.
+    let digits: Option<String> = word
+        .chars()
+        .map(|c| match c {
+            '०'..='९' => char::from_digit(c as u32 - '०' as u32, 10),
+            '౦'..='౯' => char::from_digit(c as u32 - '౦' as u32, 10),
+            _ => c.is_ascii_digit().then_some(c),
+        })
+        .collect();
+    if let Some(value) = digits.and_then(|digits| digits.parse().ok()) {
+        return Some(value);
+    }
+    WORDS.iter().find(|(_, names)| is(word, names)).map(|(value, _)| *value)
+}
+
+fn volume(text: &str) -> Option<Volume> {
+    let about = |rest: Option<&str>| rest.is_some_and(|rest| is(object(rest), LOUDNESS));
+    if about(before(text, UP)) {
+        return Some(Volume::Up);
+    }
+    if about(before(text, DOWN)) {
+        return Some(Volume::Down);
+    }
+    if about(before(text, CLOSE)) {
+        return Some(Volume::Mute); // "Volume band karo" is about the sound, not an app.
+    }
+    if about(before(text, &["चालू करो", "chalu karo", "ఆన్ చెయ్యి", "on karo", "on cheyyi"]))
+    {
+        return Some(Volume::Unmute);
+    }
+    let words: Vec<_> = before(text, SET)?.split(' ').collect();
+    let (name, level) = words.split_first()?;
+    let percent = ["%", "प्रतिशत", "परसेंट", "percent", "శాతం", "పర్సెంట్", "पर", "par", "को", "కి", "ki"];
+    let level: Vec<_> = level.iter().filter(|word| !is(word, &percent)).collect();
+    let [level] = level[..] else { return None };
+    let level = number(level.trim_end_matches('%')).filter(|level| *level <= 100)?;
+    is(name, LOUDNESS).then(|| Volume::Set(u8::try_from(level).unwrap_or(100)))
+}
+
+fn ask(text: &str) -> Option<Intent> {
+    let named = |list: &[&str], assistant| {
+        list.iter().find_map(|name| {
+            let rest = text.strip_prefix(plain(name).as_str())?.trim_start();
+            ["से ", "se ", "को ", "ko ", "ని ", "ni ", "లో ", "lo "]
+                .iter()
+                .find_map(|particle| rest.strip_prefix(particle))
+                .map(|rest| (assistant, rest))
+        })
+    };
+    let (assistant, rest) =
+        named(CHATGPT, Assistant::ChatGpt).or_else(|| named(CLAUDE, Assistant::Claude))?;
+    // "ChatGPT se X poochho" or "ChatGPT se poochho X".
+    let first = ASK.iter().find_map(|verb| rest.strip_prefix(plain(verb).as_str()));
+    let question = before(rest, ASK).or(first)?.trim();
+    let question =
+        question.strip_prefix("कि ").or(question.strip_prefix("ki ")).unwrap_or(question);
+    (!question.is_empty())
+        .then(|| Intent::Act(Action::Ask { assistant, question: question.into() }))
+}
+
+enum Part {
+    Morning,
+    Noon,
+    Evening,
+    Night,
+}
+
+/// The hour on a 24-hour clock, and whether it falls after midnight.
+fn hour(part: &Part, hour: i64) -> Option<(i64, bool)> {
+    match (part, hour) {
+        (Part::Morning, 1..=11) => Some((hour, false)),
+        (Part::Noon | Part::Evening, 12) => Some((12, false)),
+        (Part::Noon, 1..=4) | (Part::Evening, 3..=8) | (Part::Night, 7..=11) => {
+            Some((hour + 12, false))
+        }
+        (Part::Night, 12) => Some((0, true)),
+        (Part::Night, 1..=4) => Some((hour, true)),
+        _ => None,
+    }
+}
+
+/// "शाम 6 बजे माँ को फ़ोन करने की" or "10 minute baad paani peene ki".
+fn reminder(body: &str, now: &Zoned) -> Option<Intent> {
+    let mut words: Vec<&str> = body.split(' ').collect();
+    fn take(words: &mut Vec<&str>, list: &[&str]) -> Option<usize> {
+        let index = words.iter().position(|word| is(word, list))?;
+        words.remove(index);
+        Some(index)
+    }
+    take(&mut words, &["मुझे", "मुझको", "mujhe", "naaku", "naku", "నాకు"]);
+    let tomorrow = take(&mut words, &["कल", "kal", "రేపు", "repu", "tomorrow"]).is_some();
+    let today = take(&mut words, &["आज", "aaj", "ఈరోజు", "eeroju", "today"]).is_some();
+    let part = [
+        (
+            Part::Morning,
+            &["सुबह", "सवेरे", "subah", "ఉదయం", "పొద్దున", "పొద్దున్న", "udayam", "podduna"][..],
+        ),
+        (Part::Noon, &["दोपहर", "dopahar", "dopeher", "మధ్యాహ్నం", "madhyahnam"][..]),
+        (Part::Evening, &["शाम", "shaam", "sham", "సాయంత్రం", "sayantram", "saayantram"][..]),
+        (Part::Night, &["रात", "raat", "రాత్రి", "raatri", "ratri"][..]),
+    ]
+    .into_iter()
+    .find_map(|(part, names)| {
+        let index = take(&mut words, names)?;
+        // "raat ko" and "raat" both mean at night.
+        if words.get(index).is_some_and(|word| is(word, &["को", "ko"])) {
+            words.remove(index);
+        }
+        Some(part)
+    });
+    let half = take(&mut words, &["साढ़े", "साढे", "sadhe", "saadhe"]).is_some();
+    // Days and repeats that can't be set yet, and parts of an hour.
+    let other = &[
+        "परसों", "parson", "ఎల్లుండి", "ellundi", "हर", "har", "रोज", "रोजाना", "roz", "రోజూ", "ప్రతి",
+        "prati", "roju", "सोमवार", "मंगलवार", "बुधवार", "गुरुवार", "शुक्रवार", "शनिवार", "रविवार",
+        "somvar", "mangalvar", "budhvar", "guruvar", "shukravar", "shanivar", "ravivar", "సోమవారం",
+        "మంగళవారం", "బుధవారం", "గురువారం", "శుక్రవారం", "శనివారం", "ఆదివారం", "हफ्ते", "hafte", "महीने",
+        "mahine", "వారం", "నెల", "सवा", "sava", "पौने", "paune", "दिन", "din", "రోజుల", "रोज़", "पर्सों",
+    ];
+    if words.iter().any(|word| is(word, other)) || (today && tomorrow) {
+        return None;
+    }
+
+    let minutes =
+        ["मिनट", "minute", "minutes", "minat", "నిమిషాల", "నిమిషాలు", "నిమిషం", "nimishala", "nimishalu"];
+    let hours =
+        ["घंटे", "घंटा", "घण्टे", "ghante", "ghanta", "గంటల", "గంట", "గంటలు", "gantala", "ganta"];
+    let after = [
+        "बाद", "में", "baad", "bad", "mein", "me", "తర్వాత", "తరువాత", "లో", "tarvata", "tarwata",
+        "taruvata", "lo",
+    ];
+    let clock = ["बजे", "baje", "గంటలకు", "గంటకు", "gantalaku", "gantaku"];
+    let unit = |index: usize| {
+        let (count, name) = (number(words[index])?, words.get(index + 1)?);
+        let next = words.get(index + 2).is_some_and(|word| is(word, &after));
+        if next && is(name, &minutes) {
+            Some((count, 3, false))
+        } else if next && is(name, &hours) {
+            Some((count * 60, 3, false))
+        } else {
+            is(name, &clock).then_some((count, 2, true))
+        }
+    };
+    let (index, (count, length, is_clock)) =
+        (0..words.len()).find_map(|index| unit(index).map(|found| (index, found)))?;
+    let at = if is_clock {
+        let (hour, late) = hour(&part?, count)?;
+        let minute = if half { 30 } else { 0 };
+        let time = Time::new(i8::try_from(hour).ok()?, minute, 0, 0).ok()?;
+        let at = now.with().time(time).build().ok()?;
+        // "Raat 12 baje" is the end of the day it names.
+        let days = i64::from(tomorrow) + i64::from(late && (tomorrow || at <= *now));
+        let at = at.checked_add(days.days()).ok()?;
+        match at > *now {
+            true => at,
+            false if today => return None,
+            false => at.checked_add(1.day()).ok()?,
+        }
+    } else {
+        if tomorrow || part.is_some() || half || !(1..=10_000).contains(&count) {
+            return None;
+        }
+        now.checked_add(count.minutes()).ok()?
+    };
+    words.drain(index..index + length);
+    let what = words.join(" ");
+    let endings = [
+        "करने की", "के लिए", "की", "को", "कि", "ki", "ke liye", "ko", "అని", "ani", "కోసం", "కి",
+        "kosam",
+    ];
+    let what = before(&what, &endings[1..]).unwrap_or(&what).trim();
+    let text = if what.is_empty() { "Reminder" } else { what };
+    Some(Intent::Remind { text: text.into(), at })
+}
+
+/// `None` means the request isn't one of these, not that it is wrong.
+pub fn parse(text: &str, now: &Zoned) -> Option<Intent> {
+    let text = &plain(text);
+    if is(text, STOP) {
+        return Some(Intent::Stop);
+    }
+    if is(text, YES) {
+        return Some(Intent::Yes);
+    }
+    if is(text, NO) {
+        return Some(Intent::No);
+    }
+    if is(text, TIME) {
+        return Some(Intent::Say(now.strftime("It's %-I:%M %p.").to_string()));
+    }
+    if is(text, DATE) {
+        return Some(Intent::Say(now.strftime("It's %A, %B %-d, %Y.").to_string()));
+    }
+    if is(text, RECALL) {
+        return Some(Intent::Recall(String::new()));
+    }
+    if let Some(body) = before(text, REMIND) {
+        return Some(reminder(body, now).unwrap_or_else(|| Intent::Say(WHEN.into())));
+    }
+    let first = REMEMBER_FIRST.iter().find_map(|start| {
+        text.strip_prefix(&format!("{} ", plain(start))).filter(|rest| !rest.is_empty())
+    });
+    if let Some(fact) = first.or_else(|| before(text, REMEMBER_LAST)) {
+        return Some(Intent::Remember(fact.into()));
+    }
+    if let Some(intent) = ask(text) {
+        return Some(intent);
+    }
+    if let Some(change) = volume(text) {
+        return Some(Intent::Act(Action::Volume(change)));
+    }
+    if let Some(query) = before(text, SEARCH) {
+        let query = before(query, ABOUT).unwrap_or(query);
+        return Some(Intent::Act(Action::Search(query.into())));
+    }
+    let app = |rest: &str| {
+        let name = object(rest);
+        (name.split(' ').count() <= 4).then(|| name.to_string())
+    };
+    if let Some(name) = before(text, CLOSE).and_then(app) {
+        return Some(Intent::Act(Action::Close(name)));
+    }
+    if let Some(name) = before(text, OPEN).and_then(app) {
+        return Some(Intent::Act(Action::Open(name)));
+    }
+    let is_question = text.split(' ').count() > 1 && text.split(' ').any(|word| is(word, QUESTION));
+    is_question.then(|| Intent::Act(Action::Search(text.clone())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn now() -> Zoned {
+        "2026-12-27T17:30:00[America/New_York]".parse().expect("a valid time")
+    }
+    fn act(action: Action) -> Option<Intent> {
+        Some(Intent::Act(action))
+    }
+
+    #[test]
+    fn commands_in_both_languages_and_scripts() {
+        let open = |name: &str| act(Action::Open(name.into()));
+        let close = |name: &str| act(Action::Close(name.into()));
+        let search = |text: &str| act(Action::Search(text.into()));
+        let volume = |change| act(Action::Volume(change));
+        for (text, expected) in [
+            ("क्रोम खोलो।", open("क्रोम")),
+            ("Chrome kholo", open("chrome")),
+            ("Chrome ko open karo", open("chrome")),
+            ("క్రోమ్ తెరువు", open("క్రోమ్")),
+            ("Chrome open cheyyi", open("chrome")),
+            ("नोट पैड बंद करो", close("नोट पैड")),
+            ("Notepad band karo", close("notepad")),
+            ("నోట్\u{200c}ప్యాడ్ మూసెయ్యి", close("నోట్ప్యాడ్")),
+            ("Notepad close cheyyi", close("notepad")),
+            ("आवाज़ बढ़ाओ", volume(Volume::Up)),
+            ("awaaz kam karo", volume(Volume::Down)),
+            ("సౌండ్ పెంచు", volume(Volume::Up)),
+            ("sound tagginchu", volume(Volume::Down)),
+            ("volume band karo", volume(Volume::Mute)),
+            ("वॉल्यूम चालीस प्रतिशत करो", volume(Volume::Set(40))),
+            ("volume 40 karo", volume(Volume::Set(40))),
+            ("क्रिकेट स्कोर ढूँढो", search("क्रिकेट स्कोर")),
+            ("cricket score search karo", search("cricket score")),
+            ("క్రికెట్ స్కోర్ వెతుకు", search("క్రికెట్ స్కోర్")),
+            ("भारत का प्रधानमंत्री कौन है?", search("भारत का प्रधानमंत्री कौन है")),
+            ("रुको", Some(Intent::Stop)),
+            ("ఆపు", Some(Intent::Stop)),
+            ("हाँ", Some(Intent::Yes)),
+            ("avunu", Some(Intent::Yes)),
+            ("नहीं", Some(Intent::No)),
+            ("వద్దు", Some(Intent::No)),
+            ("कितने बजे हैं?", Some(Intent::Say("It's 5:30 PM.".into()))),
+            ("టైమ్ ఎంత", Some(Intent::Say("It's 5:30 PM.".into()))),
+            ("याद रखना कि मुझे Java पसंद है", Some(Intent::Remember("मुझे java पसंद है".into()))),
+            ("నాకు Java ఇష్టం అని గుర్తుపెట్టుకో", Some(Intent::Remember("నాకు java ఇష్టం".into()))),
+            (
+                "ChatGPT से जावा के बारे में पूछो",
+                act(Action::Ask {
+                    assistant: Assistant::ChatGpt, question: "जावा के बारे में".into()
+                }),
+            ),
+            (
+                "Claude ni java gurinchi adugu",
+                act(Action::Ask { assistant: Assistant::Claude, question: "java gurinchi".into() }),
+            ),
+            ("open Chrome", None),
+            ("what is a band", None),
+        ] {
+            assert_eq!(parse(text, &now()), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn reminders_in_both_languages() {
+        for (text, what, at) in [
+            ("शाम छह बजे माँ को फ़ोन करने की याद दिलाना", "मां को फोन करने", "2026-12-27T18:00"),
+            ("mujhe 10 minute baad paani peene ki yaad dilana", "paani peene", "2026-12-27T17:40"),
+            ("कल सुबह 9 बजे दवा लेने की याद दिलाना", "दवा लेने", "2026-12-28T09:00"),
+            ("साढ़े आठ बजे रात को खाना याद दिलाना", "खाना", "2026-12-27T20:30"),
+            ("सुबह 9 बजे दवा याद दिलाओ", "दवा", "2026-12-28T09:00"),
+            ("సాయంత్రం 6 గంటలకు అమ్మకు ఫోన్ గుర్తు చెయ్యి", "అమ్మకు ఫోన్", "2026-12-27T18:00"),
+            ("10 nimishala tarvata neellu gurthu cheyyi", "neellu", "2026-12-27T17:40"),
+            ("రేపు ఉదయం 7 గంటలకు వాకింగ్ గుర్తు చెయ్యి", "వాకింగ్", "2026-12-28T07:00"),
+            ("रात 12 बजे दवा याद दिलाना", "दवा", "2026-12-28T00:00"),
+        ] {
+            let at = format!("{at}:00[America/New_York]").parse().expect("a time");
+            let expected = Some(Intent::Remind { text: what.into(), at });
+            assert_eq!(parse(text, &now()), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_unclear_reminder_asks_when() {
+        for text in [
+            "6 बजे माँ को फ़ोन करने की याद दिलाना",
+            "परसों शाम 6 बजे दवा याद दिलाना",
+            "हर रोज़ सुबह 9 बजे दवा याद दिलाना",
+            "आज शाम 5 बजे दवा याद दिलाना",
+            "somvar shaam 6 baje dawa yaad dilana",
+            "रात 6 बजे दवा याद दिलाना",
+            "दवा याद दिलाना",
+            "సోమవారం సాయంత్రం 6 గంటలకు మందు గుర్తు చెయ్యి",
+        ] {
+            assert_eq!(parse(text, &now()), Some(Intent::Say(WHEN.into())), "{text}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn never_panics(
+            head in "(शाम |कल |ek |10 )?",
+            middle in "[कखगమసa-z0-9 ़्ं]{0,20}",
+            tail in "( बजे| minute baad)?( याद दिलाना| kholo| volume 40 karo| అడుగు)?",
+        ) {
+            let _ = parse(&format!("{head}{middle}{tail}"), &now());
+        }
+    }
+}

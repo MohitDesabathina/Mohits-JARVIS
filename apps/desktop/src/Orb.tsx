@@ -1,11 +1,11 @@
 import type { Phase } from "./api";
 
-export type OrbState = Phase | "speaking" | "error";
+export type OrbState = Phase | "listening" | "transcribing" | "speaking" | "error";
 
 const LABEL: Record<OrbState, string> = {
   idle: "Ready",
-  thinking: "Thinking",
-  researching: "Researching the web",
+  listening: "Listening",
+  transcribing: "Working out what you said",
   executing: "Working on your computer",
   awaiting_approval: "Waiting for your OK",
   speaking: "Speaking",

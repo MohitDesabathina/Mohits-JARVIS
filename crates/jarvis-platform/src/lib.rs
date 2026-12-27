@@ -21,4 +21,14 @@ impl Desktop for ThisComputer {
     fn run(&self, action: &Action) -> Result<String, String> {
         Err(format!("I can't do this on this system yet: {}.", action.describe()))
     }
+
+    #[cfg(windows)]
+    fn app_called(&self, name: &str) -> Option<String> {
+        windows::app_called(name)
+    }
+
+    #[cfg(not(windows))]
+    fn app_called(&self, _: &str) -> Option<String> {
+        None
+    }
 }

@@ -4,13 +4,15 @@ States: DONE (tested here), BUILT (written, not verified on the platform), NEXT,
 
 | ID | Work | State | Acceptance |
 | --- | --- | --- | --- |
-| T1 | Core: tasks, store, routing, providers | DONE | Core tests |
-| T2 | Windows apps, folders, close, volume | BUILT | Each works on Windows |
-| T3 | Interface, tray, stop shortcut, reminders | BUILT | Works on Windows |
-| T4 | Windows installer from CI | NEXT | Installs, starts, uninstalls |
-| T5 | Claude and Codex answer a real question | BLOCKED | Needs both command-line tools installed and signed in |
-| T6 | Independent review of T1 to T4 | NEXT: two rounds done, last corrections unconfirmed | No open high findings |
-| T7 | Voice: push to talk, local transcription, then wake word | LATER | Works offline in English and Hindi; latency measured |
+| T1 | Core: tasks, store, understanding three languages | DONE | Core tests |
+| T2 | Windows apps, folders, close, volume, search | BUILT | Each works on Windows |
+| T3 | Interface, tray, shortcuts, reminders, staying awake | BUILT | Works on Windows |
+| T4 | Windows installer | DONE for 0.1.0 | Installs, starts, uninstalls |
+| T5 | Hand questions to the ChatGPT and Claude apps | BUILT | Opens the app with the question copied |
+| T6 | Independent review of T1 to T7 | NEXT | No open high findings |
+| T7 | Voice: push to talk in English, Hindi and Telugu | BUILT | Mohit speaks 20 commands per language; 18 work, none does the wrong thing |
+| T7b | Wake word | LATER | Hears "Hey Jarvis" reliably; under 1% CPU |
+| T7c | Interface text in Hindi and Telugu | LATER | Mohit reads and corrects it |
 | T8 | UI Automation: read and use controls, takeover detection | LATER | Fixture app; every action verified |
 | T9 | AI-planned actions through one approval gate | LATER | Prompt-injection suite; needs T8 |
 | T10 | Screen capture, OCR, redaction | LATER | Password fields never captured |
@@ -24,7 +26,7 @@ States: DONE (tested here), BUILT (written, not verified on the platform), NEXT,
 
 ## Limits on Mohit's PC
 
-Smart App Control blocks unsigned programs there, including Rust build scripts and
-JARVIS itself. Mohit chose to keep it on (2026-12-27), so Windows builds and checks
-run in CI. JARVIS can run on that PC once it is signed: the Microsoft Store signs for
-free after a review, and Microsoft's paid signing costs about $10 a month.
+Smart App Control blocks unsigned programs, including Rust build scripts and JARVIS.
+Mohit turned it off (2026-12-27) to run JARVIS. Suggest turning it back on once
+JARVIS is signed: the Microsoft Store signs for free after a review, and Microsoft's
+paid signing costs about $10 a month.

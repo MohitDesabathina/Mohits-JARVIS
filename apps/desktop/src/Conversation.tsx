@@ -1,12 +1,10 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api, type Task } from "./api";
 
 type Act = (work: Promise<unknown>) => void;
-
-const SOURCE: Record<string, string> = { claude: "Claude", codex: "ChatGPT, through Codex" };
 
 /** Links open in the browser. Images are dropped: loading one would tell its server you read it. */
 function Answer({ text, act }: { text: string; act: Act }) {
@@ -41,14 +39,7 @@ function Status({ task, act }: { task: Task; act: Act }) {
   switch (task.state) {
     case "queued":
     case "running":
-      return (
-        <p className="quiet">
-          {task.state === "queued" ? "Waiting its turn" : (task.effect ?? "Working on it")}
-          {task.kind !== "action" && (
-            <button onClick={() => act(api.stop(task.id))}>Cancel</button>
-          )}
-        </p>
-      );
+      return <p className="quiet">{task.effect ?? "Working on it"}…</p>;
     case "awaiting_approval":
       return (
         <div className="approval" role="alert">
@@ -61,32 +52,16 @@ function Status({ task, act }: { task: Task; act: Act }) {
           <button onClick={() => act(api.stop(task.id))}>No</button>
         </div>
       );
-    case "waiting":
-      return (
-        <div className="notice">
-          <p>I couldn't finish this yet.</p>
-          <pre>{task.error}</pre>
-          <button onClick={() => act(api.resume(task.id))}>Try again</button>
-          <button onClick={() => act(api.stop(task.id))}>Cancel</button>
-        </div>
-      );
     case "failed":
       return <p className="problem">{task.error}</p>;
     case "cancelled":
       return <p className="quiet">{task.error ?? "Stopped."}</p>;
     case "succeeded":
-      return (
-        <>
-          <Answer text={task.answer ?? ""} act={act} />
-          {task.source && task.source !== "JARVIS" && (
-            <p className="source">{SOURCE[task.source] ?? task.source}</p>
-          )}
-        </>
-      );
+      return <Answer text={task.answer ?? ""} act={act} />;
   }
 }
 
-export function Conversation({ tasks, act }: { tasks: Task[]; act: Act }) {
+export const Conversation = memo(function Conversation({ tasks, act }: { tasks: Task[]; act: Act }) {
   const end = useRef<HTMLDivElement>(null);
   const newest = tasks.at(-1);
   useEffect(() => {
@@ -101,7 +76,9 @@ export function Conversation({ tasks, act }: { tasks: Task[]; act: Act }) {
           <li>Open Chrome</li>
           <li>Remind me to stretch in 20 minutes</li>
           <li>Remember that I prefer Java</li>
-          <li>Research the latest Java release</li>
+          <li>Ask ChatGPT to explain recursion</li>
+          <li>क्रोम खोलो</li>
+          <li>సౌండ్ పెంచు</li>
         </ul>
       </div>
     );
@@ -119,4 +96,4 @@ export function Conversation({ tasks, act }: { tasks: Task[]; act: Act }) {
       <div ref={end} />
     </ol>
   );
-}
+});

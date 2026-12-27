@@ -1,0 +1,21 @@
+[package]
+name = "jarvis-voice"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bzip2 = "0.6"
+cpal = "0.18"
+sha2 = "0.10"
+sherpa-onnx = "2.0.4"
+tar = "0.4"
+ureq = { version = "3", features = ["platform-verifier"] }
+
+[dev-dependencies]
+tempfile = "3"
+jarvis-core = { path = "../jarvis-core" }
+jiff = "0.2"

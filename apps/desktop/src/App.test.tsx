@@ -16,7 +16,6 @@ const task = (over: Partial<Task>): Task => ({
   kind: "ask",
   state: "succeeded",
   answer: "hi",
-  source: "claude",
   error: null,
   created_at: 0,
   effect: null,
@@ -25,36 +24,54 @@ const task = (over: Partial<Task>): Task => ({
 
 let data: Snapshot;
 let refuse: string | null;
+let downloadMb: number;
+let hear: (words: string | null) => void;
 
 beforeEach(() => {
   data = {
     phase: "idle",
-    route: "automatic",
     owner: "Mohit",
     tasks: [],
-    providers: [
-      { name: "claude", allowed: true, daily_calls: 50, calls_today: 3, paused_until: null, reason: "" },
-      { name: "codex", allowed: false, daily_calls: 50, calls_today: 0, paused_until: null, reason: "" },
-    ],
     memories: [],
     reminders: [],
-    indicators: { finished: 0, succeeded: 0, without_ai: 0, call_p95_ms: null },
+    indicators: { finished: 0, succeeded: 0 },
   };
   refuse = null;
+  downloadMb = 0;
   bridge.invoke.mockReset().mockImplementation((command: string) => {
     if (command === "snapshot") return Promise.resolve(data);
     if (command === "submit" && refuse) return Promise.reject(refuse);
-    return Promise.resolve(command === "starts_with_computer"
-        ? false
-        : command === "keeps_awake"
-          ? true
-          : undefined);
+    if (command === "speech")
+      return Promise.resolve({ language: "automatic", download_mb: downloadMb });
+    if (command === "listen") return new Promise((resolve) => (hear = resolve));
+    return Promise.resolve({ starts_with_computer: false, keeps_awake: true }[command]);
   });
   bridge.listen.mockReset().mockResolvedValue(() => undefined);
   bridge.openUrl.mockReset().mockResolvedValue(undefined);
   vi.stubGlobal("speechSynthesis", { cancel: vi.fn(), getVoices: () => [], speak: vi.fn() });
 });
 afterEach(cleanup);
+
+/** The newest handler for an event from the Rust side. */
+const on = (name: string) =>
+  bridge.listen.mock.calls.findLast((call) => call[0] === name)?.[1] as (event?: unknown) => void;
+
+const press = async (name: string) => {
+  const button = await screen.findByRole("button", { name });
+  await act(async () => fireEvent.click(button));
+};
+
+/** Voices that say nothing and record what they were given. */
+const recordSpeech = () => {
+  const said: string[] = [];
+  vi.stubGlobal("SpeechSynthesisUtterance", class { constructor(public text: string) {} });
+  vi.stubGlobal("speechSynthesis", {
+    cancel: vi.fn(),
+    getVoices: () => [{ lang: "en-US", localService: true }],
+    speak: (speech: { text: string }) => said.push(speech.text),
+  });
+  return said;
+};
 
 test("sends a request with Enter and clears the box", async () => {
   render(<App />);
@@ -107,7 +124,7 @@ test("an answer can't run script, load an image or open anything but https", asy
 
 test("every panel opens, and stop works", async () => {
   render(<App />);
-  for (const name of ["Memory", "Reminders", "Settings", "Providers"]) {
+  for (const name of ["Memory", "Settings", "Reminders"]) {
     fireEvent.click(await screen.findByRole("tab", { name }));
     expect(screen.getByRole("tab", { name }).getAttribute("aria-selected")).toBe("true");
   }
@@ -135,7 +152,7 @@ test("reads every new answer once, even out of order and with a late voice", asy
   data.tasks = [task({ id: 4, answer: "old" }), pending];
   render(<App />);
   await screen.findByText("old");
-  const changed = bridge.listen.mock.calls[0]?.[1] as () => void;
+  const changed = on("changed");
   const show = async (tasks: Task[]) => {
     data = { ...data, tasks };
     await act(async () => changed());
@@ -154,11 +171,6 @@ test("says why it could not start", async () => {
   expect(await screen.findByText(/newer JARVIS/)).toBeTruthy();
 });
 
-test("does not claim to control account spending", async () => {
-  render(<App />);
-  expect((await screen.findAllByText(/turned on paid extra usage/)).length).toBe(2);
-});
-
 test("the keep-awake switch shows its state and can be turned off", async () => {
   render(<App />);
   fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
@@ -167,4 +179,48 @@ test("the keep-awake switch shows its state and can be turned off", async () => 
   fireEvent.click(box);
   expect(bridge.invoke).toHaveBeenCalledWith("set_keeps_awake", { enabled: false });
   await waitFor(() => expect(box).toHaveProperty("checked", false));
+});
+
+test("a spoken request is submitted, and its question and failure are spoken", async () => {
+  const said = recordSpeech();
+  render(<App />);
+  await press("Talk");
+  expect(screen.getByRole("status").textContent).toBe("Listening");
+  await act(async () => on("hearing")({ payload: null }));
+  expect(screen.getByRole("status").textContent).toBe("Working out what you said");
+  await act(async () => hear("close Notepad"));
+  expect(bridge.invoke).toHaveBeenCalledWith("submit", { text: "close Notepad" });
+  const show = async (tasks: Task[]) => {
+    data = { ...data, tasks };
+    await act(async () => on("changed")());
+  };
+  await show([task({ state: "awaiting_approval", answer: null, effect: "Close every Notepad window" })]);
+  await show([task({ state: "failed", answer: null, error: "Notepad isn't open." })]);
+  expect(said).toEqual(["Close every Notepad window?", "Notepad isn't open."]);
+});
+
+test("a second press ends the recording, and stop leaves no complaint", async () => {
+  render(<App />);
+  await press("Talk");
+  fireEvent.click(screen.getByRole("button", { name: "Done" }));
+  expect(bridge.invoke).toHaveBeenCalledWith("finish_listening");
+  fireEvent.click(screen.getByText("Stop everything"));
+  await act(async () => hear(null));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByRole("status").textContent).toBe("Ready");
+  await act(async () => void on("talk")());
+  await act(async () => hear(null));
+  expect(screen.getByRole("alert").textContent).toContain("didn't hear anything");
+});
+
+test("asks before downloading, and the microphone stays off until then", async () => {
+  downloadMb = 531;
+  render(<App />);
+  await press("Talk");
+  expect(screen.getByText(/531 MB/)).toBeTruthy();
+  expect(bridge.invoke).not.toHaveBeenCalledWith("listen");
+  downloadMb = 0;
+  await press("Download");
+  expect(bridge.invoke).toHaveBeenCalledWith("install_speech");
+  expect(screen.queryByText(/531 MB/)).toBeNull();
 });

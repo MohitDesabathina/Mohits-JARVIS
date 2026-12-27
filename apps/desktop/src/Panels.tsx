@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, type Provider, type Route, type SignIn, type Snapshot } from "./api";
+import { api, type Language, type Snapshot } from "./api";
 
 interface Props {
   data: Snapshot;
@@ -14,7 +14,7 @@ export function Memory({ data, act }: Props) {
     <section>
       <h2>Memory</h2>
       <p className="quiet">
-        Saved on this computer. When a question matches one, that memory is sent along with it.
+        Saved on this computer, and never sent anywhere.
       </p>
       {data.memories.length === 0 && <p>Nothing yet. Say "remember that…"</p>}
       <ul className="rows">
@@ -59,143 +59,32 @@ export function Reminders({ data, act }: Props) {
   );
 }
 
-const PROVIDER: Record<Provider["name"], { title: string; company: string }> = {
-  claude: { title: "Claude", company: "Anthropic" },
-  codex: { title: "ChatGPT, through Codex", company: "OpenAI" },
-};
-
-function ProviderCard({
-  provider,
-  signIn,
-  act,
-}: {
-  provider: Provider;
-  signIn: SignIn | undefined;
-  act: Props["act"];
-}) {
-  const { title, company } = PROVIDER[provider.name];
-  const save = (allowed: boolean, calls = provider.daily_calls) =>
-    act(api.setProvider(provider.name, allowed, calls));
-  return (
-    <article className="card">
-      <label className="switch">
-        <input
-          type="checkbox"
-          checked={provider.allowed}
-          onChange={(event) => save(event.target.checked)}
-        />
-        <strong>{title}</strong>
-      </label>
-      <p className="quiet">
-        When on, your questions go to {company}, with recent messages and any memories that match.
-        Research sends only the question.
-      </p>
-      <dl>
-        <dt>Sign-in</dt>
-        <dd>
-          {signIn ? (signIn.problem ?? "Ready, using your subscription") : "Not checked yet"}
-        </dd>
-        <dt>Calls in 24 hours</dt>
-        <dd>
-          {provider.calls_today} of{" "}
-          <input
-            type="number"
-            min={1}
-            max={1000}
-            aria-label={`Daily call limit for ${title}`}
-            key={provider.daily_calls}
-            defaultValue={provider.daily_calls}
-            onBlur={(event) => {
-              const calls = event.target.valueAsNumber;
-              if (Number.isInteger(calls) && calls !== provider.daily_calls) {
-                save(provider.allowed, calls);
-              }
-            }}
-          />
-        </dd>
-        <dt>Allowance left</dt>
-        <dd>Unknown. The tool doesn't report it.</dd>
-        <dt>Extra API spending</dt>
-        <dd>
-          None through JARVIS: it never uses an API key. If you turned on paid extra usage in your{" "}
-          {company} account, turn it off there, because JARVIS can't see it.
-        </dd>
-        {provider.paused_until && (
-          <>
-            <dt>Paused</dt>
-            <dd>
-              Until {when(provider.paused_until)}, {provider.reason}{" "}
-              <button onClick={() => save(true)}>Resume now</button>
-            </dd>
-          </>
-        )}
-      </dl>
-    </article>
-  );
-}
-
-const ROUTES: [Route, string][] = [
-  ["automatic", "Automatic: Claude first, then ChatGPT"],
-  ["claude", "Only Claude"],
-  ["chatgpt", "Only ChatGPT"],
-  ["local", "Only this computer"],
+const LANGUAGES: [Language, string][] = [
+  ["automatic", "Any of the three"],
+  ["english", "English"],
+  ["hindi", "हिन्दी (Hindi)"],
+  ["telugu", "తెలుగు (Telugu)"],
 ];
-
-export function Providers({ data, act }: Props) {
-  const [signIns, setSignIns] = useState<SignIn[]>([]);
-  const [checking, setChecking] = useState(false);
-  const check = () => {
-    setChecking(true);
-    act(
-      api
-        .checkSignIns()
-        .then(setSignIns)
-        .finally(() => setChecking(false)),
-    );
-  };
-  return (
-    <section>
-      <h2>AI providers</h2>
-      <label className="field">
-        Who answers questions
-        <select
-          value={data.route}
-          onChange={(event) => act(api.setRoute(event.target.value as Route))}
-        >
-          {ROUTES.map(([route, label]) => (
-            <option key={route} value={route}>
-              {label}
-            </option>
-          ))}
-        </select>
-      </label>
-      {data.providers.map((provider) => (
-        <ProviderCard
-          key={provider.name}
-          provider={provider}
-          signIn={signIns.find((signIn) => signIn.name === provider.name)}
-          act={act}
-        />
-      ))}
-      <button onClick={check} disabled={checking}>
-        {checking ? "Checking…" : "Check sign-ins"}
-      </button>
-    </section>
-  );
-}
 
 export function Settings({
   data,
   act,
   aloud,
   setAloud,
-}: Props & { aloud: boolean; setAloud: (on: boolean) => void }) {
+  language,
+  setLanguage,
+}: Props & {
+  aloud: boolean;
+  setAloud: (on: boolean) => void;
+  language: Language;
+  setLanguage: (language: Language) => void;
+}) {
   const [startup, setStartup] = useState(false);
   const [awake, setAwake] = useState(false);
   const [confirming, setConfirming] = useState(false);
   useEffect(() => act(api.startsWithComputer().then(setStartup)), [act]);
   useEffect(() => act(api.keepsAwake().then(setAwake)), [act]);
-  const { finished, succeeded, without_ai, call_p95_ms } = data.indicators;
+  const { finished, succeeded } = data.indicators;
   return (
     <section>
       <h2>Settings</h2>
@@ -210,9 +99,23 @@ export function Settings({
           }}
         />
       </label>
+      <label className="field">
+        I speak
+        <select value={language} onChange={(e) => setLanguage(e.target.value as Language)}>
+          {LANGUAGES.map(([value, label]) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
+          ))}
+        </select>
+      </label>
+      <p className="quiet">
+        Speech is understood on this computer and never recorded. Choosing one language makes
+        JARVIS hear it more reliably.
+      </p>
       <label className="switch">
         <input type="checkbox" checked={aloud} onChange={(e) => setAloud(e.target.checked)} />
-        Read answers aloud
+        Read every answer aloud, not only when I speak
       </label>
       <label className="switch">
         <input
@@ -242,7 +145,8 @@ export function Settings({
       </p>
       <p className="quiet">
         Closing the window keeps JARVIS in the tray, so reminders still work. Quit from the tray
-        icon. Press <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>Backspace</kbd> anywhere to stop everything.
+        icon. Anywhere on this PC, press <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>Space</kbd> to talk and{" "}
+        <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>Backspace</kbd> to stop everything.
       </p>
       <h3>Last 7 days</h3>
       <dl>
@@ -250,10 +154,6 @@ export function Settings({
         <dd>{finished}</dd>
         <dt>Succeeded</dt>
         <dd>{finished ? `${Math.round((succeeded / finished) * 100)}%` : "No data yet"}</dd>
-        <dt>Handled without AI</dt>
-        <dd>{finished ? `${Math.round((without_ai / finished) * 100)}%` : "No data yet"}</dd>
-        <dt>Slowest 5% of AI answers</dt>
-        <dd>{call_p95_ms === null ? "No data yet" : `Over ${(call_p95_ms / 1000).toFixed(1)} s`}</dd>
       </dl>
       <h3>History</h3>
       {confirming ? (
