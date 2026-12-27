@@ -2,6 +2,7 @@
 
 mod awake;
 mod names;
+mod picture;
 mod retype;
 #[cfg(windows)]
 mod windows;

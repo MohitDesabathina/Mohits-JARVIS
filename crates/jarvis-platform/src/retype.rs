@@ -113,7 +113,88 @@ pub fn check_empty(target: &impl Page, to: Side) -> Result<(), String> {
     Err(format!("The {} window already has text. Empty it first, then ask again.", to.name()))
 }
 
-/// Types the text into `target`, which must be empty.
+/// Types into one empty text area, as text becomes known.
+pub struct Typist<'a, P> {
+    target: &'a P,
+    to: Side,
+    stop: &'a AtomicBool,
+    block: usize,
+    typed: Vec<u16>,
+    length: usize,
+}
+
+impl<'a, P: Page> Typist<'a, P> {
+    pub fn new(target: &'a P, to: Side, stop: &'a AtomicBool) -> Result<Self, String> {
+        check_empty(target, to)?;
+        Ok(Self { target, to, stop, block: BLOCK, typed: Vec::new(), length: 0 })
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn so_far(&self) -> String {
+        counted(finished_lines(&self.typed), "line")
+    }
+
+    pub fn add(&mut self, text: &[u16]) -> Result<(), String> {
+        let to = self.to.name();
+        if self.typed.len() + text.len() > MOST {
+            let (from, most) = (self.to.other().name(), counted(MOST, "character"));
+            return Err(format!("The {from} window's text is too long. I can type up to {most}."));
+        }
+        let mut left = text;
+        while !left.is_empty() {
+            if self.stopped() {
+                let so_far = self.so_far();
+                return Err(format!("You stopped this. The {to} window has the first {so_far}."));
+            }
+            // The person may type there, or open another file in it, while this runs.
+            if self.target.length()? != self.length {
+                let so_far = self.so_far();
+                return Err(format!("The {to} window changed, so I stopped after {so_far}."));
+            }
+            let next = block(left, self.block);
+            self.target.append(next).map_err(|why| {
+                let so_far = self.so_far();
+                format!(
+                    "{why} The {to} window has only part of the text: {so_far}, or a little more."
+                )
+            })?;
+            let grown = self.target.length()?;
+            if grown <= self.length {
+                let so_far = self.so_far();
+                return Err(format!("The {to} window took no more text after {so_far}."));
+            }
+            self.length = grown;
+            self.typed.extend(next);
+            left = &left[next.len()..];
+        }
+        Ok(())
+    }
+
+    /// Checks all of it, and returns how many lines there are.
+    pub fn finish(self) -> Result<String, String> {
+        let (from, to) = (self.to.other().name(), self.to.name());
+        if self.typed.is_empty() {
+            return Err(format!("The {from} window has no text."));
+        }
+        let count = counted(lines(&self.typed), "line");
+        let done = format!("I typed {count} into the {to} window");
+        if self.stopped() {
+            return Err(format!("{done}. You stopped me checking them."));
+        }
+        let written =
+            self.target.read().map_err(|why| format!("{done}, but couldn't check them. {why}"))?;
+        if plain(&written).eq(plain(&self.typed)) {
+            Ok(count)
+        } else {
+            Err(format!("{done}, but the text there isn't the same."))
+        }
+    }
+}
+
+/// Types the whole text into `target`, which must be empty.
 pub fn enter(
     text: &[u16],
     target: &impl Page,
@@ -128,57 +209,13 @@ fn in_blocks(
     target: &impl Page,
     to: Side,
     stop: &AtomicBool,
-    size: usize,
+    block: usize,
 ) -> Result<String, String> {
-    check_empty(target, to)?;
-    let (from, to) = (to.other().name(), to.name());
-    if text.len() > MOST {
-        let most = counted(MOST, "character");
-        return Err(format!("The {from} window's text is too long. I can type up to {most}."));
-    }
-    if text.is_empty() {
-        return Err(format!("The {from} window has no text."));
-    }
-    let mut left = text;
-    let mut length = 0;
-    while !left.is_empty() {
-        let so_far = || counted(finished_lines(&text[..text.len() - left.len()]), "line");
-        if stop.load(Ordering::Relaxed) {
-            return Err(format!("You stopped this. The {to} window has the first {}.", so_far()));
-        }
-        // The person may type there, or open another file in it, while this runs.
-        if target.length()? != length {
-            let so_far = so_far();
-            return Err(format!("The {to} window changed, so I stopped after {so_far}."));
-        }
-        let next = block(left, size);
-        target.append(next).map_err(|why| {
-            format!(
-                "{why} The {to} window has only part of the text: {}, or a little more.",
-                so_far()
-            )
-        })?;
-        let grown = target.length()?;
-        if grown <= length {
-            return Err(format!("The {to} window took no more text after {}.", so_far()));
-        }
-        length = grown;
-        left = &left[next.len()..];
-    }
-    let count = counted(lines(text), "line");
-    if stop.load(Ordering::Relaxed) {
-        return Err(format!("I typed {count} into the {to} window. You stopped me checking them."));
-    }
-    let written = target.read().map_err(|why| {
-        format!("I typed {count} into the {to} window, but couldn't check them. {why}")
-    })?;
-    if plain(&written).eq(plain(text)) {
-        Ok(format!(
-            "I typed {count} into the {to} window and checked that every character matches."
-        ))
-    } else {
-        Err(format!("I typed {count} into the {to} window, but the text there isn't the same."))
-    }
+    let mut typist = Typist { block, ..Typist::new(target, to, stop)? };
+    typist.add(text)?;
+    let count = typist.finish()?;
+    let to = to.name();
+    Ok(format!("I typed {count} into the {to} window and checked that every character matches."))
 }
 
 #[cfg(test)]
