@@ -40,11 +40,23 @@ JARVIS uses no extra memory between requests.
 ## Typing from one window into another
 
 "Type the text from the right window into the left one" (`jarvis-core/src/retype.rs`)
-needs exactly two windows in view, side by side, each with a many-line text area: Windows' own `Edit` or
-`RichEdit` controls, as in Notepad. `windows/panes.rs` reads the whole source once with
-`WM_GETTEXT` and adds blocks of 4 million units to the target with `EM_REPLACESEL`.
-Windows carries both between programs. `retype.rs` checks the target before each block
-and compares all of it at the end, treating every kind of line ending as the same.
+works between exactly two windows in view, side by side. JARVIS's own window doesn't
+count. The target must be empty, and be Notepad, Notepad++ or another window with
+Windows' own text area. The text comes from the most exact source that the window has:
+
+| Source | Read with | Exact |
+| --- | --- | --- |
+| Text areas: Notepad, Notepad++ | `WM_GETTEXT`, all at once (`windows/panes.rs`) | Yes |
+| Web pages and documents | UI Automation, all at once, with what is out of sight (`windows/document.rs`) | Yes |
+| Anything else, such as Citrix | Pictures and the mouse wheel (`windows/screen.rs`) | No |
+
+`retype.rs` adds blocks of up to 4 million units to the target with `EM_REPLACESEL`,
+checks the target before each one, and compares all of it at the end.
+
+From pictures, `picture.rs` takes what moved when the wheel turned as the text, and
+finds how many rows it moved by. It cuts between lines, so each row is read once, by
+Windows' own text recognition, on this computer. Three readers work while the window
+scrolls on. It starts from what is in view. If the person moves the mouse, it stops.
 
 ## Task states
 
