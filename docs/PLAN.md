@@ -29,6 +29,11 @@ States: DONE (tested here), BUILT (written, not verified on the platform), NEXT,
 
 - Closing Chrome also closes web apps that run in it, such as an installed ChatGPT.
 - "Close X" asks even when X isn't an app ("बत्ती बंद करो"). A yes then finds nothing.
+- Text read from a picture can have wrong letters: on Windows, none to 0.8% in most tests,
+  1.2% in a serif font with bold headings. It says so each time. Colours, bold and
+  compressed pictures aren't corrected.
+- From a picture, a lone line is missed if the same line comes a whole turn of the wheel
+  later with only blank lines between. Long blank stretches can end reading with an error.
 - A model download can't be stopped, only refused before it starts.
 - Outside Windows, the speech library that the build fetches isn't checked by us.
 

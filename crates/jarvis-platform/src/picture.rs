@@ -106,7 +106,8 @@ pub fn background(pixels: &[u8]) -> u8 {
     (0..=255).max_by_key(|shade: &u8| counts[usize::from(*shade)]).unwrap_or(255)
 }
 
-/// Whether more changed than a blinking caret or a clock would.
+/// Whether more changed than a blinking caret or a clock would. Where there is hardly any
+/// text, as in one short line between blank ones, less is enough.
 pub fn moved(before: &Picture, after: &Picture, area: Area) -> bool {
     let changed: usize = (area.top..area.bottom)
         .map(|y| {
@@ -115,7 +116,25 @@ pub fn moved(before: &Picture, after: &Picture, area: Area) -> bool {
             pairs.filter(|(one, two)| one.abs_diff(**two) >= CONTRAST).count()
         })
         .sum();
-    changed > 150
+    if !(15..=150).contains(&changed) {
+        return changed > 150;
+    }
+    let paper = background(&before.crop(area).pixels);
+    // How much ink there is, and how wide it is all together.
+    let ink = |picture: &Picture| {
+        let (mut count, mut left, mut right) = (0, area.right, area.left);
+        for y in area.top..area.bottom {
+            for x in area.left..area.right {
+                if picture.row(y)[x].abs_diff(paper) >= CONTRAST {
+                    (count, left, right) = (count + 1, left.min(x), right.max(x + 1));
+                }
+            }
+        }
+        (count, right.saturating_sub(left))
+    };
+    let ((one, _), (two, wide)) = (ink(before), ink(after));
+    // On an empty page a caret is a narrow line, and a letter is wider.
+    if one == 0 { wide > 3 } else { changed > ((one + two) / 4).max(40) }
 }
 
 /// The connected regions that changed between two pictures of one window.
@@ -182,9 +201,9 @@ pub fn scrolled(
         Some(known) => known,
         None => *areas.first().filter(|a| a.bottom - a.top >= 40 && a.right - a.left >= 40)?,
     };
-    if known.is_some() && is_one_spot(&areas, whole) {
-        return Some((whole, 0));
-    }
+    // Where only one spot changed, nothing moved if that fits. A lone short line that
+    // moved is one spot too, but doesn't.
+    let expected = if known.is_some() && is_one_spot(&areas, whole) { Some(0) } else { expected };
     let by = moved_up(before, after, whole, expected)?;
     let with = |area: &&Area| {
         // What only came into view, or went out of it at the top, moved with it too.
@@ -350,6 +369,8 @@ const PAGES: usize = 60_000;
 const BLANK_PAGES: usize = 50;
 /// How often one turn may be answered only after that was given up.
 const LATE: usize = 3;
+/// How often a turn is tried again in small steps.
+const AGAIN: usize = 8;
 
 struct Reader<'a, V> {
     view: &'a mut V,
@@ -479,6 +500,7 @@ pub fn read(
         let mut turned = steps;
         let mut blank = 0;
         let mut late = 0;
+        let mut again = 0;
         reader.view.turn(turned)?;
         let mut asked = reader.view.now();
         (next, by) = loop {
@@ -539,6 +561,18 @@ pub fn read(
             }
             // Something else changed, such as a clock. Keep the newer picture.
             now = next;
+            if turned != steps {
+                // Going part of the way back went all of it, because the end of the text had
+                // cut the turn short. So go on in the smallest steps.
+                again += 1;
+                if again > AGAIN {
+                    return Err("I lost my place in that window.".into());
+                }
+                turned = 1;
+                reader.view.turn(turned)?;
+                asked = reader.view.now();
+                continue;
+            }
             if reader.view.now() - asked > PATIENCE {
                 if !reader.scrolls_back(&now, area)? {
                     late += 1;
@@ -981,6 +1015,47 @@ mod tests {
             // Lines that are all the same can't be told apart, and that is said.
             assert!(end.is_err() || rows + 60 > fake.page.height, "{kind}: {end:?} {rows}");
         }
+    }
+
+    /// Short lines after blank ones, at the end. The two differ, because pictures can't tell
+    /// a lone line from the same line that a whole turn brought to the same place.
+    fn sparse(seed: u64) -> Vec<Vec<bool>> {
+        let mut state = seed * 7919 + 3;
+        let mut below = |limit: usize| {
+            state =
+                state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963);
+            (state >> 33) as usize % limit
+        };
+        let (dense, blank, tail) = (18 + below(30), below(24), below(20));
+        let mut lines = text(seed + 1, dense);
+        lines[0] = vec![true; 40];
+        lines[17] = vec![true; 40];
+        lines.extend(vec![vec![]; blank]);
+        let short = 1 + below(8);
+        lines.push(vec![true; short]);
+        if below(2) == 0 {
+            lines.extend(vec![vec![]; below(6)]);
+            lines.push(vec![true; (short + below(7)) % 8 + 1]);
+        }
+        lines.extend(vec![vec![]; tail]);
+        lines
+    }
+
+    #[test]
+    fn short_lines_after_blank_ones_are_read_or_missed_aloud() {
+        let dark = |picture: &Picture| picture.pixels.iter().filter(|p| **p < 100).count();
+        let mut read_whole = 0;
+        for seed in 0..30 {
+            let mut fake = Fake::of(&sparse(seed));
+            let mut ink = 0;
+            let end = read(&mut fake, |strip| {
+                ink += dark(&strip.picture);
+                Ok(())
+            });
+            assert!(end.is_err() || ink == dark(&fake.page), "{seed}: {ink}");
+            read_whole += usize::from(end.is_ok());
+        }
+        assert!(read_whole > 22, "{read_whole}");
     }
 
     #[test]
