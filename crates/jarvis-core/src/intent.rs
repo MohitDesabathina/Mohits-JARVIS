@@ -108,7 +108,8 @@ fn provider_request(text: &str) -> Option<Intent> {
     if let Some(route) = provider(rest.trim_end_matches(['.', '!', '?', ' '])) {
         return Some(Intent::Prefer(route));
     }
-    for (index, _) in rest.match_indices([' ', ':', ',']) {
+    // Longest first, so "claude code" is not read as "claude".
+    for (index, _) in rest.rmatch_indices([' ', ':', ',']) {
         if let Some(route) = provider(&rest[..index]) {
             // "use local variables" is not about a provider.
             let names_one = matches!(route, Route::Claude | Route::ChatGpt);
@@ -131,18 +132,13 @@ fn provider_request(text: &str) -> Option<Intent> {
 }
 
 fn research(text: &str) -> Option<String> {
-    let prefixes = [
-        "research ",
-        "search the web for ",
-        "search online for ",
-        "search for ",
-        "look up ",
-        "google ",
-    ];
+    let prefixes =
+        ["research ", "search the web for ", "search online for ", "search for ", "look up "];
     // "Google Chrome is slow" is not a search.
-    strip(text, &prefixes)
-        .filter(|rest| !rest.to_ascii_lowercase().starts_with("chrome"))
-        .map(Into::into)
+    let google = || {
+        strip(text, &["google "]).filter(|rest| !rest.to_ascii_lowercase().starts_with("chrome"))
+    };
+    strip(text, &prefixes).or_else(google).map(Into::into)
 }
 
 fn volume(text: &str) -> Option<Volume> {
@@ -197,29 +193,65 @@ fn delay(text: &str) -> Option<i64> {
     }
 }
 
-fn moment(when: &str, now: &Zoned) -> Option<Zoned> {
+/// Words that name a day or a repeat, which a bare "at 5 pm" would lose.
+const DAYS: &str = " monday tuesday wednesday thursday friday saturday sunday mon tue tues wed thu \
+    thur thurs fri sat sun day days daily week weeks weekly weekday weekdays weekend weekends \
+    month months monthly year years yearly every each tomorrow january february march april may \
+    june july august september october november december jan feb mar apr jun jul aug sep sept oct \
+    nov dec christmas ";
+
+fn names_a_day(text: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric() && c != '/').any(|word| {
+        let word = word.to_ascii_lowercase();
+        let is_date = word.starts_with(|c: char| c.is_ascii_digit())
+            && (word.contains('/') || ["st", "nd", "rd", "th"].iter().any(|e| word.ends_with(e)));
+        !word.is_empty() && (is_date || DAYS.contains(&format!(" {word} ")))
+    })
+}
+
+/// `what` is the rest of the reminder. If it names a day that `when` doesn't, there
+/// is no answer, because a reminder on the wrong day is worse than a question.
+fn moment(when: &str, what: &str, now: &Zoned) -> Option<Zoned> {
     if let Some(minutes) = strip(when, &["in "]).and_then(delay) {
         return now.checked_add(minutes.minutes()).ok();
     }
     let (when, last) = match when.strip_suffix(" tomorrow") {
         Some(when) => (when, true),
-        None => (when.strip_suffix(" today").unwrap_or(when), false),
+        None => (when, false),
+    };
+    let (when, today) = match when.strip_suffix(" today").or(when.strip_suffix(" tonight")) {
+        Some(when) => (when, true),
+        None => (when, false),
     };
     let (tomorrow, time) = match strip(when, &["tomorrow at ", "tomorrow "]) {
         Some(time) => (true, time),
         None => (last, strip(when, &["at "])?),
     };
     let at = now.with().time(clock_time(time)?).build().ok()?;
-    if tomorrow || at <= *now { at.checked_add(1.day()).ok() } else { Some(at) }
+    if tomorrow {
+        return at.checked_add(1.day()).ok();
+    }
+    if !today && names_a_day(what) {
+        return None;
+    }
+    if at > *now {
+        return Some(at);
+    }
+    let what = what.to_ascii_lowercase();
+    let must_be_today = today || what.contains("today") || what.contains("tonight");
+    if must_be_today { None } else { at.checked_add(1.day()).ok() }
 }
 
 /// "remind me to X in 5 minutes", "remind me at 6pm to X".
 fn reminder(text: &str, now: &Zoned) -> Option<Intent> {
     let rest = strip(text, &["remind me "])?;
+    if strip(rest, &["what ", "how ", "why ", "who ", "where ", "which "]).is_some() {
+        return None; // "remind me how tides work" asks for an answer.
+    }
     Some(parse_reminder(rest, now).unwrap_or_else(|| {
         Intent::Say(
             "When should I remind you? Include a time, such as \"in 20 minutes\", \"at 6 pm\" or \
-             \"tomorrow at 9 am\"."
+             \"tomorrow at 9 am\". I can't set other days or repeats yet."
                 .into(),
         )
     }))
@@ -228,7 +260,7 @@ fn reminder(text: &str, now: &Zoned) -> Option<Intent> {
 fn parse_reminder(rest: &str, now: &Zoned) -> Option<Intent> {
     let build = |what: &str, when: &str| {
         let text = strip(what, &["to ", "that "]).unwrap_or(what.trim());
-        let at = moment(&when.trim().to_ascii_lowercase(), now)?;
+        let at = moment(&when.trim().to_ascii_lowercase(), what, now)?;
         (!text.is_empty()).then(|| Intent::Remind { text: text.into(), at })
     };
     if let Some(split) = rest.find(" to ")
@@ -349,6 +381,11 @@ mod tests {
             ("JARVIS, use ChatGPT.", Intent::Prefer(Route::ChatGpt)),
             ("JARVIS, use local AI only.", Intent::Prefer(Route::Local)),
             ("JARVIS, use basic ChatGPT for this question.", Intent::Prefer(Route::ChatGpt)),
+            ("use claude code to explain monads", ask("explain monads", Some(Route::Claude))),
+            (
+                "search the web for Chrome 143 release notes",
+                Intent::Research { question: "Chrome 143 release notes".into(), route: None },
+            ),
             ("use Claude to explain monads", ask("explain monads", Some(Route::Claude))),
             ("JARVIS, what is dependency injection?", ask("what is dependency injection?", None)),
             (
@@ -369,6 +406,8 @@ mod tests {
             "volume 130",
             "use a hammer safely",
             "Google Chrome keeps crashing",
+            "remind me how photosynthesis works",
+            "remind me why we chose SQLite",
             "close enough?",
             "quit smoking tips",
             "open source vs closed source?",
@@ -391,6 +430,12 @@ mod tests {
             ("remind me at 9:15 am to stand up", "stand up", "2026-12-28T09:15"),
             ("remind me to renew it tomorrow at 12am", "renew it", "2026-12-28T00:00"),
             ("remind me to call Sam at 5pm tomorrow", "call Sam", "2026-12-28T17:00"),
+            ("remind me to call Sam at 6pm today", "call Sam", "2026-12-27T18:00"),
+            (
+                "remind me to buy Friday's cake tomorrow at 9am",
+                "buy Friday's cake",
+                "2026-12-28T09:00",
+            ),
             ("remind me to call Sam at 18:15", "call Sam", "2026-12-27T18:15"),
         ] {
             let at = format!("{at}:00[America/New_York]").parse().expect("a valid time");
@@ -400,9 +445,22 @@ mod tests {
 
     #[test]
     fn an_unclear_reminder_asks_when() {
-        for text in
-            ["remind me tomorrow to call Sam", "remind me at 6 to call mom", "remind me to eat"]
-        {
+        for text in [
+            "remind me tomorrow to call Sam",
+            "remind me at 6 to call mom",
+            "remind me to eat",
+            // The clock says Sunday, 5:30 pm.
+            "remind me to call Sam on Friday at 6pm",
+            "remind me friday to call Sam at 6pm",
+            "remind me to pay rent next week at 9am",
+            "remind me to pay rent on the 5th at 9am",
+            "remind me to pay rent on 1/5 at 9am",
+            "remind me to call Sam in 2 days at 6pm",
+            "remind me to take my pills every day at 9am",
+            "remind me tomorrow to call Sam at 6pm",
+            "remind me to call Sam at 5pm today",
+            "remind me to call Sam today at 5pm",
+        ] {
             let Intent::Say(reply) = parse(text, &now()) else { panic!("{text}") };
             assert!(reply.starts_with("When"), "{text}");
         }

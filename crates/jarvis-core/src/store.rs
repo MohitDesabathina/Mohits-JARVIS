@@ -227,7 +227,10 @@ const COMMON: &str = " the and for are was were has had have that this these tho
     must you your yours mine our ours they them their its his her hers him she not but all any \
     some about into over under than then there here just like get got make made most more much \
     many one two new out now too very use used using want need know tell give show best good \
-    better way thing things say says said been being also only really please explain describe ";
+    better way thing things say says said been being also only really please explain describe \
+    don dont doesn didn isn aren wasn weren won wouldn couldn shouldn hasn haven hadn ain \
+    first last next work works working people person time times day days today year years \
+    think thought long great right sure still even ever never always because ";
 
 /// Quotes each telling word, so no input can be read as full-text query syntax.
 fn match_any(text: &str) -> String {
@@ -914,6 +917,8 @@ mod tests {
         let (mut store, _folder) = open();
         store.remember("the clinic said my test was positive").expect("saved");
         assert!(store.recall("what was the capital of France", 5).expect("found").is_empty());
+        store.remember("I don't want my parents to know I lost my job").expect("saved");
+        assert!(store.recall("Why don't magnets stick to wood?", 5).expect("found").is_empty());
         assert_eq!(store.recall("which clinic was it?", 5).expect("found").len(), 1);
     }
 

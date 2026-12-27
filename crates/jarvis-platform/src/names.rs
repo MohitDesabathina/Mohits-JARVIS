@@ -43,27 +43,30 @@ pub fn pick(wanted: &str, names: &[String]) -> Match {
     }
 }
 
+/// The words of an app's name without its maker, so "chrome" is "Google Chrome".
+fn app_words(name: &str) -> Vec<String> {
+    let mut words = words(name);
+    let maker = ["google", "microsoft", "mozilla", "windows"];
+    if words.len() > 1 && maker.contains(&words[0].as_str()) {
+        words.remove(0);
+    }
+    words
+}
+
 /// Whether a window belongs to the app asked for, by its program or its title.
 ///
-/// Titles put the app last, as in "notes.txt - Notepad". A title without that form
-/// counts only if it is exactly the name, or for a Store app, whose program is
-/// always the same frame host. So a document that mentions an app is not a match.
+/// Titles put the app last, as in "notes.txt - Notepad". That last part, or a title
+/// with no parts, must be the app's whole name. So "Visual Studio Code" is not
+/// "Visual Studio", and a document that mentions an app is not a match.
 pub fn owns_window(wanted: &str, title: &str, program: &str) -> bool {
-    let wanted = words(wanted);
+    let wanted = app_words(wanted);
     if wanted.is_empty() {
         return false;
     }
-    if words(program).concat() == wanted.concat() || words(title) == wanted {
-        return true;
-    }
-    let title = title.replace(['–', '—'], "-");
-    let app = match title.rsplit_once(" - ") {
-        Some((_, app)) => app,
-        None if program.eq_ignore_ascii_case("ApplicationFrameHost") => &title,
-        None => return false,
-    };
-    let app = words(app);
-    wanted.iter().all(|word| app.contains(word))
+    let title = title.strip_prefix("Administrator: ").unwrap_or(title);
+    let title = title.replace(['–', '—', '|'], "-");
+    let app = title.rsplit_once(" - ").map_or(title.as_str(), |(_, app)| app);
+    words(program).concat() == wanted.concat() || app_words(app) == wanted
 }
 
 #[cfg(test)]
@@ -107,6 +110,11 @@ mod tests {
         assert!(owns_window("chrome", "News - Google Chrome", "chrome"));
         assert!(!owns_window("notepad", "Notepad tips - Google Chrome", "chrome"));
         assert!(!owns_window("chrome", "Chrome rollout checklist", "slack"));
+        assert!(!owns_window("chrome", "Migration - Chrome rollout", "slack"));
+        assert!(!owns_window("visual studio", "main.rs - Visual Studio Code", "code"));
+        assert!(owns_window("visual studio code", "main.rs - Visual Studio Code", "code"));
+        assert!(owns_window("teams", "Chat | Microsoft Teams", "ms-teams"));
+        assert!(owns_window("powershell", "Administrator: Windows PowerShell", "windowsterminal"));
         assert!(owns_window("calculator", "Calculator", "ApplicationFrameHost"));
         assert!(!owns_window("", "Anything", "any"));
     }

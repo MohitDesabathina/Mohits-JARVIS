@@ -92,7 +92,9 @@ pub fn find(name: &str) -> Option<PathBuf> {
     let home = env::home_dir().unwrap_or_default();
     let extra = if cfg!(windows) {
         let npm = env::var_os("APPDATA").map(|folder| Path::new(&folder).join("npm"));
-        vec![home.join(".local").join("bin"), npm.unwrap_or_default()]
+        let codex = env::var_os("LOCALAPPDATA")
+            .map(|folder| Path::new(&folder).join("Programs/OpenAI/Codex/bin"));
+        vec![home.join(".local").join("bin"), npm.unwrap_or_default(), codex.unwrap_or_default()]
     } else {
         vec![home.join(".local/bin"), "/opt/homebrew/bin".into(), "/usr/local/bin".into()]
     };
@@ -179,7 +181,8 @@ mod tree {
         command.creation_flags(CREATE_NO_WINDOW.0 | CREATE_SUSPENDED.0);
     }
 
-    /// Starts the tool, which `prepare` left suspended.
+    /// Starts the tool, which `prepare` left suspended. Security software may have
+    /// added a thread of its own, so this resumes every thread.
     fn resume(process: u32) -> io::Result<()> {
         let mut entry = THREADENTRY32 {
             dwSize: u32::try_from(size_of::<THREADENTRY32>()).map_err(io::Error::other)?,
@@ -189,13 +192,26 @@ mod tree {
         // closed once after its last use.
         unsafe {
             let threads = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)?;
+            let mut result = Err(io::Error::other("the new process has no thread"));
             let mut found = Thread32First(threads, &raw mut entry);
-            while found.is_ok() && entry.th32OwnerProcessID != process {
+            while found.is_ok() {
+                if entry.th32OwnerProcessID == process {
+                    result = resume_thread(entry.th32ThreadID);
+                    if result.is_err() {
+                        break;
+                    }
+                }
                 found = Thread32Next(threads, &raw mut entry);
             }
             let _ = CloseHandle(threads);
-            found?;
-            let thread = OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID)?;
+            result
+        }
+    }
+
+    fn resume_thread(id: u32) -> io::Result<()> {
+        // SAFETY: the handle is closed once, after its last use.
+        unsafe {
+            let thread = OpenThread(THREAD_SUSPEND_RESUME, false, id)?;
             let failed = ResumeThread(thread) == u32::MAX;
             let error = io::Error::last_os_error();
             let _ = CloseHandle(thread);

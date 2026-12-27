@@ -5,11 +5,11 @@ States: DONE (tested here), BUILT (written, not verified on the platform), NEXT,
 | ID | Work | State | Acceptance |
 | --- | --- | --- | --- |
 | T1 | Core: tasks, store, routing, providers | DONE | Core tests |
-| T2 | Windows apps, folders, close, volume | BUILT | Each works on Mohit's PC |
-| T3 | Interface, tray, stop shortcut, reminders | BUILT | Works on Mohit's PC |
+| T2 | Windows apps, folders, close, volume | BUILT | Each works on Windows |
+| T3 | Interface, tray, stop shortcut, reminders | BUILT | Works on Windows |
 | T4 | Windows installer from CI | NEXT | Installs, starts, uninstalls |
 | T5 | Claude and Codex answer a real question | BLOCKED | Needs both command-line tools installed and signed in |
-| T6 | Independent review of T1 to T4 | NEXT | No open high findings |
+| T6 | Independent review of T1 to T4 | NEXT: two rounds done, last corrections unconfirmed | No open high findings |
 | T7 | Voice: push to talk, local transcription, then wake word | LATER | Works offline in English and Hindi; latency measured |
 | T8 | UI Automation: read and use controls, takeover detection | LATER | Fixture app; every action verified |
 | T9 | AI-planned actions through one approval gate | LATER | Prompt-injection suite; needs T8 |
@@ -21,3 +21,10 @@ States: DONE (tested here), BUILT (written, not verified on the platform), NEXT,
 | T15 | macOS adapter and installer | BLOCKED | Needs Mohit's Mac connected |
 | T16 | Encrypted backup, export, retention | LATER | Restore tested |
 | T17 | Benchmarks against reference apps | LATER | Same tasks, same PC |
+
+## Limits on Mohit's PC
+
+Smart App Control blocks unsigned programs there, including Rust build scripts and
+JARVIS itself. Mohit chose to keep it on (2026-12-27), so Windows builds and checks
+run in CI. JARVIS can run on that PC once it is signed: the Microsoft Store signs for
+free after a review, and Microsoft's paid signing costs about $10 a month.

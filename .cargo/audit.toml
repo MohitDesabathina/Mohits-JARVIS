@@ -1,0 +1,5 @@
+[advisories]
+# zbus 5 reaches Cargo.lock only through the Linux half of three Tauri plugins.
+# JARVIS ships for Windows and macOS, where `cargo tree -i zbus@5.19.0 --target
+# <target>` shows it is never built. Remove this when the plugins move to zbus 6.
+ignore = ["RUSTSEC-2026-0724"]

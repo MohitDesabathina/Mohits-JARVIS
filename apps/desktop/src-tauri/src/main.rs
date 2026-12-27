@@ -208,7 +208,14 @@ fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         // Another app may hold the keys. The Stop button and tray still work.
         eprintln!("the stop shortcut is unavailable: {error}");
     }
+    if let Err(error) = add_tray(app, engine) {
+        // The window still works, and opening JARVIS again brings it back.
+        eprintln!("the tray icon is unavailable: {error}");
+    }
+    Ok(())
+}
 
+fn add_tray(app: &tauri::App, engine: Arc<Engine>) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open JARVIS", true, None::<&str>)?;
     let stop = MenuItem::with_id(app, "stop", "Stop everything", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
