@@ -72,5 +72,7 @@ export const api = {
   startsWithComputer: () => invoke<boolean>("starts_with_computer"),
   setStartsWithComputer: (enabled: boolean) =>
     invoke<void>("set_starts_with_computer", { enabled }),
+  keepsAwake: () => invoke<boolean>("keeps_awake"),
+  setKeepsAwake: (enabled: boolean) => invoke<void>("set_keeps_awake", { enabled }),
   onChanged: (handler: () => void) => listen("changed", handler),
 };

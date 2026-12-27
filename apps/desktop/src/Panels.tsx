@@ -191,8 +191,10 @@ export function Settings({
   setAloud,
 }: Props & { aloud: boolean; setAloud: (on: boolean) => void }) {
   const [startup, setStartup] = useState(false);
+  const [awake, setAwake] = useState(false);
   const [confirming, setConfirming] = useState(false);
   useEffect(() => act(api.startsWithComputer().then(setStartup)), [act]);
+  useEffect(() => act(api.keepsAwake().then(setAwake)), [act]);
   const { finished, succeeded, without_ai, call_p95_ms } = data.indicators;
   return (
     <section>
@@ -223,6 +225,21 @@ export function Settings({
         />
         Start with this computer
       </label>
+      <label className="switch">
+        <input
+          type="checkbox"
+          checked={awake}
+          onChange={(event) => {
+            const enabled = event.target.checked;
+            act(api.setKeepsAwake(enabled).then(() => setAwake(enabled)));
+          }}
+        />
+        Keep my PC awake while JARVIS runs
+      </label>
+      <p className="quiet">
+        The screen can still turn off, and you can still choose Sleep yourself. A reminder that comes
+        due during sleep appears when the PC wakes.
+      </p>
       <p className="quiet">
         Closing the window keeps JARVIS in the tray, so reminders still work. Quit from the tray
         icon. Press <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>Backspace</kbd> anywhere to stop everything.

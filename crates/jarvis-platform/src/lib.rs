@@ -1,9 +1,11 @@
 //! Carries out [`Action`]s on the computer and reports what it then observed.
 
+mod awake;
 mod names;
 #[cfg(windows)]
 mod windows;
 
+pub use awake::Awake;
 use jarvis_core::engine::Desktop;
 use jarvis_core::intent::Action;
 

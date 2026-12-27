@@ -44,7 +44,11 @@ beforeEach(() => {
   bridge.invoke.mockReset().mockImplementation((command: string) => {
     if (command === "snapshot") return Promise.resolve(data);
     if (command === "submit" && refuse) return Promise.reject(refuse);
-    return Promise.resolve(command === "starts_with_computer" ? false : undefined);
+    return Promise.resolve(command === "starts_with_computer"
+        ? false
+        : command === "keeps_awake"
+          ? true
+          : undefined);
   });
   bridge.listen.mockReset().mockResolvedValue(() => undefined);
   bridge.openUrl.mockReset().mockResolvedValue(undefined);
@@ -153,4 +157,14 @@ test("says why it could not start", async () => {
 test("does not claim to control account spending", async () => {
   render(<App />);
   expect((await screen.findAllByText(/turned on paid extra usage/)).length).toBe(2);
+});
+
+test("the keep-awake switch shows its state and can be turned off", async () => {
+  render(<App />);
+  fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
+  const box = await screen.findByLabelText("Keep my PC awake while JARVIS runs");
+  await waitFor(() => expect(box).toHaveProperty("checked", true));
+  fireEvent.click(box);
+  expect(bridge.invoke).toHaveBeenCalledWith("set_keeps_awake", { enabled: false });
+  await waitFor(() => expect(box).toHaveProperty("checked", false));
 });

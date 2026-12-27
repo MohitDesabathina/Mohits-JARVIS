@@ -1,7 +1,7 @@
 //! The desktop shell: a window, a tray icon and a shortcut around the engine.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -9,7 +9,7 @@ use jarvis_core::engine::{Engine, Snapshot};
 use jarvis_core::intent::Route;
 use jarvis_core::provider::{Claude, Codex};
 use jarvis_core::store::Store;
-use jarvis_platform::ThisComputer;
+use jarvis_platform::{Awake, ThisComputer};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -19,11 +19,14 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt as _, ShortcutState};
 use tauri_plugin_notification::NotificationExt as _;
 
 const STOP_SHORTCUT: &str = "Ctrl+Alt+Backspace";
+const KEEP_AWAKE: &str = "keep_awake";
 const REMINDER_CHECK: Duration = Duration::from_secs(5);
 
 /// The engine, or why it could not start. The window shows the reason, because a
 /// release build has no console to print it to.
 type Startup = Result<Arc<Engine>, String>;
+/// Present while JARVIS keeps the computer awake.
+type KeptAwake = Arc<Mutex<Option<Awake>>>;
 type Shared<'a> = State<'a, Startup>;
 type Reply<T> = Result<T, String>;
 
@@ -142,6 +145,41 @@ fn set_starts_with_computer(app: AppHandle, enabled: bool) -> Reply<()> {
     if enabled { launch.enable() } else { launch.disable() }.map_err(told)
 }
 
+#[tauri::command]
+fn keeps_awake(awake: State<'_, KeptAwake>) -> bool {
+    awake.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+}
+
+#[tauri::command]
+async fn set_keeps_awake(
+    engine: Shared<'_>,
+    awake: State<'_, KeptAwake>,
+    enabled: bool,
+) -> Reply<()> {
+    let request = if enabled { Some(Awake::start()?) } else { None };
+    let awake = Arc::clone(&awake);
+    away(engine, move |engine| {
+        let value = if enabled { "on" } else { "off" };
+        engine.store().set_setting(KEEP_AWAKE, value)?;
+        *awake.lock().unwrap_or_else(PoisonError::into_inner) = request;
+        Ok(())
+    })
+    .await
+}
+
+/// On unless Mohit turned it off, because they expect JARVIS to stay reachable.
+fn keep_awake(engine: &Engine) -> Option<Awake> {
+    let wanted = engine.store().setting(KEEP_AWAKE).map_err(told);
+    match wanted {
+        Ok(Some(value)) if value == "off" => None,
+        Ok(_) => Awake::start().map_err(|error| eprintln!("the computer may sleep: {error}")).ok(),
+        Err(error) => {
+            eprintln!("the keep-awake setting could not be read: {error}");
+            None
+        }
+    }
+}
+
 fn show(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         // Each fails only if the window is closing, when there is nothing to show.
@@ -193,6 +231,8 @@ fn start_engine(app: &AppHandle) -> Startup {
 fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let engine = start_engine(app.handle());
     app.manage(engine.clone());
+    let awake = engine.as_ref().ok().and_then(|engine| keep_awake(engine));
+    app.manage::<KeptAwake>(Arc::new(Mutex::new(awake)));
     let Ok(engine) = engine else {
         if let Some(window) = app.get_webview_window("main") {
             window.set_title("JARVIS could not start")?;
@@ -279,7 +319,9 @@ fn main() {
             delete_reminder,
             clear_history,
             starts_with_computer,
-            set_starts_with_computer
+            set_starts_with_computer,
+            keeps_awake,
+            set_keeps_awake
         ])
         .run(tauri::generate_context!());
     if let Err(error) = result {
