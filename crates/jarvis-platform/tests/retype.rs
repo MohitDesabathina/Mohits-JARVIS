@@ -2,11 +2,13 @@
 //!
 //! It opens and ends apps, so it runs only when asked, on a computer where nobody is
 //! working: `cargo test --release -p jarvis-platform --test retype -- --ignored
-//! --nocapture --test-threads=1`. `JARVIS_TEST_LINES` sets how much to type.
+//! --nocapture --test-threads=1`. `JARVIS_TEST_LINES` sets how much to type. It refuses to
+//! start while a Notepad that it didn't open is open: Windows 11 could add a tab to it.
 #![cfg(windows)]
 
 use std::fmt::Write as _;
 use std::process::{Child, Command};
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
@@ -18,10 +20,11 @@ use jarvis_platform::ThisComputer;
 use tempfile::TempDir;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, GetWindowTextW, SW_SHOWNOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetWindowPos, ShowWindow, WM_GETTEXT, WM_GETTEXTLENGTH,
+    EnumChildWindows, EnumWindows, GetClassNameW, GetWindowTextW, IsWindow, IsWindowVisible,
+    PostMessageW, SW_SHOWNOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos, ShowWindow,
+    WM_CLOSE, WM_GETTEXT, WM_GETTEXTLENGTH, WM_SETTEXT,
 };
-use windows::core::{BOOL, HSTRING, PCWSTR};
+use windows::core::{BOOL, w};
 
 const NOTEPAD: &str = "notepad.exe";
 const NOTEPAD_PLUS: &str = r"C:\Program Files\Notepad++\notepad++.exe";
@@ -29,29 +32,81 @@ const CHROME: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
 const LEFT: i32 = 0;
 const RIGHT: i32 = 510;
 
+/// The Notepad windows that these tests opened. No other one may be touched.
+static OURS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
 /// Ends the app it started, even if the test fails.
 struct App {
     process: Child,
     window: HWND,
+    /// Whether to empty it first, so Windows 11 doesn't bring its text back next time.
+    scratch: bool,
 }
 impl Drop for App {
     fn drop(&mut self) {
+        // The Notepad of Windows 11 runs in another process than the one started here, so
+        // its window is asked to close.
+        if class_of(self.window) == "notepad" {
+            let area = text_areas(self.window).into_iter().next().filter(|_| self.scratch);
+            // SAFETY: the text is a constant. A closed window makes the calls fail.
+            unsafe {
+                if let Some(area) = area {
+                    SendMessageW(area, WM_SETTEXT, None, Some(LPARAM(w!("").0 as isize)));
+                }
+                let _ = PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            let asked = Instant::now();
+            // SAFETY: takes no pointers.
+            while unsafe { IsWindow(Some(self.window)) }.as_bool() {
+                if asked.elapsed() > Duration::from_secs(5) {
+                    println!("a test's Notepad window didn't close by itself");
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
         let _ = self.process.kill(); // It may have ended already.
         let _ = self.process.wait();
         thread::sleep(Duration::from_millis(500)); // Until its window is gone.
     }
 }
 
-fn window_titled(part: &str) -> Option<HWND> {
-    unsafe extern "system" fn add(handle: HWND, list: LPARAM) -> BOOL {
-        // SAFETY: `list` is the vector below, which outlives the enumeration.
-        unsafe { &mut *(list.0 as *mut Vec<HWND>) }.push(handle);
-        true.into()
-    }
+unsafe extern "system" fn add(handle: HWND, list: LPARAM) -> BOOL {
+    // SAFETY: `list` is the caller's vector, which outlives the enumeration.
+    unsafe { &mut *(list.0 as *mut Vec<HWND>) }.push(handle);
+    true.into()
+}
+
+fn all_windows() -> Vec<HWND> {
     let mut handles: Vec<HWND> = Vec::new();
     // SAFETY: see `add`.
     unsafe { EnumWindows(Some(add), LPARAM(&raw mut handles as isize)) }.expect("windows");
-    handles.into_iter().find(|handle| {
+    handles
+}
+
+fn class_of(window: HWND) -> String {
+    let mut class = [0u16; 64];
+    // SAFETY: the buffer is a live local.
+    let length = unsafe { GetClassNameW(window, &mut class) };
+    String::from_utf16_lossy(&class[..length as usize]).to_lowercase()
+}
+
+/// The visible text areas at any depth: Windows 11 puts Notepad's inside another window.
+fn text_areas(window: HWND) -> Vec<HWND> {
+    let mut handles: Vec<HWND> = Vec::new();
+    // SAFETY: see `add`. The result is documented as unused.
+    let _ = unsafe { EnumChildWindows(Some(window), Some(add), LPARAM(&raw mut handles as isize)) };
+    handles.retain(|handle| {
+        let class = class_of(*handle);
+        let is_text = class == "edit" || class == "scintilla" || class.starts_with("richedit");
+        // SAFETY: takes no pointers.
+        is_text && unsafe { IsWindowVisible(*handle) }.as_bool()
+    });
+    handles
+}
+
+fn window_titled(part: &str) -> Option<HWND> {
+    all_windows().into_iter().find(|handle| {
         let mut title = [0u16; 512];
         // SAFETY: the buffer is a live local.
         let length = unsafe { GetWindowTextW(*handle, &mut title) };
@@ -59,8 +114,21 @@ fn window_titled(part: &str) -> Option<HWND> {
     })
 }
 
+/// Fails if somebody else's Notepad is open.
+fn only_our_notepads() {
+    let ours = OURS.lock().expect("the list");
+    let others = all_windows()
+        .into_iter()
+        .filter(|window| class_of(*window) == "notepad" && !ours.contains(&(window.0 as isize)));
+    assert_eq!(others.count(), 0, "a Notepad is open that these tests didn't open");
+}
+
 fn open(program: &str, arguments: &[&str], title: &str, left: i32) -> App {
     assert!(window_titled(title).is_none(), "{title} is open already");
+    let before = all_windows();
+    if program == NOTEPAD {
+        only_our_notepads();
+    }
     let mut process = Command::new(program).args(arguments).spawn().expect(program);
     let started = Instant::now();
     let window = loop {
@@ -73,13 +141,18 @@ fn open(program: &str, arguments: &[&str], title: &str, left: i32) -> App {
         }
         thread::sleep(Duration::from_millis(50));
     };
+    // A window that was there already isn't this test's to move, fill or close.
+    assert!(!before.contains(&window), "{title} opened inside another window");
+    if program == NOTEPAD {
+        OURS.lock().expect("the list").push(window.0 as isize);
+    }
     // SAFETY: takes no pointers.
     unsafe {
         let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
         SetWindowPos(window, None, left, 0, 500, 600, SWP_NOZORDER).expect("moved");
     }
     thread::sleep(Duration::from_millis(500));
-    App { process, window }
+    App { process, window, scratch: program == NOTEPAD && arguments.is_empty() }
 }
 
 fn empty_notepad(left: i32) -> App {
@@ -87,17 +160,17 @@ fn empty_notepad(left: i32) -> App {
 }
 
 /// What the app's text area holds, with plain newlines.
-fn typed(app: &App, class: &str) -> String {
-    let class = HSTRING::from(class);
-    // SAFETY: the strings and the buffer outlive the calls.
+fn typed(app: &App) -> String {
+    let areas = text_areas(app.window);
+    let area = *areas.first().expect("a text area");
+    // SAFETY: the buffer outlives the calls.
     unsafe {
-        let area = FindWindowExW(Some(app.window), None, PCWSTR(class.as_ptr()), PCWSTR::null());
-        let area = area.expect("a text area");
         let length = SendMessageW(area, WM_GETTEXTLENGTH, None, None).0 as usize;
         let mut text = vec![0u16; length + 1];
         let (size, start) = (WPARAM(text.len()), LPARAM(text.as_mut_ptr() as isize));
         let copied = SendMessageW(area, WM_GETTEXT, Some(size), Some(start)).0 as usize;
-        String::from_utf16(&text[..copied]).expect("text").replace("\r\n", "\n")
+        let text = String::from_utf16(&text[..copied]).expect("text");
+        text.replace("\r\n", "\n").replace('\r', "\n")
     }
 }
 
@@ -179,11 +252,11 @@ fn from_notepad_to_notepad_and_only_when_empty() {
     let left = empty_notepad(LEFT);
     let said = retype("Notepad to Notepad", many()).expect("typed");
     assert!(said.ends_with("every character matches."));
-    assert!(typed(&left, "Edit") == text);
+    assert!(typed(&left) == text);
     // Now the left window has text, which must stay as it is.
     let again = retype("again", 0).expect_err("refused");
     assert!(again.contains("already has text"), "{again}");
-    assert!(typed(&left, "Edit") == text);
+    assert!(typed(&left) == text);
 }
 
 #[test]
@@ -195,7 +268,7 @@ fn from_notepad_to_notepad_plus_plus() {
     let _right = open(NOTEPAD, &[file.to_str().expect("a path")], "long.txt - Notepad", RIGHT);
     let left = open(NOTEPAD_PLUS, &["-multiInst", "-nosession"], "- Notepad++", LEFT);
     retype("Notepad to Notepad++", many()).expect("typed");
-    assert!(typed(&left, "Scintilla") == text);
+    assert!(typed(&left) == text);
 }
 
 #[test]
@@ -212,7 +285,7 @@ fn from_a_chrome_page_to_notepad() {
     let _right = open(CHROME, &arguments, "long page - ", RIGHT);
     let left = empty_notepad(LEFT);
     retype("Chrome to Notepad", LINES).expect("typed");
-    let found = typed(&left, "Edit");
+    let found = typed(&left);
     assert_eq!(found.lines().count(), LINES);
     assert!(found.trim_end() == text.trim_end(), "{:?}", found.lines().take(3).collect::<Vec<_>>());
 }
@@ -270,7 +343,7 @@ fn compare(right: &App, what: &str, text: &str, most_wrong: f64) {
     thread::sleep(Duration::from_secs(1));
     let left = empty_notepad(LEFT);
     let said = retype(&format!("Picture ({what})"), count);
-    let found = typed(&left, "Edit");
+    let found = typed(&left);
     let (wanted, found): (Vec<_>, Vec<_>) = (text.lines().collect(), found.lines().collect());
     let wrong: usize = wanted.iter().zip(&found).map(|(one, two)| distance(one, two)).sum();
     let share = wrong as f64 * 100.0 / text.len() as f64;
