@@ -13,6 +13,7 @@ States: DONE (tested here), BUILT (written, not verified on the platform), NEXT,
 | T7 | Voice: push to talk in English, Hindi and Telugu | BUILT | Mohit speaks 20 commands per language; 18 work, none does the wrong thing |
 | T7b | Wake word | LATER | Hears "Hey Jarvis" reliably; under 1% CPU |
 | T7c | Interface text in Hindi and Telugu | LATER | Mohit reads and corrects it |
+| T7d | Type one window's text into another | BUILT | 1 million lines on Mohit's PC in Windows 11 Notepad, every character checked |
 | T8 | UI Automation: read and use controls, takeover detection | LATER | Fixture app; every action verified |
 | T9 | AI-planned actions through one approval gate | LATER | Prompt-injection suite; needs T8 |
 | T10 | Screen capture, OCR, redaction | LATER | Password fields never captured |

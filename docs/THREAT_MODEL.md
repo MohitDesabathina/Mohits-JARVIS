@@ -16,6 +16,7 @@ Malware already running as Mohit is out of scope: it can do anything JARVIS can.
 | Script or tracking in text on screen | No raw HTML, no images, https links only, strict content security policy | `an answer can't run script…` |
 | Command injection | No shell; web searches are percent-escaped | Platform tests |
 | A question leaks | A web search or an "ask" goes to that site or app, as the person asked. The copied question stays on the clipboard | No |
+| Typing out a text destroys or leaks other text | Only into an empty text area, between the only two such windows; password boxes are refused. The text is never logged or saved | `never_adds_to_a_window_that_has_text` |
 | An approval is reused or altered | The stored action runs, once, within 10 minutes | `an_approval_works_once_and_expires` |
 | A secret is saved as a memory | Obvious passwords and keys are refused. This catches common forms, not all | `memories_are_found…` |
 | Someone reads the data file | Per-user folder. It is **not encrypted**; use BitLocker or FileVault | No |

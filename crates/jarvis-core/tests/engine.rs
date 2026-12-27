@@ -24,12 +24,18 @@ struct Seen {
 
 struct Computer(Arc<Seen>);
 impl Desktop for Computer {
-    fn run(&self, action: &Action, _: &AtomicBool) -> Result<String, String> {
+    fn run(&self, action: &Action, stop: &AtomicBool) -> Result<String, String> {
         self.0.actions.lock().expect("actions").push(action.clone());
         while self.0.busy.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(2));
         }
         match action {
+            Action::Retype(_) => {
+                while !stop.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err("The left window has the first 2 lines.".into())
+            }
             Action::Open(name) if name == "Trouble" => panic!("a scripted panic"),
             Action::Open(name) if name == "Nothing" => Err("I can't find it.".into()),
             _ => Ok(action.describe()),
@@ -185,6 +191,18 @@ fn a_stop_cancels_what_waits_and_lets_a_started_action_finish() {
     assert_eq!(world.engine.store().task(waiting).expect("a task").state, "cancelled");
     world.engine.approve(waiting).expect("too late");
     assert_eq!(world.actions().len(), 1);
+}
+
+#[test]
+fn a_long_action_ends_when_stopped_and_says_what_is_left() {
+    let world = World::new();
+    world.engine.submit("type the text from the right window into the left one").expect("accepted");
+    world.until("started", || world.actions().len() == 1);
+    assert_eq!(world.engine.stop_all().expect("stop"), 1);
+    world.until("idle", || world.engine.snapshot().expect("a snapshot").phase == Phase::Idle);
+    let task = world.engine.store().recent(1).expect("tasks").pop().expect("a task");
+    assert_eq!(task.state, "cancelled");
+    assert_eq!(task.error.as_deref(), Some("The left window has the first 2 lines."));
 }
 
 #[test]

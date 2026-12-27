@@ -276,10 +276,11 @@ impl Engine {
             return Outcome::Failed("This request was saved in a form I can't read.".into());
         };
         if stop.load(Ordering::Relaxed) {
-            return Outcome::Cancelled;
+            return Outcome::Cancelled(None);
         }
         match self.desktop.run(action, stop) {
             Ok(seen) => Outcome::Succeeded(seen),
+            Err(reason) if stop.load(Ordering::Relaxed) => Outcome::Cancelled(Some(reason)),
             Err(reason) => Outcome::Failed(reason),
         }
     }

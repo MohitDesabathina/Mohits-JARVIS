@@ -36,7 +36,11 @@ struct Language {
     from: &'static [&'static str],
     /// Words that mark the side next to them as where the text goes.
     to: &'static [&'static str],
+    /// Without one of these, "type right to left" is about the direction of writing.
+    things: &'static [&'static str],
     others: &'static [&'static str],
+    /// Endings that are written as part of the word before them.
+    endings: &'static [&'static str],
     /// Hindi and Telugu put these words after the side, and the verb last.
     marks_follow: bool,
 }
@@ -47,24 +51,28 @@ const ENGLISH: Language = Language {
     verbs: &["type", "retype", "copy", "write", "rewrite", "transcribe"],
     from: &["from", "what", "what's", "whatever"],
     to: &["to", "into", "onto"],
+    things: &["side", "hand", "window", "one", "notepad", "the"],
     others: &[
-        "out", "the", "all", "everything", "of", "text", "words", "lines", "content", "contents",
-        "is", "you", "see", "on", "in", "it", "that", "that's", "side", "hand", "window", "one",
-        "notepad", "and", "exactly", "same",
+        "out", "all", "everything", "of", "text", "words", "lines", "content", "contents", "is",
+        "you", "see", "on", "in", "it", "that", "that's", "and", "exactly", "same",
     ],
+    endings: &[],
     marks_follow: false,
 };
 
 const HINDI: Language = Language {
     left: &["बाएं", "बाईं", "बायीं", "बायें", "लेफ्ट", "left", "baayein", "baye", "bayen"],
     right: &["दाएं", "दाईं", "दायीं", "दायें", "राइट", "right", "daayein", "daye", "dayen"],
-    verbs: &["करो", "कर", "दो", "लिखो", "karo", "kar", "do", "likho"],
+    verbs: &[
+        "करो", "कर", "दो", "लिखो", "लिख", "दीजिए", "karo", "kar", "do", "likho", "likh", "dijiye",
+    ],
     from: &["से", "का", "की", "वाला", "वाली", "se", "ka", "ki", "wala", "wali"],
     to: &["में", "पर", "mein", "me", "par"],
+    things: &["तरफ", "ओर", "विंडो", "नोटपैड", "टेक्स्ट", "taraf", "side", "window", "notepad", "text"],
     others: &[
-        "तरफ", "ओर", "विंडो", "नोटपैड", "टेक्स्ट", "सब", "सारा", "पूरा", "कुछ", "टाइप", "कॉपी", "taraf",
-        "side", "window", "notepad", "text", "sab", "saara", "poora", "kuch", "type", "copy",
+        "सब", "सारा", "पूरा", "कुछ", "टाइप", "कॉपी", "sab", "saara", "poora", "kuch", "type", "copy",
     ],
+    endings: &[],
     marks_follow: true,
 };
 
@@ -73,11 +81,10 @@ const TELUGU: Language = Language {
     right: &["కుడి", "రైట్", "right", "kudi"],
     verbs: &["చెయ్యి", "చేయి", "చేయండి", "రాయి", "cheyyi", "cheyi", "chey", "cheyandi", "raayi"],
     from: &["నుండి", "నుంచి", "ఉన్న", "nundi", "nunchi", "unna"],
-    to: &["లో", "లోకి", "కి", "వైపుకి", "విండోలో", "నోట్ప్యాడ్లో", "lo", "loki", "ki"],
-    others: &[
-        "వైపు", "విండో", "నోట్ప్యాడ్", "టెక్స్ట్", "అంతా", "మొత్తం", "టైప్", "కాపీ", "vaipu", "side", "window",
-        "notepad", "text", "antha", "mottam", "type", "copy",
-    ],
+    to: &["లో", "లోకి", "కి", "lo", "loki", "ki"],
+    things: &["వైపు", "విండో", "నోట్ప్యాడ్", "టెక్స్ట్", "vaipu", "side", "window", "notepad", "text"],
+    others: &["అంతా", "మొత్తం", "టైప్", "కాపీ", "antha", "mottam", "type", "copy"],
+    endings: &["లోకి", "లో", "కి", "నుండి", "నుంచి"],
     marks_follow: true,
 };
 
@@ -85,9 +92,24 @@ impl Language {
     /// The side to read, if the request says plainly which one that is.
     fn source(&self, words: &[&str]) -> Option<Side> {
         let is = |list: &[&str], word: &str| list.iter().any(|w| crate::indic::plain(w) == word);
+        let known =
+            [self.left, self.right, self.verbs, self.from, self.to, self.things, self.others];
+        let knows = |word: &str| known.iter().any(|list| is(list, word));
+        let mut parts: Vec<&str> = Vec::new();
+        for word in words {
+            let stem = |ending: &&str| {
+                let stem = word.strip_suffix(ending).filter(|stem| knows(stem))?;
+                Some([stem, &word[stem.len()..]])
+            };
+            match self.endings.iter().find_map(stem) {
+                Some(split) if !knows(word) => parts.extend(split),
+                _ => parts.push(word),
+            }
+        }
+        let words = parts;
         let verb = if self.marks_follow { words.last() } else { words.first() }?;
-        let known = [self.left, self.right, self.verbs, self.from, self.to, self.others];
-        if !is(self.verbs, verb) || !words.iter().all(|w| known.iter().any(|l| is(l, w))) {
+        let about_windows = words.iter().any(|word| is(self.things, word));
+        if !is(self.verbs, verb) || !about_windows || !words.iter().all(|word| knows(word)) {
             return None;
         }
         let sides: Vec<_> = words
@@ -108,8 +130,11 @@ impl Language {
             return None;
         }
         let marked = |list: &[&str]| marks.map(|words| words.iter().any(|word| is(list, word)));
+        // "Type in the left window ..." says where to type.
+        let first_is_target = matches!(words[..], ["type" | "write", "in", ..]);
+        let to = marked(self.to);
         // Where it goes is the clearer sign. "Right ka text left mein" has both.
-        match (marked(self.to), marked(self.from)) {
+        match ([to[0] || first_is_target, to[1]], marked(self.from)) {
             ([false, true], [_, false]) | ([false, false], [true, false]) => Some(one),
             ([true, false], [false, _]) | ([false, false], [false, true]) => Some(two),
             _ => None,
@@ -144,10 +169,15 @@ mod tests {
             ("right wala text left mein type karo", Side::Right),
             ("left ka text right mein copy karo", Side::Left),
             ("दाईं तरफ का टेक्स्ट बाईं तरफ टाइप करो", Side::Right),
-            ("बाएं से दाएं में कॉपी करो", Side::Left),
+            ("बाएं विंडो से दाएं में कॉपी करो", Side::Left),
             ("కుడి వైపు ఉన్న టెక్స్ట్ ఎడమ వైపు టైప్ చెయ్యి", Side::Right),
             ("ఎడమ విండో నుండి కుడి విండోలో టైప్ చేయి", Side::Left),
             ("right side text left side lo type cheyyi", Side::Right),
+            ("కుడి విండో నుండి ఎడమ విండోకి కాపీ చెయ్యి", Side::Right),
+            ("కుడి వైపు నుండి ఎడమకి టైప్ చేయి", Side::Right),
+            ("right side ka text left side mein likh do", Side::Right),
+            ("right window se left window mein type kar dijiye", Side::Right),
+            ("type in the left window the text on the right", Side::Right),
         ] {
             assert_eq!(parse(text), Some(side), "{text}");
         }
@@ -160,6 +190,9 @@ mod tests {
             "write a poem about the right to vote and the left", "copy left right",
             "copy from the left to the right to the left", "the right window to the left",
             "copy what's on the left from the right", "type", "", "left right karo",
+            "type right to left", "write text left to right", "type it out left to right",
+            "write in right to left", "write everything that's right and what's left",
+            "right se left mein likho", "కుడి నుండి ఎడమకి రాయి",
         ] {
             assert_eq!(parse(text), None, "{text}");
         }

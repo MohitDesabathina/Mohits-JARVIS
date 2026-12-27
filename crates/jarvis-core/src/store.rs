@@ -143,7 +143,8 @@ pub struct Task {
 pub enum Outcome {
     Succeeded(String),
     Failed(String),
-    Cancelled,
+    /// With what the person should know, if it had begun.
+    Cancelled(Option<String>),
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -392,7 +393,7 @@ impl Store {
         let (state, answer, error) = match outcome {
             Outcome::Succeeded(answer) => ("succeeded", Some(answer), None),
             Outcome::Failed(reason) => ("failed", None, Some(reason)),
-            Outcome::Cancelled => ("cancelled", None, None),
+            Outcome::Cancelled(note) => ("cancelled", None, note.as_ref()),
         };
         self.write(|db, now| {
             let moved = db.execute(
@@ -657,7 +658,7 @@ mod tests {
         let (mut store, _folder) = open();
         let id = store.create("open", &open_action()).expect("a task").id;
         store.start(id).expect("start");
-        store.finish(id, &Outcome::Cancelled).expect("finish");
+        store.finish(id, &Outcome::Cancelled(None)).expect("finish");
         let late = Outcome::Succeeded("late".into());
         store.finish(id, &late).expect("finish");
         assert_eq!(store.task(id).expect("a task").state, "cancelled");

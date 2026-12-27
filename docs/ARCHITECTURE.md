@@ -37,6 +37,15 @@ down what it heard. The first text the engine understands as a command wins.
 Otherwise Whisper's language guess decides. The models are dropped afterwards, so
 JARVIS uses no extra memory between requests.
 
+## Typing from one window into another
+
+"Type the text from the right window into the left one" (`jarvis-core/src/retype.rs`)
+needs exactly two windows in view, side by side, each with a many-line text area: Windows' own `Edit` or
+`RichEdit` controls, as in Notepad. `windows/panes.rs` reads the whole source once with
+`WM_GETTEXT` and adds blocks of 4 million units to the target with `EM_REPLACESEL`.
+Windows carries both between programs. `retype.rs` checks the target before each block
+and compares all of it at the end, treating every kind of line ending as the same.
+
 ## Task states
 
     queued -> running -> succeeded | failed | cancelled
@@ -50,13 +59,17 @@ JARVIS uses no extra memory between requests.
 | Crash before an approval | `cancelled` |
 | Two approvals at once | One wins; the action runs once |
 | Second copy of JARVIS | It shows the first one's window; a lock file protects the data |
-| Stop | The microphone turns off and queued work is cancelled; an action in progress finishes |
+| Stop | The microphone turns off and queued work is cancelled; a short action in progress finishes |
 | Panic in a task | That task fails; the app continues |
 | No microphone, or it is blocked, busy or unplugged | A message says which |
 | Nobody speaks for 8 seconds | It stops listening and says it heard nothing |
 | Speech never pauses | It ends after 28.8 seconds and uses what it has |
 | Download cut off or changed | Refused; it is not marked as installed |
 | Words misheard | An unknown request is answered with help; closing an app still asks |
+| Stop, or a closed window, while typing out a text | Reading, or the block under way, finishes first. Then it ends and says how much is there |
+| The person types in the target meanwhile | It stops, or the final comparison fails; either is reported |
+| An app takes over 60 seconds to answer one message | Reported as failed; the block under way may still arrive |
+| JARVIS crashes while typing out a text | Part of the text stays; reported at next start, never repeated |
 | Reminder notice fails | Tried again |
 
 ## Service levels

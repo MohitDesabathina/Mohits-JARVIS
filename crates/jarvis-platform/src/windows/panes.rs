@@ -6,17 +6,17 @@ use std::sync::{Mutex, TryLockError};
 use std::time::Duration;
 
 use jarvis_core::retype::Side;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETSEL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    ES_PASSWORD, ES_READONLY, EnumChildWindows, GWL_STYLE, GetClassNameW, GetWindowLongW,
-    GetWindowRect, IsIconic, IsWindowVisible, SMTO_NORMAL, SendMessageTimeoutW, WM_GETTEXT,
-    WM_GETTEXTLENGTH,
+    ES_MULTILINE, ES_PASSWORD, ES_READONLY, EnumChildWindows, GA_ROOT, GWL_STYLE, GetAncestor,
+    GetClassNameW, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, SMTO_NORMAL,
+    SendMessageTimeoutW, WM_GETTEXT, WM_GETTEXTLENGTH, WindowFromPoint,
 };
 use windows::core::BOOL;
 
 use super::{Done, windows};
-use crate::retype::{self, Page};
+use crate::retype::{self, Page, Place};
 
 /// For one message. Windows waits inside it while the app takes in a whole block.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -84,6 +84,20 @@ impl Page for Pane {
     }
 }
 
+/// Whether any of nine points spread over the place shows this window, so a window
+/// that others hide doesn't count.
+fn in_view(window: HWND, place: RECT) -> bool {
+    let RECT { left, top, right, bottom } = place;
+    (1..=3).any(|column| {
+        (1..=3).any(|row| {
+            let x = left + (right - left) / 4 * column;
+            let y = top + (bottom - top) / 4 * row;
+            // SAFETY: takes no pointers. Where there is no window, the result is null.
+            unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) == window }
+        })
+    })
+}
+
 /// The largest text area that a person can see in a window.
 fn text_area(window: HWND) -> Option<Pane> {
     unsafe extern "system" fn add(handle: HWND, list: LPARAM) -> BOOL {
@@ -108,7 +122,12 @@ fn text_area(window: HWND) -> Option<Pane> {
             let length = usize::try_from(GetClassNameW(handle, &mut class)).unwrap_or(0);
             String::from_utf16_lossy(&class[..length]).to_lowercase()
         };
-        (class == "edit" || class.starts_with("richedit")).then_some(Pane { handle, place })
+        let pane = Pane { handle, place };
+        // Search and address boxes have one line, and aren't places for a text.
+        ((class == "edit" || class.starts_with("richedit"))
+            && pane.has_style(ES_MULTILINE)
+            && in_view(window, place))
+        .then_some(pane)
     };
     let area = |pane: &Pane| {
         let RECT { left, top, right, bottom } = pane.place;
@@ -125,22 +144,15 @@ pub fn retype(from: Side, stop: &AtomicBool) -> Done {
     };
     // SAFETY: takes no pointers.
     let shown = |handle| !unsafe { IsIconic(handle) }.as_bool();
-    let mut panes: Vec<_> = windows()
+    let panes: Vec<_> = windows()
         .into_iter()
         .filter(|window| shown(window.handle))
         .filter_map(|window| text_area(window.handle))
         .collect();
-    panes.sort_by_key(|pane| i64::from(pane.place.left) + i64::from(pane.place.right));
-    let [left, right] = &panes[..] else {
-        return Err(format!(
-            "I need two windows with plain text areas side by side, such as two Notepads, and I \
-             see {}. Minimize any others.",
-            panes.len()
-        ));
-    };
-    if left.place.left == right.place.left {
-        return Err("One window covers the other. Put them side by side, then ask again.".into());
-    }
+    let places: Vec<_> =
+        panes.iter().map(|pane| Place { left: pane.place.left, right: pane.place.right }).collect();
+    let (left, right) = retype::side_by_side(&places)?;
+    let (left, right) = (&panes[left], &panes[right]);
     let (source, target) = match from {
         Side::Left => (left, right),
         Side::Right => (right, left),

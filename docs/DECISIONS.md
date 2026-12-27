@@ -26,6 +26,13 @@ library does.
 
 **Closing an app always asks.** It can lose work. Opening one never does.
 
+**A window's text is read and entered directly**, not by screenshots and simulated
+keys. Pictures of the screen would mean scrolling and recognising every page, with
+reading mistakes. Simulated keys go to whichever window is in front, so a click
+halfway would send the text elsewhere. UI Automation can also read text, but offers
+no way to add a block to it. The price is that only apps with Windows' standard text
+areas work: not browsers, Word, ChatGPT or Claude.
+
 **Reference code.** Nothing was copied. EricTechPro/jarvis is AGPL, so it is for
 ideas only. OpenUltron is a renamed fork of Stanford's OpenJarvis (Apache 2.0).
 

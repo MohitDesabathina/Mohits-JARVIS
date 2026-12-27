@@ -14,6 +14,34 @@ pub const MOST: usize = 128 << 20;
 const RETURN: u16 = b'\r' as u16;
 const NEWLINE: u16 = b'\n' as u16;
 
+/// Where a text area is on the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub left: i32,
+    pub right: i32,
+}
+
+/// Window borders may overlap this much.
+const BORDER: i32 = 24;
+
+/// The left and the right one, if there are exactly two and they are side by side.
+pub fn side_by_side(places: &[Place]) -> Result<(usize, usize), String> {
+    let [one, two] = places else {
+        return Err(format!(
+            "I need two windows with plain text areas side by side, such as two Notepads, and I \
+             see {}. Minimize any others.",
+            places.len()
+        ));
+    };
+    if one.right - BORDER <= two.left {
+        Ok((0, 1))
+    } else if two.right - BORDER <= one.left {
+        Ok((1, 0))
+    } else {
+        Err("The two windows overlap. Put them side by side, then ask again.".into())
+    }
+}
+
 /// The text area of a window, in UTF-16.
 pub trait Page {
     fn length(&self) -> Result<usize, String>;
@@ -88,6 +116,10 @@ fn in_blocks(
         return Err(format!("The {from} window's text is too long. I can type up to {most}."));
     }
     let text = source.read()?;
+    // The reported length may count two units for each line ending, but no more.
+    if text.len() + finished_lines(&text) < length {
+        return Err(format!("Windows didn't hand over all of the {from} window's text."));
+    }
     if text.is_empty() {
         return Err(format!("The {from} window has no text."));
     }
@@ -118,6 +150,9 @@ fn in_blocks(
         left = &left[next.len()..];
     }
     let count = counted(lines(&text), "line");
+    if stop.load(Ordering::Relaxed) {
+        return Err(format!("I typed {count} into the {to} window. You stopped me checking them."));
+    }
     let written = target.read().map_err(|why| {
         format!("I typed {count} into the {to} window, but couldn't check them. {why}")
     })?;
@@ -144,6 +179,8 @@ mod tests {
     struct Paper {
         text: RefCell<Vec<u16>>,
         blocks: Cell<usize>,
+        /// How much more it says it has than it hands over.
+        missing: usize,
         /// What goes wrong once this many blocks are in.
         trouble: Option<(usize, Trouble)>,
     }
@@ -160,7 +197,7 @@ mod tests {
     }
     impl Page for Paper {
         fn length(&self) -> Result<usize, String> {
-            Ok(self.text.borrow().len())
+            Ok(self.text.borrow().len() + self.missing)
         }
         fn read(&self) -> Result<Vec<u16>, String> {
             Ok(self.text.borrow().clone())
@@ -223,6 +260,32 @@ mod tests {
             let said =
                 run(&Paper::with("a\r\nb\r\nc\r\nd\r\ne\r\n"), &target).expect_err("trouble");
             assert_eq!(said, expected);
+        }
+    }
+
+    #[test]
+    fn a_text_that_arrives_short_is_not_typed() {
+        let source = Paper { missing: 2, ..Paper::with("a\nb") };
+        let target = Paper::default();
+        assert!(run(&source, &target).expect_err("short").contains("didn't hand over all"));
+        assert_eq!(target.text(), "");
+        let doubled = Paper { missing: 1, ..Paper::with("a\nb") };
+        assert!(run(&doubled, &target).is_ok());
+    }
+
+    #[test]
+    fn only_two_windows_side_by_side_will_do() {
+        let at = |left, right| Place { left, right };
+        assert_eq!(side_by_side(&[at(0, 500), at(490, 1000)]), Ok((0, 1)));
+        assert_eq!(side_by_side(&[at(500, 1000), at(0, 500)]), Ok((1, 0)));
+        for places in [
+            &[][..],
+            &[at(0, 500)],
+            &[at(0, 500), at(500, 900), at(900, 1000)],
+            &[at(0, 500), at(30, 530)],
+            &[at(0, 500), at(0, 500)],
+        ] {
+            assert!(side_by_side(places).is_err(), "{places:?}");
         }
     }
 
