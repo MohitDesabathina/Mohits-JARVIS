@@ -13,38 +13,50 @@ use windows::Win32::UI::Accessibility::{
 use windows::core::Interface as _;
 
 use super::told;
-use crate::retype::MOST;
+use crate::retype::{MOST, is_assistant_page};
 
 /// Browsers begin to describe a page only once something asks, which takes a moment.
-const WAKING: Duration = Duration::from_secs(5);
+const WAKING: Duration = Duration::from_secs(3);
 const ANSWER_MS: u32 = 60_000;
 /// Stands for a picture or a box within the text.
 const OBJECT: u16 = 0xFFFC;
 
 /// `None` if the window describes no text, as when it shows only a picture.
-pub fn text_of(window: HWND) -> Result<Option<Vec<u16>>, String> {
+/// A browser must also tell which page it shows.
+pub fn text_of(window: HWND, is_browser: bool) -> Result<Option<Vec<u16>>, String> {
     // SAFETY: COM is running on this thread, and the objects stay on it.
     let automation: IUIAutomation2 =
         unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }.map_err(told)?;
     // SAFETY: as above.
     unsafe { automation.SetTransactionTimeout(ANSWER_MS) }.map_err(told)?;
     let started = Instant::now();
+    let mut knows_page = false;
     loop {
         // A page that is still loading can fail or be empty.
-        let found = largest_document(&automation, window);
-        if let Ok(Some(document)) = &found {
-            if is_an_assistant(document) {
-                return Err("I don't read ChatGPT and Claude.".into());
+        if let Ok(Some(document)) = &largest_document(&automation, window) {
+            if let Ok(address) = address(document) {
+                if is_assistant_page(&address) {
+                    return Err("I don't read ChatGPT and Claude.".into());
+                }
+                knows_page = !address.is_empty();
             }
-            let text = text(document).map_err(told)?;
+            let text = text(document).unwrap_or_default();
             if text.len() > MOST {
                 return Err("That page is too long for me to type.".into());
             }
-            if text.iter().any(|unit| !matches!(unit, 9..=13 | 32 | 160)) {
+            let has_text = text.iter().any(|unit| !matches!(unit, 9..=13 | 32 | 160));
+            if has_text && (knows_page || !is_browser) {
                 return Ok(Some(text));
             }
+        } else if !is_browser && started.elapsed() > WAKING / 5 {
+            return Ok(None);
         }
         if started.elapsed() > WAKING {
+            if is_browser && !knows_page {
+                return Err(
+                    "That browser doesn't say which page it shows, so I left it alone.".into()
+                );
+            }
             return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -74,16 +86,15 @@ fn largest_document(
     }
 }
 
-/// JARVIS never reads the pages of ChatGPT and Claude. A browser gives a page's address
-/// as its value.
-fn is_an_assistant(document: &IUIAutomationElement) -> bool {
+/// A browser gives a page's address as its value.
+fn address(document: &IUIAutomationElement) -> windows::core::Result<String> {
     // SAFETY: as in `largest_document`.
-    let address = unsafe {
+    let value = unsafe {
         document
-            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-            .and_then(|value| value.CurrentValue())
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)?
+            .CurrentValue()?
     };
-    address.is_ok_and(|address| crate::retype::is_assistant_page(&address.to_string()))
+    Ok(value.to_string())
 }
 
 fn text(document: &IUIAutomationElement) -> windows::core::Result<Vec<u16>> {

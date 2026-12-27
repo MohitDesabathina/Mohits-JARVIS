@@ -26,28 +26,26 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetCursorPos, GetWindowRect, PW_RENDERFULLCONTENT, SetCursorPos,
-    SetForegroundWindow, WindowFromPoint,
+    GA_ROOT, GetAncestor, GetCursorPos, GetWindowDisplayAffinity, GetWindowRect,
+    PW_RENDERFULLCONTENT, SetCursorPos, SetForegroundWindow, WDA_NONE, WindowFromPoint,
 };
 use windows::core::h;
 
 use super::told;
-use crate::picture::{Area, Picture, Rows, Word, Writer, moved, scrolled_area};
+use crate::picture::{self, End, Picture, Strip, View, Word, Writer};
 use crate::retype::{Page, Typist};
 
-/// Longer than a remote screen should take to answer the wheel.
-const ANSWER: Duration = Duration::from_millis(1500);
-/// A screen that never rests, as with a video, is read as it is.
-const REST: Duration = Duration::from_secs(2);
-const LOOK: Duration = Duration::from_millis(10);
-/// About 2 million lines.
-const PAGES: usize = 60_000;
+/// Longer than recognising one page can take.
+const READING: Duration = Duration::from_secs(30);
 const READERS: usize = 3;
 /// Pages that wait to be read or typed. More would only fill the memory.
 const WAITING: usize = 12;
 const LARGER: usize = 2;
 const BORDER: usize = 24;
 const WHEEL_STEP: i32 = 120;
+
+const COVERED: &str = "Something covers the window that I was reading.";
+const HIDDEN: &str = "That window keeps its picture from other programs, so I can't read it.";
 
 /// Takes pictures of one window, which must keep its size.
 struct Camera {
@@ -65,8 +63,15 @@ struct Camera {
 impl Camera {
     fn new(window: HWND) -> Result<Self, String> {
         let mut place = RECT::default();
-        // SAFETY: the pointer is a live local.
-        unsafe { GetWindowRect(window, &raw mut place) }.map_err(told)?;
+        let mut hidden = WDA_NONE.0;
+        // SAFETY: the pointers are live locals.
+        unsafe {
+            GetWindowDisplayAffinity(window, &raw mut hidden).map_err(told)?;
+            GetWindowRect(window, &raw mut place).map_err(told)?;
+        }
+        if hidden != WDA_NONE.0 {
+            return Err(HIDDEN.into());
+        }
         let (width, height) = (place.right - place.left, place.bottom - place.top);
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -101,9 +106,7 @@ impl Camera {
         if camera.shoot()?.is_blank() {
             camera.from_screen = true;
             if camera.shoot()?.is_blank() {
-                return Err("That window keeps its picture from other programs, so I can't read \
-                            it."
-                .into());
+                return Err(HIDDEN.into());
             }
         }
         Ok(camera)
@@ -119,6 +122,9 @@ impl Camera {
                 return Err("The window changed its size.".into());
             }
             if self.from_screen {
+                if !super::panes::is_in_front(self.window, place) {
+                    return Err(COVERED.into());
+                }
                 let screen = GetDC(None);
                 let (left, top) = (place.left, place.top);
                 let (width, height) = (self.width, self.height);
@@ -148,30 +154,6 @@ impl Camera {
         let pixels = colours.as_chunks().0.iter().map(grey).collect();
         Ok(Picture { width, height, pixels })
     }
-
-    /// The window once it has answered and come to rest, or `None` if it didn't change.
-    fn after(&self, before: &Picture, area: Area) -> Result<Option<Picture>, String> {
-        let asked = Instant::now();
-        let mut now = loop {
-            let now = self.shoot()?;
-            if moved(before, &now, area) {
-                break now;
-            }
-            if asked.elapsed() > ANSWER {
-                return Ok(None);
-            }
-            thread::sleep(LOOK);
-        };
-        let answered = Instant::now();
-        loop {
-            thread::sleep(LOOK);
-            let next = self.shoot()?;
-            if !moved(&now, &next, area) || answered.elapsed() > REST {
-                return Ok(Some(next));
-            }
-            now = next;
-        }
-    }
 }
 
 impl Drop for Camera {
@@ -190,6 +172,9 @@ struct Wheel {
     window: HWND,
     at: POINT,
     before: POINT,
+    /// Whether each step is an event of its own. One event for all is faster, but some
+    /// apps take it as one step.
+    step_by_step: bool,
 }
 
 impl Wheel {
@@ -207,7 +192,7 @@ impl Wheel {
             x: i32::midpoint(place.left, place.right),
             y: i32::midpoint(place.top, place.bottom),
         };
-        let wheel = Self { window, at, before };
+        let wheel = Self { window, at, before, step_by_step: false };
         // SAFETY: takes no pointers.
         unsafe { SetCursorPos(at.x, at.y) }.map_err(told)?;
         Ok(wheel)
@@ -217,25 +202,33 @@ impl Wheel {
     /// it never scrolls something else and the person can take over.
     fn turn(&self, steps: i32) -> Result<(), String> {
         let mut now = POINT::default();
+        let (events, size) = if self.step_by_step {
+            (steps.unsigned_abs() as usize, steps.signum())
+        } else {
+            (1, steps)
+        };
         let one = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
                 mi: MOUSEINPUT {
-                    mouseData: (-WHEEL_STEP * steps.signum()) as u32,
+                    mouseData: (-WHEEL_STEP * size) as u32,
                     dwFlags: MOUSEEVENTF_WHEEL,
                     ..Default::default()
                 },
             },
         };
-        let all = vec![one; steps.unsigned_abs() as usize];
+        let all = vec![one; events];
         // SAFETY: the pointers are live locals with their true size.
         unsafe {
             GetCursorPos(&raw mut now).map_err(told)?;
+            if super::panes::is_an_assistant(self.window) {
+                return Err("That window now shows ChatGPT or Claude, which I don't read.".into());
+            }
             if (now.x - self.at.x).abs() > 3 || (now.y - self.at.y).abs() > 3 {
                 return Err("You moved the mouse, so I stopped.".into());
             }
             if GetAncestor(WindowFromPoint(now), GA_ROOT) != self.window {
-                return Err("Something covers the window that I was reading.".into());
+                return Err(COVERED.into());
             }
             if SendInput(&all, size_of::<INPUT>() as i32) as usize != all.len() {
                 return Err("Windows didn't let me scroll that window.".into());
@@ -252,10 +245,29 @@ impl Drop for Wheel {
     }
 }
 
-/// New rows of the text, and how far below its start they begin.
-struct Strip {
-    picture: Picture,
-    down: usize,
+/// The window as [`picture::read`] uses it.
+struct Watched {
+    camera: Camera,
+    wheel: Wheel,
+    started: Instant,
+}
+
+impl View for Watched {
+    fn look(&mut self) -> Result<Picture, String> {
+        self.camera.shoot()
+    }
+    fn turn(&mut self, steps: i32) -> Result<(), String> {
+        self.wheel.turn(steps)
+    }
+    fn turn_step_by_step(&mut self) {
+        self.wheel.step_by_step = true;
+    }
+    fn wait(&mut self, time: Duration) {
+        thread::sleep(time);
+    }
+    fn now(&self) -> Duration {
+        self.started.elapsed()
+    }
 }
 
 type Read = Result<Vec<Word>, String>;
@@ -275,11 +287,11 @@ fn recognise(engine: &OcrEngine, strip: &Strip) -> windows::core::Result<Vec<Wor
         for word in line.Words()? {
             let place = word.BoundingRect()?;
             let real = |large: f32| (large - BORDER as f32) / LARGER as f32;
-            let down = strip.down as f32;
+            let (along, down) = (strip.left as f32, strip.down as f32);
             words.push(Word {
                 text: word.Text()?.to_string(),
-                left: real(place.X),
-                right: real(place.X + place.Width),
+                left: real(place.X) + along,
+                right: real(place.X + place.Width) + along,
                 top: real(place.Y) + down,
                 bottom: real(place.Y + place.Height) + down,
             });
@@ -329,6 +341,9 @@ impl<P: Page> Desk<'_, P> {
     fn take(&mut self, strip: Strip) -> Result<(), String> {
         let (answer, read) = sync_channel(1);
         let nobody = |_| "Windows' text recognition didn't start.".to_string();
+        if self.typist.stopped() {
+            return Err("You stopped this.".into());
+        }
         self.strips.send((strip, answer)).map_err(nobody)?;
         self.waiting.push_back(read);
         self.type_until(WAITING)
@@ -337,7 +352,9 @@ impl<P: Page> Desk<'_, P> {
     fn type_until(&mut self, waiting: usize) -> Result<(), String> {
         while self.waiting.len() > waiting {
             let Some(read) = self.waiting.pop_front() else { break };
-            let words = read.recv().map_err(|_| "Windows' text recognition stopped.")??;
+            let words = read
+                .recv_timeout(READING)
+                .map_err(|_| "Windows' text recognition stopped answering.")??;
             let text: Vec<u16> = self.writer.write(words).encode_utf16().collect();
             self.typist.add(&text)?;
         }
@@ -361,85 +378,41 @@ pub fn type_what_shows<P: Page>(
     let waiting = std::collections::VecDeque::new();
     let mut desk = Desk { strips, waiting, writer: Writer::default(), typist };
     let read = scroll_through(window, &mut desk);
-    // What was already seen is typed even if the scrolling ended early.
-    let typed = desk.type_until(0);
-    if let Err(why) = read.clone().and(typed) {
+    // What was seen before the scrolling ended early is typed. After trouble with typing
+    // or recognising, no more is, because that would leave a hole.
+    let end = match read {
+        Ok(end) => desk.type_until(0).map(|()| end),
+        Err(Trouble::Desk(why)) => Err(why),
+        Err(Trouble::Window(why)) => {
+            Err(desk.type_until(0).err().map_or(why.clone(), |other| format!("{why} {other}")))
+        }
+    };
+    let (source, target) = (from.name(), from.other().name());
+    let end = end.map_err(|why| {
         let so_far = desk.typist.so_far();
-        return Err(format!("{why} The {} window has {so_far}.", from.other().name()));
-    }
+        format!("{why} I had typed {so_far} into the {target} window.")
+    })?;
     let count = desk.typist.finish()?;
-    let still = if read == Ok(false) {
-        " It didn't scroll, so its title and menus may be there too."
-    } else {
-        ""
+    let how = match end {
+        End::Still => "It didn't scroll, so its title and menus may be there too.",
+        End::Scrolled => "I began at what was in view and went on until it scrolled no further.",
     };
     Ok(format!(
-        "I read {count} from the picture of the {} window and typed them into the {} one. Reading \
-         a picture can mistake a letter, so check what matters.{still}",
-        from.name(),
-        from.other().name()
+        "I read {count} from the picture of the {source} window and typed them into the {target} \
+         one. {how} Reading a picture can mistake a letter, so check what matters."
     ))
 }
 
-/// Whether the window scrolled. If not, it was read whole.
-fn scroll_through<P: Page>(window: HWND, desk: &mut Desk<'_, P>) -> Result<bool, String> {
-    let wheel = Wheel::over(window)?;
-    let camera = Camera::new(window)?;
-    let mut now = camera.shoot()?;
-    // The first turn is one step, to learn where the text is and how far a step goes.
-    wheel.turn(1)?;
-    let Some(next) = camera.after(&now, now.whole())? else {
-        return desk.take(Strip { picture: now, down: 0 }).map(|()| false);
-    };
-    let Some(area) = scrolled_area(&now, &next) else {
-        return Err("I can't tell where the text in that window is.".into());
-    };
-    let height = area.bottom - area.top;
-    let rows_now = Rows::of(&now, area);
-    let mut rows = Rows::of(&next, area);
-    let step = rows_now.moved_up(&rows, None).ok_or("That window doesn't scroll evenly.")?;
-    let steps = (height * 3 / 4 / step).clamp(1, 40) as i32;
-    let strip = |picture: &Picture, from: usize, to: usize, down: usize| Strip {
-        picture: picture.crop(Area { top: area.top + from, bottom: area.top + to, ..area }),
-        down,
-    };
-    let cut = rows_now.gap_after(step);
-    desk.take(strip(&now, 0, cut, 0))?;
-    // `first` is the first row that nobody has read, and `down` where the view begins.
-    let (mut first, mut down) = (cut - step, step);
-    now = next;
-    for _ in 0..PAGES {
-        if desk.typist.stopped() {
-            return Err("You stopped this.".into());
-        }
-        let mut turned = steps;
-        wheel.turn(turned)?;
-        let mut after = camera.after(&now, area)?;
-        if after.is_none() {
-            wheel.turn(turned)?; // A busy remote screen can miss one.
-            after = camera.after(&now, area)?;
-        }
-        let Some(mut next) = after else {
-            return desk.take(strip(&now, first, height, down + first)).map(|()| true);
-        };
-        let mut next_rows = Rows::of(&next, area);
-        let mut by = rows.moved_up(&next_rows, Some(turned as usize * step));
-        while by.is_none() && turned > 1 {
-            // It went too far to join up, so go part of the way back.
-            let back = turned / 2;
-            wheel.turn(-back)?;
-            turned -= back;
-            if let Some(nearer) = camera.after(&next, area)? {
-                next_rows = Rows::of(&nearer, area);
-                next = nearer;
-            }
-            by = rows.moved_up(&next_rows, Some(turned as usize * step));
-        }
-        let by = by.ok_or("I lost my place in that window.")?;
-        let cut = rows.gap_after(by.max(first));
-        desk.take(strip(&now, first, cut, down + first))?;
-        (first, down) = (cut - by, down + by);
-        (now, rows) = (next, next_rows);
-    }
-    Err("That text is too long for me to read from the screen.".into())
+enum Trouble {
+    Window(String),
+    Desk(String),
+}
+
+fn scroll_through<P: Page>(window: HWND, desk: &mut Desk<'_, P>) -> Result<End, Trouble> {
+    let wheel = Wheel::over(window).map_err(Trouble::Window)?;
+    let camera = Camera::new(window).map_err(Trouble::Window)?;
+    let mut view = Watched { camera, wheel, started: Instant::now() };
+    let mut in_desk = false;
+    let end = picture::read(&mut view, |strip| desk.take(strip).inspect_err(|_| in_desk = true));
+    end.map_err(|why| if in_desk { Trouble::Desk(why) } else { Trouble::Window(why) })
 }

@@ -151,6 +151,43 @@ struct Seen {
     program: String,
 }
 
+/// How many of nine points spread over a place show this window, and how many show
+/// others. JARVIS itself counts as neither: it was just asked.
+fn points(window: HWND, RECT { left, top, right, bottom }: RECT) -> (usize, usize) {
+    let (mut own, mut others) = (0, 0);
+    for (column, row) in (1..=3).flat_map(|column| (1..=3).map(move |row| (column, row))) {
+        let x = left + (right - left) / 4 * column;
+        let y = top + (bottom - top) / 4 * row;
+        let mut process = 0;
+        // SAFETY: the pointer is a live local. Where there is no window, `front` is null.
+        let (front, us) = unsafe {
+            let front = GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT);
+            GetWindowThreadProcessId(front, Some(&raw mut process));
+            (front, GetCurrentProcessId())
+        };
+        if front == window {
+            own += 1;
+        } else if process != us {
+            others += 1;
+        }
+    }
+    (own, others)
+}
+
+/// Whether nothing seems to cover the window, JARVIS included.
+pub fn is_in_front(window: HWND, place: RECT) -> bool {
+    points(window, place).0 == 9
+}
+
+/// Whether the window is the ChatGPT or Claude app, or its title names one. In a remote
+/// desktop, or a browser that hides its address, the title is the only sign.
+pub fn is_an_assistant(window: HWND) -> bool {
+    super::describe(window).is_some_and(|window| {
+        let title = window.title.to_lowercase();
+        ["chatgpt", "claude"].iter().any(|name| window.program == *name || title.contains(name))
+    })
+}
+
 /// The windows that a person sees, without small ones and those that others hide.
 fn in_view() -> Vec<Seen> {
     let place = |handle| {
@@ -161,33 +198,13 @@ fn in_view() -> Vec<Seen> {
         (found && place.right - place.left >= 200 && place.bottom - place.top >= 150)
             .then_some(place)
     };
-    let shows = |window: HWND, RECT { left, top, right, bottom }: RECT| {
-        let (mut own, mut others) = (0, 0);
-        for (column, row) in (1..=3).flat_map(|column| (1..=3).map(move |row| (column, row))) {
-            let x = left + (right - left) / 4 * column;
-            let y = top + (bottom - top) / 4 * row;
-            // SAFETY: the pointer is a live local. Where there is no window, `front` is null.
-            let (front, process) = unsafe {
-                let front = GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT);
-                let mut process = 0;
-                GetWindowThreadProcessId(front, Some(&raw mut process));
-                (front, process)
-            };
-            if front == window {
-                own += 1;
-            // SAFETY: takes nothing. JARVIS itself may be in front: it was just asked.
-            } else if process != unsafe { GetCurrentProcessId() } {
-                others += 1;
-            }
-        }
-        own > 0 && own >= others
-    };
     windows()
         .into_iter()
         .filter_map(|window| {
             let place = place(window.handle)?;
             let program = window.program;
-            shows(window.handle, place).then_some(Seen { handle: window.handle, place, program })
+            let (own, others) = points(window.handle, place);
+            (own > 0 && own >= others).then_some(Seen { handle: window.handle, place, program })
         })
         .collect()
 }
@@ -201,10 +218,11 @@ fn text_of(window: &Seen) -> Result<Option<Vec<u16>>, String> {
         }
         return pane.read().map(Some);
     }
-    if ["chatgpt", "claude"].contains(&window.program.as_str()) {
-        return Err("I don't read the ChatGPT and Claude apps.".into());
+    if is_an_assistant(window.handle) {
+        return Err("I don't read ChatGPT and Claude.".into());
     }
-    document::text_of(window.handle)
+    let is_browser = retype::is_browser(&window.program);
+    document::text_of(window.handle, is_browser)
 }
 
 pub fn retype(from: Side, stop: &AtomicBool) -> Done {

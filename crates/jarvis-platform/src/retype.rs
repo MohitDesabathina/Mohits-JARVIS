@@ -88,6 +88,12 @@ fn counted(count: usize, what: &str) -> String {
     format!("{text} {what}{}", if count == 1 { "" } else { "s" })
 }
 
+/// Whether a program, by its file name, is a web browser.
+pub fn is_browser(program: &str) -> bool {
+    ["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "iexplore"]
+        .contains(&program)
+}
+
 /// Whether an address is a page of ChatGPT or Claude.
 pub fn is_assistant_page(address: &str) -> bool {
     let address = address.to_ascii_lowercase();

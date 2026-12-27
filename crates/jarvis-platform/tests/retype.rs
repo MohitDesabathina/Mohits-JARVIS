@@ -239,7 +239,7 @@ fn from_a_picture(style: &str, delay_ms: usize) {
         onresize = draw; draw();
         onwheel = event => {{
           const last = Math.max(0, lines.length - Math.floor(innerHeight / pitch));
-          const to = Math.min(last, Math.max(0, first + 3 * Math.sign(event.deltaY)));
+          const to = Math.min(last, Math.max(0, first + Math.round(event.deltaY * 3 / 100)));
           first = to; setTimeout(draw, {delay_ms});
         }};</script>"
     );

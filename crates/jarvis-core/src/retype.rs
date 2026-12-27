@@ -153,8 +153,14 @@ impl Language {
             .collect();
         if let ([(at, side)], false) = (&sides[..], self.marks_follow) {
             // "Type what's on the right side": there is only one other side to type into.
-            let is_source = words[..*at].iter().any(|word| is(self.from, word));
-            return (is_source && !words.iter().any(|word| is(self.to, word))).then_some(*side);
+            let before = &words[..*at];
+            let is_source = before.iter().any(|word| is(self.from, word))
+                && (before.ends_with(&["on", "the"]) || before.ends_with(&["from", "the"]));
+            let place = words
+                .get(at + 1)
+                .is_some_and(|word| is(self.things, word) || ["screen", "page"].contains(word));
+            let is_target = words.iter().any(|word| is(self.to, word));
+            return (is_source && place && !is_target).then_some(*side);
         }
         let [(first, one), (second, two)] = sides[..] else { return None };
         let marks = if self.marks_follow {

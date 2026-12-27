@@ -4,6 +4,8 @@
 //! which rows are new, so every row is read once, from a picture that shows it whole.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use std::time::Duration;
+
 /// How different a pixel must be to count as changed, or as ink.
 const CONTRAST: u8 = 40;
 const TILE: usize = 8;
@@ -26,6 +28,21 @@ pub struct Area {
     pub top: usize,
     pub right: usize,
     pub bottom: usize,
+}
+
+impl Area {
+    fn and(self, other: Self) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+
+    fn size(self) -> usize {
+        (self.right - self.left) * (self.bottom - self.top)
+    }
 }
 
 impl Picture {
@@ -101,8 +118,8 @@ pub fn moved(before: &Picture, after: &Picture, area: Area) -> bool {
     changed > 150
 }
 
-/// The largest connected region that changed between two pictures of one window.
-pub fn scrolled_area(before: &Picture, after: &Picture) -> Option<Area> {
+/// The connected regions that changed between two pictures of one window.
+fn changed_areas(before: &Picture, after: &Picture) -> Vec<Area> {
     let (columns, rows) = (before.width.div_ceil(TILE), before.height.div_ceil(TILE));
     let mut changed = vec![false; columns * rows];
     for y in 0..before.height {
@@ -112,22 +129,17 @@ pub fn scrolled_area(before: &Picture, after: &Picture) -> Option<Area> {
             }
         }
     }
-    let mut best: Option<(usize, Area)> = None;
+    let mut areas = Vec::new();
     for start in 0..changed.len() {
         if !changed[start] {
             continue;
         }
         let mut area = Area { left: columns, top: rows, right: 0, bottom: 0 };
-        let mut size = 0;
         let mut queue = vec![start];
         changed[start] = false;
         while let Some(tile) = queue.pop() {
             let (x, y) = (tile % columns, tile / columns);
-            size += 1;
-            area.left = area.left.min(x);
-            area.top = area.top.min(y);
-            area.right = area.right.max(x + 1);
-            area.bottom = area.bottom.max(y + 1);
+            area = area.and(Area { left: x, top: y, right: x + 1, bottom: y + 1 });
             for near_y in y.saturating_sub(REACH)..(y + REACH + 1).min(rows) {
                 for near_x in x.saturating_sub(REACH)..(x + REACH + 1).min(columns) {
                     let near = near_y * columns + near_x;
@@ -137,74 +149,330 @@ pub fn scrolled_area(before: &Picture, after: &Picture) -> Option<Area> {
                 }
             }
         }
-        if best.is_none_or(|(most, _)| size > most) {
-            best = Some((size, area));
-        }
+        areas.push(Area {
+            left: area.left * TILE,
+            top: area.top * TILE,
+            right: (area.right * TILE).min(before.width),
+            bottom: (area.bottom * TILE).min(before.height),
+        });
     }
-    let (_, tiles) = best?;
-    let area = Area {
-        left: tiles.left * TILE,
-        top: tiles.top * TILE,
-        right: (tiles.right * TILE).min(before.width),
-        bottom: (tiles.bottom * TILE).min(before.height),
-    };
-    (area.bottom - area.top >= 40 && area.right - area.left >= 40).then_some(area)
+    areas
 }
 
-/// How much ink each row has, in each of [`COLUMNS`] parts.
-pub struct Rows(Vec<[u16; COLUMNS]>);
+/// Everything that moved up by the same number of rows as the largest part that moved,
+/// and that number. Columns and headings stand apart from the rest of a text, and a
+/// scroll bar or a clock doesn't move with it.
+pub fn scrolled(
+    before: &Picture,
+    after: &Picture,
+    known: Option<Area>,
+    expected: Option<usize>,
+) -> Option<(Area, usize)> {
+    let mut areas = changed_areas(before, after);
+    areas.sort_by_key(|area| std::cmp::Reverse(area.size()));
+    let whole = match known {
+        Some(known) => known,
+        None => *areas.first().filter(|a| a.bottom - a.top >= 40 && a.right - a.left >= 40)?,
+    };
+    let by = moved_up(before, after, whole, expected)?;
+    let with = |area: &&Area| {
+        // What only came into view, or went out of it at the top, moved with it too.
+        let beside = area.bottom < whole.bottom + TILE;
+        by > 0 && moves_by(before, after, **area, by).unwrap_or(beside)
+    };
+    Some((areas.iter().filter(with).fold(whole, |all, area| all.and(*area)), by))
+}
 
-impl Rows {
-    pub fn of(picture: &Picture, area: Area) -> Self {
-        let paper = background(&picture.crop(area).pixels);
-        let part = (area.right - area.left).div_ceil(COLUMNS);
-        let row = |y| {
-            let mut ink = [0; COLUMNS];
-            for (x, pixel) in picture.row(y)[area.left..area.right].iter().enumerate() {
-                ink[x / part] += u16::from(pixel.abs_diff(paper) >= CONTRAST);
-            }
-            ink
-        };
-        Self((area.top..area.bottom).map(row).collect())
-    }
-
-    fn ink(row: &[u16; COLUMNS]) -> usize {
-        row.iter().map(|ink| usize::from(*ink)).sum()
-    }
-
-    /// How many rows the text moved up from `self` to `after`. If a repeating text fits
-    /// in several ways, the one nearest to `expected`.
-    pub fn moved_up(&self, after: &Self, expected: Option<usize>) -> Option<usize> {
-        let (before, after) = (&self.0, &after.0);
-        let total: usize = before.iter().map(Self::ink).sum();
-        let score = |by: usize| {
-            let (mut apart, mut ink) = (0, 0);
-            for (one, two) in before[by..].iter().zip(after) {
-                ink += Self::ink(one) + Self::ink(two);
-                apart +=
-                    one.iter().zip(two).map(|(a, b)| usize::from(a.abs_diff(*b))).sum::<usize>();
-            }
-            // Too little in common proves nothing.
-            (ink * 10 >= total && ink > 0).then(|| apart as f64 / ink as f64)
-        };
-        let scores: Vec<_> = (1..before.len()).filter_map(|by| Some((by, score(by)?))).collect();
-        let best = scores.iter().map(|(_, score)| *score).min_by(f64::total_cmp)?;
-        if best > 0.12 {
-            return None;
+/// How much ink each row has, in each of [`COLUMNS`] parts. A line down the whole area,
+/// such as a border, isn't part of the text.
+fn rows(picture: &Picture, area: Area) -> Vec<[u16; COLUMNS]> {
+    let paper = background(&picture.crop(area).pixels);
+    let part = (area.right - area.left).div_ceil(COLUMNS).max(1);
+    let is_ink = |pixel: &u8| pixel.abs_diff(paper) >= CONTRAST;
+    let mut long = vec![0; area.right - area.left];
+    for y in area.top..area.bottom {
+        for (count, pixel) in long.iter_mut().zip(&picture.row(y)[area.left..area.right]) {
+            *count += usize::from(is_ink(pixel));
         }
-        let fits = scores.iter().filter(|(_, score)| *score <= best + 0.01).map(|(by, _)| *by);
-        fits.min_by_key(|by| expected.map_or(*by, |expected| by.abs_diff(expected)))
+    }
+    let row = |y| {
+        let mut ink = [0; COLUMNS];
+        let pixels = &picture.row(y)[area.left..area.right];
+        for (x, (pixel, long)) in pixels.iter().zip(&long).enumerate() {
+            ink[x / part] += u16::from(is_ink(pixel) && long * 10 < (area.bottom - area.top) * 8);
+        }
+        ink
+    };
+    (area.top..area.bottom).map(row).collect()
+}
+
+fn ink(row: &[u16; COLUMNS]) -> usize {
+    row.iter().map(|ink| usize::from(*ink)).sum()
+}
+
+/// How badly the rows fit if they moved up by `by`: 0 is exact. `None` if too little is
+/// in common to tell.
+fn misfit(before: &[[u16; COLUMNS]], after: &[[u16; COLUMNS]], by: usize) -> Option<f64> {
+    let total: usize = before.iter().map(ink).sum();
+    let (mut apart, mut common) = (0, 0);
+    for (one, two) in before[by..].iter().zip(after) {
+        common += ink(one) + ink(two);
+        apart += one.iter().zip(two).map(|(a, b)| usize::from(a.abs_diff(*b))).sum::<usize>();
+    }
+    (common * 10 >= total && common > 0).then(|| apart as f64 / common as f64)
+}
+
+const FITS: f64 = 0.12;
+
+/// `None` if too little is in common to tell.
+fn moves_by(before: &Picture, after: &Picture, area: Area, by: usize) -> Option<bool> {
+    let (before, after) = (rows(before, area), rows(after, area));
+    if by >= before.len() {
+        return Some(false);
+    }
+    misfit(&before, &after, by).map(|misfit| misfit < FITS)
+}
+
+/// How many pixels differ if the area moved up by `by`, out of 1.
+fn difference(before: &Picture, after: &Picture, area: Area, by: usize) -> f64 {
+    let mut wrong = 0;
+    for y in area.top..area.bottom - by {
+        let pairs = before.row(y + by)[area.left..area.right]
+            .iter()
+            .zip(&after.row(y)[area.left..area.right]);
+        wrong += pairs.filter(|(one, two)| one.abs_diff(**two) >= CONTRAST).count();
+    }
+    wrong as f64 / ((area.bottom - by - area.top) * (area.right - area.left)) as f64
+}
+
+/// How many rows the area moved up, which may be none. If a repeating text fits equally
+/// well in several ways, the one nearest to `expected`.
+fn moved_up(
+    before: &Picture,
+    after: &Picture,
+    area: Area,
+    expected: Option<usize>,
+) -> Option<usize> {
+    let (one, two) = (rows(before, area), rows(after, area));
+    let mut fits: Vec<_> = (0..one.len())
+        .filter_map(|by| Some((misfit(&one, &two, by)?, by)))
+        .filter(|(misfit, _)| *misfit < FITS)
+        .collect();
+    fits.sort_by(|a, b| a.0.total_cmp(&b.0));
+    fits.truncate(60);
+    let exact: Vec<_> =
+        fits.iter().map(|(_, by)| (difference(before, after, area, *by), *by)).collect();
+    let best = exact.iter().map(|(wrong, _)| *wrong).min_by(f64::total_cmp)?;
+    let equal = exact.iter().filter(|(wrong, _)| *wrong <= best * 1.05 + 1e-6).map(|(_, by)| *by);
+    equal.min_by_key(|by| expected.map_or(*by, |expected| by.abs_diff(expected)))
+}
+
+/// The emptiest row near the middle of the area from `first` on, so that a cut there
+/// goes through no letter.
+fn gap_after(picture: &Picture, area: Area, first: usize) -> usize {
+    let rows = rows(picture, area);
+    let middle = usize::midpoint(first, area.bottom);
+    (first..area.bottom)
+        .min_by_key(|y| (ink(&rows[y - area.top]), y.abs_diff(middle)))
+        .unwrap_or(first)
+}
+
+/// The row after the last ink, counted from the top of the area. 0 if it is blank.
+fn end_of_ink(picture: &Picture, area: Area) -> usize {
+    rows(picture, area).iter().rposition(|row| ink(row) > 0).map_or(0, |last| last + 1)
+}
+
+/// A window that can be looked at and scrolled. Time passes only in `wait`.
+pub trait View {
+    fn look(&mut self) -> Result<Picture, String>;
+    /// Turns the mouse wheel down, or up if `steps` is negative.
+    fn turn(&mut self, steps: i32) -> Result<(), String>;
+    /// From now on, turns one step at a time, for a window that takes several as one.
+    fn turn_step_by_step(&mut self);
+    fn wait(&mut self, time: Duration);
+    fn now(&self) -> Duration;
+}
+
+/// New rows of a text, and where they were in the first picture's rows and columns.
+pub struct Strip {
+    pub picture: Picture,
+    pub left: usize,
+    pub down: usize,
+}
+
+/// How reading ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// It didn't scroll, so it was read whole.
+    Still,
+    Scrolled,
+}
+
+const LOOK: Duration = Duration::from_millis(8);
+/// Longer than a remote screen should take to answer the wheel.
+const PATIENCE: Duration = Duration::from_millis(1500);
+/// A screen that never rests, as with a video, is read as it is.
+const RESTLESS: Duration = Duration::from_secs(2);
+/// About 2 million lines.
+const PAGES: usize = 60_000;
+const BLANK_PAGES: usize = 50;
+
+struct Reader<'a, V> {
+    view: &'a mut V,
+    /// How long the window usually takes to answer.
+    answer: Duration,
+}
+
+impl<V: View> Reader<'_, V> {
+    /// The window once it has answered and come to rest, or `None` if it didn't change.
+    fn after(
+        &mut self,
+        before: &Picture,
+        area: Area,
+        patience: Duration,
+    ) -> Result<Option<Picture>, String> {
+        let asked = self.view.now();
+        let mut now = loop {
+            let now = self.view.look()?;
+            if moved(before, &now, area) {
+                break now;
+            }
+            if self.view.now() - asked > patience {
+                return Ok(None);
+            }
+            self.view.wait(LOOK);
+        };
+        let answered = self.view.now();
+        self.answer = (self.answer + (answered - asked)) / 2;
+        // A slow screen also pauses for longer between the parts of one answer.
+        let rest = (self.answer / 2).clamp(Duration::from_millis(40), Duration::from_millis(150));
+        let mut changed = answered;
+        loop {
+            self.view.wait(LOOK);
+            let next = self.view.look()?;
+            let time = self.view.now();
+            if moved(&now, &next, area) {
+                changed = time;
+            }
+            now = next;
+            if time - changed >= rest || time - answered > RESTLESS {
+                return Ok(Some(now));
+            }
+        }
     }
 
-    /// The empty row nearest to the middle of the rows from `first` on, so that a cut
-    /// there goes through no letter.
-    pub fn gap_after(&self, first: usize) -> usize {
-        let middle = usize::midpoint(first, self.0.len());
-        (first..self.0.len())
-            .filter(|y| Self::ink(&self.0[*y]) == 0)
-            .min_by_key(|y| y.abs_diff(middle))
-            .unwrap_or(middle)
+    /// Tells the end of the text from a window that stopped answering: at the end, it
+    /// still scrolls back.
+    fn is_at_end(&mut self, now: &Picture, area: Area) -> Result<bool, String> {
+        self.view.turn(-1)?;
+        let Some(back) = self.after(now, area, PATIENCE)? else {
+            return Err("That window stopped answering.".into());
+        };
+        self.view.turn(1)?;
+        let again = self.after(&back, area, PATIENCE)?;
+        Ok(again.is_some_and(|again| !moved(now, &again, area)))
     }
+}
+
+/// Scrolls from what is in view to the end, and hands over every row once.
+pub fn read(
+    view: &mut impl View,
+    mut take: impl FnMut(Strip) -> Result<(), String>,
+) -> Result<End, String> {
+    let mut now = view.look()?;
+    let mut reader = Reader { view, answer: Duration::from_millis(50) };
+    let whole = now.whole();
+    // The first turn is one step, to learn where the text is and how far a step goes.
+    reader.view.turn(1)?;
+    let Some(mut next) = reader.after(&now, whole, PATIENCE)? else {
+        take(Strip { picture: now, left: 0, down: 0 })?;
+        return Ok(End::Still);
+    };
+    let unclear = "I can't tell where the text in that window is.";
+    let (mut area, mut by) = scrolled(&now, &next, None, None).ok_or(unclear)?;
+    if by == 0 {
+        return Err(unclear.into());
+    }
+    let mut step = by;
+    // `first` is the first row in view that is still to be read, and `down` how far the
+    // view is below the first one.
+    let (mut first, mut down) = (0, 0);
+    let strip = |now: &Picture, area: Area, first: usize, to: usize, down: usize| {
+        let rows = Area { top: first.max(area.top), bottom: to, ..area };
+        Strip { picture: now.crop(rows), left: area.left, down: down + rows.top }
+    };
+    for _ in 0..PAGES {
+        let cut = if end_of_ink(&now, area) == 0 {
+            area.top + by // So that all of the next view is new.
+        } else {
+            gap_after(&now, area, (area.top + by).max(first))
+        };
+        if cut > first.max(area.top) {
+            take(strip(&now, area, first, cut, down))?;
+        }
+        (first, down) = (cut - by, down + by);
+        now = next;
+
+        let steps = ((area.bottom - area.top) * 3 / 4 / step).clamp(1, 40) as i32;
+        let mut turned = steps;
+        let mut blank = 0;
+        reader.view.turn(turned)?;
+        (next, by) = loop {
+            let expected = turned as usize * step;
+            let patience = (reader.answer * 6).clamp(Duration::from_millis(300), PATIENCE);
+            let Some(mut next) = reader.after(&now, area, patience)? else {
+                let is_blank = end_of_ink(&now, area) == 0;
+                if is_blank && blank < BLANK_PAGES {
+                    // Nothing to see here moves. There may be more below.
+                    blank += 1;
+                    down += expected;
+                    reader.view.turn(turned)?;
+                    continue;
+                }
+                if is_blank || reader.is_at_end(&now, area)? {
+                    if area.bottom > first.max(area.top) {
+                        take(strip(&now, area, first, area.bottom, down))?;
+                    }
+                    return Ok(End::Scrolled);
+                }
+                continue; // It answered late, and has moved.
+            };
+            let most = area.bottom - area.top - 1;
+            let mut found = if end_of_ink(&now, area) == 0 {
+                Some((area, expected.min(most)))
+            } else {
+                scrolled(&now, &next, Some(area), Some(expected))
+            };
+            while found.is_none() && turned > 1 {
+                if end_of_ink(&next, area) == 0 {
+                    found = Some((area, expected.max(end_of_ink(&now, area)).min(most)));
+                    break;
+                }
+                // It went too far to join up, so go part of the way back.
+                let back = turned / 2;
+                reader.view.turn(-back)?;
+                turned -= back;
+                if let Some(nearer) = reader.after(&next, area, PATIENCE)? {
+                    next = nearer;
+                }
+                found = scrolled(&now, &next, Some(area), Some(turned as usize * step));
+            }
+            let (wider, by) = found.ok_or("I lost my place in that window.")?;
+            if by > 0 {
+                area = wider;
+                // Only a whole turn that didn't meet the end tells how far a step goes.
+                if turned > 2 && by <= step {
+                    reader.view.turn_step_by_step();
+                } else if by > expected {
+                    step = by.div_ceil(turned as usize);
+                }
+                break (next, by);
+            }
+            // Something else changed, such as a clock. Keep the newer picture.
+            now = next;
+        };
+    }
+    Err("That text is too long for me to read from the screen.".into())
 }
 
 /// A recognised word, with its place in pixels from the start of the text.
@@ -307,29 +575,6 @@ mod tests {
 
     const PITCH: usize = 16;
 
-    /// A window with a title, a text of blocks for letters, and a status line.
-    fn window(lines: &[Vec<bool>], scroll: usize) -> Picture {
-        let (width, height) = (400, 320);
-        let mut pixels = vec![250; width * height];
-        for y in 0..height {
-            for x in 0..width {
-                let ink = if y < 24 {
-                    y % 5 == 0
-                } else if y >= 300 {
-                    x < 40 && y % 3 == 0
-                } else {
-                    let row = y - 24 + scroll;
-                    let letter = lines.get(row / PITCH).and_then(|line| line.get(x / 8));
-                    row % PITCH < 10 && letter == Some(&true) && !(x + row).is_multiple_of(3)
-                };
-                if ink && (24..300).contains(&y) || ink && y % 2 == 0 {
-                    pixels[y * width + x] = 20;
-                }
-            }
-        }
-        Picture { width, height, pixels }
-    }
-
     fn text(seed: u64, lines: usize) -> Vec<Vec<bool>> {
         let mut state = seed | 1;
         let mut next = move || {
@@ -345,47 +590,217 @@ mod tests {
             .collect()
     }
 
+    /// A window onto a tall picture, 12 rows to a step, that answers late.
+    struct Fake {
+        page: Picture,
+        seen: usize,
+        at: usize,
+        /// What turns have asked for, and when it shows.
+        coming: Vec<(Duration, i32)>,
+        delay: Duration,
+        time: Duration,
+        turns: usize,
+        frozen_after: usize,
+        /// Whether it takes several steps at once as one, unless they come one by one.
+        lazy: bool,
+        step_by_step: bool,
+    }
+
+    impl Fake {
+        fn new(page: Picture) -> Self {
+            let delay = Duration::from_millis(30);
+            let time = Duration::ZERO;
+            Self {
+                page,
+                seen: 276,
+                at: 0,
+                coming: vec![],
+                delay,
+                time,
+                turns: 0,
+                frozen_after: usize::MAX,
+                lazy: false,
+                step_by_step: false,
+            }
+        }
+        fn of(lines: &[Vec<bool>]) -> Self {
+            let (width, height) = (400, lines.len() * PITCH);
+            let mut pixels = vec![250; width * height];
+            for (index, pixel) in pixels.iter_mut().enumerate() {
+                let (x, y) = (index % width, index / width);
+                let letter = lines[y / PITCH].get(x / 8) == Some(&true);
+                if letter && y % PITCH < 10 && !(x * 7 + y * 3 + x / 8 * y).is_multiple_of(3) {
+                    *pixel = 20;
+                }
+            }
+            Self::new(Picture { width, height, pixels })
+        }
+    }
+
+    impl View for Fake {
+        fn look(&mut self) -> Result<Picture, String> {
+            let last = (self.page.height - self.seen) as i32;
+            let time = self.time;
+            for (_, steps) in self.coming.extract_if(.., |(due, _)| *due <= time) {
+                self.at = (self.at as i32 + steps * 12).clamp(0, last) as usize;
+            }
+            // A title above and a clock below, which don't scroll.
+            let width = self.page.width;
+            let mut pixels = vec![250; width * 24];
+            pixels[width * 6..width * 9].fill(20);
+            pixels.extend(&self.page.pixels[self.at * width..][..self.seen * width]);
+            let mut clock = vec![250; width * 40];
+            clock[width * 36 + self.time.as_secs() as usize % 50..][..20].fill(20);
+            pixels.extend(clock);
+            Ok(Picture { width, height: 64 + self.seen, pixels })
+        }
+        fn turn(&mut self, steps: i32) -> Result<(), String> {
+            let steps = if self.lazy && !self.step_by_step { steps.signum() } else { steps };
+            self.turns += 1;
+            if self.turns <= self.frozen_after {
+                // It arrives in two parts, as smooth scrolling does.
+                let half = steps / 2;
+                self.coming.push((self.time + self.delay, half));
+                self.coming
+                    .push((self.time + self.delay + Duration::from_millis(25), steps - half));
+            }
+            Ok(())
+        }
+        fn turn_step_by_step(&mut self) {
+            self.step_by_step = true;
+        }
+        fn wait(&mut self, time: Duration) {
+            self.time += time;
+        }
+        fn now(&self) -> Duration {
+            self.time
+        }
+    }
+
+    /// Reads the fake window and puts the strips back together.
+    fn read_all(fake: &mut Fake) -> (Result<End, String>, Picture) {
+        let mut all = Picture { pixels: vec![250; fake.page.pixels.len()], ..fake.page };
+        let mut next = 0;
+        let end = read(fake, |strip| {
+            let down = strip.down - 24;
+            assert!(down >= next, "rows {down}.. again, after {next}");
+            next = down + strip.picture.height;
+            for y in 0..strip.picture.height.min(all.height - down) {
+                let start = (down + y) * all.width + strip.left;
+                all.pixels[start..][..strip.picture.width].copy_from_slice(strip.picture.row(y));
+            }
+            Ok(())
+        });
+        (end, all)
+    }
+
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(40))]
+        #![proptest_config(ProptestConfig::with_cases(24))]
         #[test]
-        fn finds_the_text_and_how_far_it_moved(seed: u64, from in 0usize..200, by in 5usize..200) {
-            let lines = text(seed, 60);
-            let (before, after) = (window(&lines, from), window(&lines, from + by));
-            let area = scrolled_area(&before, &after).expect("it moved");
-            // Never the title or the status line.
-            prop_assert!(area.top >= 24 && area.bottom <= 304, "{area:?}");
-            let (one, two) = (Rows::of(&before, area), Rows::of(&after, area));
-            prop_assert_eq!(one.moved_up(&two, None), Some(by));
-            let cut = one.gap_after(by);
-            prop_assert!(cut >= by && Rows::ink(&one.0[cut]) == 0);
-            prop_assert_eq!(&one.0[cut], &two.0[cut - by]);
+        fn every_row_is_read_once(seed: u64, lines in 25usize..90) {
+            let mut lines = text(seed, lines);
+            lines[0] = vec![true; 12]; // Something must be seen to move.
+            lines[20] = vec![true; 12];
+            let mut fake = Fake::of(&lines);
+            let (end, all) = read_all(&mut fake);
+            prop_assert_eq!(end, Ok(End::Scrolled));
+            prop_assert!(all == fake.page);
+        }
+    }
+
+    /// Lines that differ only in their number, as in a log.
+    fn numbered(lines: usize) -> Vec<Vec<bool>> {
+        let line = |number: usize| {
+            (0..40).map(|x| if x < 8 { number >> x & 1 == 1 } else { x % 5 != 0 }).collect()
+        };
+        (1..=lines).map(line).collect()
+    }
+
+    #[test]
+    fn lines_that_look_alike_are_all_read() {
+        for lines in 40..64 {
+            let mut fake = Fake::of(&numbered(lines));
+            let (end, all) = read_all(&mut fake);
+            assert_eq!(end, Ok(End::Scrolled));
+            assert!(all == fake.page, "{lines}");
         }
     }
 
     #[test]
-    fn a_repeating_text_moves_as_far_as_expected() {
-        let lines = vec![vec![true; 30]; 80];
-        let (before, after) = (window(&lines, 0), window(&lines, 6 * PITCH));
-        let rows = |picture| Rows::of(picture, Area { left: 0, top: 24, right: 400, bottom: 300 });
-        let moved = |expected| rows(&before).moved_up(&rows(&after), expected);
-        assert_eq!(moved(Some(100)), Some(6 * PITCH));
-        assert_eq!(moved(None), Some(3 * PITCH)); // The pattern repeats every three lines.
+    fn columns_headings_and_wide_lines_are_read() {
+        let mut lines = vec![vec![false; 50]; 80];
+        lines[0] = vec![true; 6];
+        for (index, line) in lines.iter_mut().enumerate().skip(9) {
+            (0..5).for_each(|x| line[x] = index >> x & 1 == 1 || x == 0);
+            (24..30).for_each(|x| line[x] = index % (x - 20) == 0 || x == 25);
+            (30..46).for_each(|x| line[x] = index > 40 && x % 6 != 0);
+        }
+        let mut fake = Fake::of(&lines);
+        let (end, all) = read_all(&mut fake);
+        assert_eq!(end, Ok(End::Scrolled));
+        assert!(all == fake.page);
     }
 
     #[test]
-    fn another_page_is_not_a_scroll() {
-        let area = Area { left: 0, top: 24, right: 400, bottom: 300 };
-        let rows = |seed| Rows::of(&window(&text(seed, 60), 0), area);
-        assert_eq!(rows(3).moved_up(&rows(4), None), None);
+    fn a_border_down_the_side_cuts_no_letters() {
+        let mut fake = Fake::of(&text(9, 80));
+        let (width, rows) = (fake.page.width, fake.page.height);
+        (0..rows).for_each(|y| fake.page.pixels[y * width + 370] = 20);
+        let end = read(&mut fake, |strip| {
+            // A cut is above an empty row, which begins the next strip.
+            let first = strip.picture.row(0);
+            assert!(strip.down == 24 || first[..360.min(first.len())].iter().all(|p| *p > 200));
+            Ok(())
+        });
+        assert_eq!(end, Ok(End::Scrolled));
     }
 
     #[test]
-    fn a_blinking_caret_is_not_a_scroll() {
-        let before = window(&text(5, 60), 0);
-        let mut after = before.clone();
-        (100..116).for_each(|y| after.pixels[y * 400 + 390..][..2].fill(0));
-        assert!(!moved(&before, &after, before.whole()));
-        assert!(moved(&before, &window(&text(5, 60), 48), before.whole()));
+    fn a_window_that_freezes_is_not_at_its_end() {
+        let mut fake = Fake::of(&text(9, 80));
+        fake.frozen_after = 2;
+        assert_eq!(read_all(&mut fake).0, Err("That window stopped answering.".into()));
+    }
+
+    #[test]
+    fn a_window_that_takes_many_steps_as_one_is_read() {
+        let mut fake = Fake::of(&text(9, 80));
+        fake.lazy = true;
+        let (end, all) = read_all(&mut fake);
+        assert_eq!(end, Ok(End::Scrolled));
+        assert!(fake.step_by_step && all == fake.page);
+    }
+
+    #[test]
+    fn a_blank_page_is_not_the_end() {
+        let mut lines = text(9, 90);
+        lines[25..60].iter_mut().for_each(Vec::clear);
+        lines[89] = vec![true; 20];
+        let mut fake = Fake::of(&lines);
+        let mut last = 0;
+        let end = read(&mut fake, |strip| {
+            let ink = strip.picture.pixels.iter().filter(|pixel| **pixel < 200).count();
+            last = if ink > 0 { ink } else { last };
+            Ok(())
+        });
+        assert_eq!(end, Ok(End::Scrolled));
+        assert_eq!(fake.at, fake.page.height - fake.seen);
+        assert!(last > 0);
+    }
+
+    #[test]
+    fn a_window_that_does_not_scroll_is_read_whole() {
+        let mut fake = Fake::of(&text(9, 20));
+        fake.seen = fake.page.height;
+        let mut strips = 0;
+        assert_eq!(
+            read(&mut fake, |_| {
+                strips += 1;
+                Ok(())
+            }),
+            Ok(End::Still)
+        );
+        assert_eq!(strips, 1);
     }
 
     #[test]
