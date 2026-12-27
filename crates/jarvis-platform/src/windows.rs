@@ -1,6 +1,7 @@
 //! Windows: apps, folders, windows and volume through documented system calls.
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, GUID, HSTRING, PCWSTR, PWSTR, w};
 
+mod panes;
+
 use crate::names::{Match, closest, owns_window, pick};
 
 const OPEN_WAIT: Duration = Duration::from_secs(6);
@@ -64,7 +67,7 @@ impl Drop for Com {
     }
 }
 
-pub fn run(action: &Action) -> Done {
+pub fn run(action: &Action, stop: &AtomicBool) -> Done {
     let _com = Com::start()?;
     match action {
         Action::Open(name) => open(name),
@@ -72,6 +75,7 @@ pub fn run(action: &Action) -> Done {
         Action::Volume(change) => volume(*change),
         Action::Search(query) => search(query),
         Action::Ask { assistant, question } => ask(*assistant, question),
+        Action::Retype(from) => panes::retype(*from, stop),
     }
 }
 
@@ -412,7 +416,7 @@ mod tests {
 
     #[test]
     fn an_unknown_app_is_an_error() {
-        assert!(run(&Action::Open("no such app zzz".into())).is_err());
-        assert!(run(&Action::Close("no such app zzz".into())).is_err());
+        assert!(run(&Action::Open("no such app zzz".into()), &AtomicBool::new(false)).is_err());
+        assert!(run(&Action::Close("no such app zzz".into()), &AtomicBool::new(false)).is_err());
     }
 }

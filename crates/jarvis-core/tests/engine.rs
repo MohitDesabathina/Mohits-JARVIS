@@ -24,7 +24,7 @@ struct Seen {
 
 struct Computer(Arc<Seen>);
 impl Desktop for Computer {
-    fn run(&self, action: &Action) -> Result<String, String> {
+    fn run(&self, action: &Action, _: &AtomicBool) -> Result<String, String> {
         self.0.actions.lock().expect("actions").push(action.clone());
         while self.0.busy.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(2));

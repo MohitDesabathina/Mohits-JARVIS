@@ -6,6 +6,8 @@
 use jiff::{ToSpan, Zoned, civil::Time};
 use serde::{Deserialize, Serialize};
 
+use crate::retype::Side;
+
 /// An AI app that a question can be handed to. The person sends it there themselves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Assistant {
@@ -47,6 +49,8 @@ pub enum Action {
         assistant: Assistant,
         question: String,
     },
+    /// Reads the text of the window on this side and enters it in the other one.
+    Retype(Side),
 }
 
 impl Action {
@@ -54,7 +58,11 @@ impl Action {
     pub fn needs_approval(&self) -> bool {
         match self {
             Self::Close(_) => true,
-            Self::Open(_) | Self::Volume(_) | Self::Search(_) | Self::Ask { .. } => false,
+            Self::Open(_)
+            | Self::Volume(_)
+            | Self::Search(_)
+            | Self::Ask { .. }
+            | Self::Retype(_) => false,
         }
     }
 
@@ -66,6 +74,11 @@ impl Action {
             Self::Ask { assistant, .. } => {
                 format!("Open {} with your question copied", assistant.app())
             }
+            Self::Retype(from) => format!(
+                "Type the text of the {} window into the {} one",
+                from.name(),
+                from.other().name()
+            ),
             Self::Volume(Volume::Set(level)) => format!("Set the volume to {level}%"),
             Self::Volume(Volume::Up) => "Turn the volume up".into(),
             Self::Volume(Volume::Down) => "Turn the volume down".into(),
@@ -383,7 +396,8 @@ fn parse_reminder(rest: &str, now: &Zoned) -> Option<Intent> {
 
 pub(crate) const HELP: &str = "Try one of these:\n- Open Chrome\n- Close Notepad\n- Turn the \
     volume up\n- Remind me to stretch in 20 minutes\n- Remember that I prefer Java\n- Search for \
-    cricket scores\n- Ask ChatGPT to explain recursion\n\nHindi and Telugu work too, such as \
+    cricket scores\n- Ask ChatGPT to explain recursion\n- Type the text \
+    from the right window into the left one\n\nHindi and Telugu work too, such as \
     \"Chrome kholo\" or \"Chrome open cheyyi\".";
 
 fn fixed_reply(text: &str, now: &Zoned) -> Option<Intent> {
@@ -476,6 +490,9 @@ pub fn parse(text: &str, now: &Zoned) -> Intent {
     if let Some(intent) = reminder(short, now) {
         return intent;
     }
+    if let Some(from) = crate::retype::parse(short) {
+        return Intent::Act(Action::Retype(from));
+    }
     if let Some(action) = ask(short) {
         return Intent::Act(action);
     }
@@ -553,6 +570,10 @@ mod tests {
             ("JARVIS, research the latest Java release.", search("the latest Java release")),
             ("search the web for Chrome 143 notes", search("Chrome 143 notes")),
             ("Chrome kholo", open("chrome")),
+            (
+                "Jarvis, please type the text from the right window into the left one.",
+                Intent::Act(Action::Retype(Side::Right)),
+            ),
         ] {
             assert_eq!(parse(text, &now()), expected, "{text}");
         }

@@ -46,6 +46,11 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --workspace --all-targets
       - run: cargo test --locked --workspace
+      - name: Type a million lines from one Notepad into another
+        timeout-minutes: 10
+        env:
+          JARVIS_TEST_LINES: 1000000
+        run: cargo test --locked --release -p jarvis-platform --test notepad -- --ignored --nocapture
 
   installer:
     runs-on: windows-latest

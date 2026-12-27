@@ -15,9 +15,11 @@ use crate::intent::{Action, HELP, Intent, parse};
 use crate::store::{Indicators, Memory, Outcome, Reminder, Result, Store, Task, check_prompt};
 
 /// The computer. Contract: `run` performs the action at most once, returns what
-/// it observed afterwards, and says so when it could not confirm the result.
+/// it observed afterwards, and says so when it could not confirm the result. `stop`
+/// turns true when the person stops it. Only an action long enough to notice looks at
+/// it, and then says what was left half done.
 pub trait Desktop: Send + Sync {
-    fn run(&self, action: &Action) -> std::result::Result<String, String>;
+    fn run(&self, action: &Action, stop: &AtomicBool) -> std::result::Result<String, String>;
 
     /// The proper name of the one installed app that a spoken or misspelled name
     /// means, if there is exactly one.
@@ -276,7 +278,7 @@ impl Engine {
         if stop.load(Ordering::Relaxed) {
             return Outcome::Cancelled;
         }
-        match self.desktop.run(action) {
+        match self.desktop.run(action, stop) {
             Ok(seen) => Outcome::Succeeded(seen),
             Err(reason) => Outcome::Failed(reason),
         }
@@ -291,8 +293,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Stops one request. An action already under way finishes, because half an
-    /// action is worse than a whole one.
+    /// Stops one request. A short action already under way finishes, because
+    /// half an action is worse than a whole one. Typing out a long text ends early.
     pub fn stop(&self, id: i64) -> Result<()> {
         {
             let mut store = self.store();

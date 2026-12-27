@@ -2,8 +2,11 @@
 
 mod awake;
 mod names;
+mod retype;
 #[cfg(windows)]
 mod windows;
+
+use std::sync::atomic::AtomicBool;
 
 pub use awake::Awake;
 use jarvis_core::engine::Desktop;
@@ -13,12 +16,12 @@ pub struct ThisComputer;
 
 impl Desktop for ThisComputer {
     #[cfg(windows)]
-    fn run(&self, action: &Action) -> Result<String, String> {
-        windows::run(action)
+    fn run(&self, action: &Action, stop: &AtomicBool) -> Result<String, String> {
+        windows::run(action, stop)
     }
 
     #[cfg(not(windows))]
-    fn run(&self, action: &Action) -> Result<String, String> {
+    fn run(&self, action: &Action, _: &AtomicBool) -> Result<String, String> {
         Err(format!("I can't do this on this system yet: {}.", action.describe()))
     }
 
