@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { Snapshot, Task } from "./api";
 import { spoken } from "./speech";
@@ -113,4 +113,44 @@ test("every panel opens, and stop works", async () => {
 
 test("speech leaves out code, links and symbols", () => {
   expect(spoken("**Use** [Java](https://java.com) `now`\n```js\nx()\n```")).toBe("Use Java now (code)");
+});
+
+test("reads every new answer once, even out of order and with a late voice", async () => {
+  localStorage.setItem("aloud", "yes");
+  const said: string[] = [];
+  let voices: { lang: string; localService: boolean }[] = [];
+  let loaded = () => {};
+  vi.stubGlobal("SpeechSynthesisUtterance", class { constructor(public text: string) {} });
+  vi.stubGlobal("speechSynthesis", {
+    cancel: vi.fn(),
+    getVoices: () => voices,
+    addEventListener: (_: string, handler: () => void) => (loaded = handler),
+    speak: (speech: { text: string }) => said.push(speech.text),
+  });
+  const pending = task({ id: 5, state: "running", answer: null });
+  data.tasks = [task({ id: 4, answer: "old" }), pending];
+  render(<App />);
+  await screen.findByText("old");
+  const changed = bridge.listen.mock.calls[0]?.[1] as () => void;
+  const show = async (tasks: Task[]) => {
+    data = { ...data, tasks };
+    await act(async () => changed());
+  };
+  await show([task({ id: 4, answer: "old" }), pending, task({ id: 6, answer: "six" })]);
+  voices = [{ lang: "en-US", localService: true }];
+  await act(async () => loaded());
+  await show([task({ id: 4, answer: "old" }), task({ id: 5, answer: "five" }), task({ id: 6, answer: "six" })]);
+  expect(said).toEqual(["six", "five"]);
+  localStorage.clear();
+});
+
+test("says why it could not start", async () => {
+  bridge.invoke.mockRejectedValue("This data was saved by a newer JARVIS.");
+  render(<App />);
+  expect(await screen.findByText(/newer JARVIS/)).toBeTruthy();
+});
+
+test("does not claim to control account spending", async () => {
+  render(<App />);
+  expect((await screen.findAllByText(/turned on paid extra usage/)).length).toBe(2);
 });

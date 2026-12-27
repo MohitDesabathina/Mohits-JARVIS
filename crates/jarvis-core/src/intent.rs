@@ -110,6 +110,11 @@ fn provider_request(text: &str) -> Option<Intent> {
     }
     for (index, _) in rest.match_indices([' ', ':', ',']) {
         if let Some(route) = provider(&rest[..index]) {
+            // "use local variables" is not about a provider.
+            let names_one = matches!(route, Route::Claude | Route::ChatGpt);
+            if !names_one && strip(&rest[index..], &[" to ", " for ", ":", ","]).is_none() {
+                continue;
+            }
             let question = rest[index..].trim_start_matches([' ', ':', ',']);
             let question = strip(question, &["to ", "for "]).unwrap_or(question);
             return match question.trim_end_matches(['.', '!']).to_ascii_lowercase().as_str() {
@@ -157,6 +162,7 @@ fn volume(text: &str) -> Option<Volume> {
     level.parse().ok().filter(|level| *level <= 100).map(Volume::Set)
 }
 
+/// A time that can mean only one thing: "6 pm" or "18:00", but not "6".
 fn clock_time(text: &str) -> Option<Time> {
     let text = text.trim().to_ascii_lowercase().replace('.', "");
     let (digits, half) = if let Some(digits) = text.strip_suffix("am") {
@@ -171,6 +177,7 @@ fn clock_time(text: &str) -> Option<Time> {
     let hour = match half {
         Some(offset) if (1..=12).contains(&hour) => hour % 12 + offset,
         Some(_) => return None,
+        None if (1..=12).contains(&hour) => return None,
         None => hour,
     };
     Time::new(hour, minute, 0, 0).ok()
@@ -194,9 +201,13 @@ fn moment(when: &str, now: &Zoned) -> Option<Zoned> {
     if let Some(minutes) = strip(when, &["in "]).and_then(delay) {
         return now.checked_add(minutes.minutes()).ok();
     }
+    let (when, last) = match when.strip_suffix(" tomorrow") {
+        Some(when) => (when, true),
+        None => (when.strip_suffix(" today").unwrap_or(when), false),
+    };
     let (tomorrow, time) = match strip(when, &["tomorrow at ", "tomorrow "]) {
         Some(time) => (true, time),
-        None => (false, strip(when, &["at "])?),
+        None => (last, strip(when, &["at "])?),
     };
     let at = now.with().time(clock_time(time)?).build().ok()?;
     if tomorrow || at <= *now { at.checked_add(1.day()).ok() } else { Some(at) }
@@ -205,6 +216,16 @@ fn moment(when: &str, now: &Zoned) -> Option<Zoned> {
 /// "remind me to X in 5 minutes", "remind me at 6pm to X".
 fn reminder(text: &str, now: &Zoned) -> Option<Intent> {
     let rest = strip(text, &["remind me "])?;
+    Some(parse_reminder(rest, now).unwrap_or_else(|| {
+        Intent::Say(
+            "When should I remind you? Include a time, such as \"in 20 minutes\", \"at 6 pm\" or \
+             \"tomorrow at 9 am\"."
+                .into(),
+        )
+    }))
+}
+
+fn parse_reminder(rest: &str, now: &Zoned) -> Option<Intent> {
     let build = |what: &str, when: &str| {
         let text = strip(what, &["to ", "that "]).unwrap_or(what.trim());
         let at = moment(&when.trim().to_ascii_lowercase(), now)?;
@@ -239,7 +260,8 @@ fn fixed_reply(text: &str, now: &Zoned) -> Option<Intent> {
         | "what's today's date"
         | "what is today's date" => now.strftime("It's %A, %B %-d, %Y.").to_string(),
         "don't spend any additional money" | "don't spend any money" => {
-            "I won't. I only use your Claude and ChatGPT sign-ins, and I never use a paid API key."
+            "I won't use a paid API key, only your Claude and ChatGPT subscriptions. If you turned \
+             on paid extra usage in either account, turn it off there too, because I can't see it."
                 .into()
         }
         "use the provider with more remaining allowance"
@@ -265,10 +287,12 @@ pub fn parse(text: &str, now: &Zoned) -> Intent {
         return Intent::Act(Action::Volume(change));
     }
     let sum = strip(short, &["what is ", "what's ", "calculate ", "compute "]).unwrap_or(short);
-    if let Some(answer) = crate::arithmetic::answer(sum) {
+    let is_phrase = matches!(sum.trim(), "9/11" | "24/7" | "50/50");
+    if !is_phrase && let Some(answer) = crate::arithmetic::answer(sum) {
         return Intent::Say(answer);
     }
-    if let Some(fact) = strip(short, &["remember that ", "remember "]) {
+    let is_question = full.trim_end().ends_with('?');
+    if !is_question && let Some(fact) = strip(short, &["remember that ", "remember "]) {
         return Intent::Remember(fact.into());
     }
     if let Some(topic) = strip(short, &["what do you remember about "]) {
@@ -280,15 +304,18 @@ pub fn parse(text: &str, now: &Zoned) -> Intent {
     if let Some(question) = research(short) {
         return Intent::Research { question, route: None };
     }
+    if is_question || strip(short, &["open source "]).is_some() {
+        return Intent::Ask { question: full.into(), route: None };
+    }
     let app = |name: &str| {
         let name = strip(name, &["the ", "my "]).unwrap_or(name);
         // Names are short; a longer phrase is a question that starts with "open".
         (name.split_whitespace().count() <= 4).then(|| name.to_string())
     };
-    if let Some(name) = strip(short, &["open ", "launch ", "start "]).and_then(app) {
+    if let Some(name) = strip(short, &["open ", "launch "]).and_then(app) {
         return Intent::Act(Action::Open(name));
     }
-    if let Some(name) = strip(short, &["close ", "quit "]).and_then(app) {
+    if let Some(name) = strip(short, &["close "]).and_then(app) {
         return Intent::Act(Action::Close(name));
     }
     Intent::Ask { question: full.into(), route: None }
@@ -342,6 +369,14 @@ mod tests {
             "volume 130",
             "use a hammer safely",
             "Google Chrome keeps crashing",
+            "close enough?",
+            "quit smoking tips",
+            "open source vs closed source?",
+            "open source licenses",
+            "start with the basics",
+            "use local variables in bash?",
+            "remember the Titans plot?",
+            "what is 9/11?",
         ] {
             assert_eq!(parse(text, &now()), ask(text, None), "{text}");
         }
@@ -355,9 +390,21 @@ mod tests {
             ("remind me to go to bed at 11pm", "go to bed", "2026-12-27T23:00"),
             ("remind me at 9:15 am to stand up", "stand up", "2026-12-28T09:15"),
             ("remind me to renew it tomorrow at 12am", "renew it", "2026-12-28T00:00"),
+            ("remind me to call Sam at 5pm tomorrow", "call Sam", "2026-12-28T17:00"),
+            ("remind me to call Sam at 18:15", "call Sam", "2026-12-27T18:15"),
         ] {
             let at = format!("{at}:00[America/New_York]").parse().expect("a valid time");
             assert_eq!(parse(text, &now()), Intent::Remind { text: what.into(), at }, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_unclear_reminder_asks_when() {
+        for text in
+            ["remind me tomorrow to call Sam", "remind me at 6 to call mom", "remind me to eat"]
+        {
+            let Intent::Say(reply) = parse(text, &now()) else { panic!("{text}") };
+            assert!(reply.starts_with("When"), "{text}");
         }
     }
 

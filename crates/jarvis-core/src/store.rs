@@ -51,6 +51,7 @@ CREATE TABLE providers (
   daily_calls INTEGER NOT NULL DEFAULT 50,
   failures INTEGER NOT NULL DEFAULT 0,
   open_until INTEGER NOT NULL DEFAULT 0,
+  probe INTEGER,
   reason TEXT NOT NULL DEFAULT ''
 );
 INSERT INTO providers (name) VALUES ('claude'), ('codex');
@@ -220,9 +221,19 @@ fn json<T: Serialize>(value: &T) -> Result<String> {
     serde_json::to_string(value).map_err(|error| Error::Refused(error.to_string()))
 }
 
-/// Quotes each word, so no input can be read as full-text query syntax.
+/// Words too common to show that a memory is about a question.
+const COMMON: &str = " the and for are was were has had have that this these those with from what \
+    when where which who whom whose why how does did can could should would will shall may might \
+    must you your yours mine our ours they them their its his her hers him she not but all any \
+    some about into over under than then there here just like get got make made most more much \
+    many one two new out now too very use used using want need know tell give show best good \
+    better way thing things say says said been being also only really please explain describe ";
+
+/// Quotes each telling word, so no input can be read as full-text query syntax.
 fn match_any(text: &str) -> String {
-    let words = text.split(|c: char| !c.is_alphanumeric()).filter(|word| word.chars().count() > 2);
+    let words = text.split(|c: char| !c.is_alphanumeric()).filter(|word| {
+        word.chars().count() > 2 && !COMMON.contains(&format!(" {} ", word.to_lowercase()))
+    });
     words.take(30).map(|word| format!("\"{word}\"")).collect::<Vec<_>>().join(" OR ")
 }
 
@@ -299,6 +310,10 @@ impl Store {
                 [now],
             )?;
             db.execute("UPDATE calls SET outcome = 'interrupted' WHERE outcome IS NULL", [])?;
+            db.execute(
+                "UPDATE providers SET open_until = 0, probe = NULL WHERE probe IS NOT NULL",
+                [],
+            )?;
             if changed > 0 {
                 event(db, now, None, "recovered", &changed.to_string())?;
             }
@@ -491,7 +506,7 @@ impl Store {
         self.write(|db, now| {
             db.execute(
                 "UPDATE providers SET allowed = ?2, daily_calls = ?3, failures = 0, open_until = 0,
-                   reason = '' WHERE name = ?1",
+                   probe = NULL, reason = '' WHERE name = ?1",
                 params![name, allowed, daily_calls],
             )?;
             event(db, now, None, "permission", &format!("{name} {allowed}"))
@@ -522,18 +537,19 @@ impl Store {
             if used >= cap {
                 return refuse(format!("reached your limit of {cap} calls a day"));
             }
-            if failures >= FAILURE_THRESHOLD {
-                // Half-open: this call is the only probe until it ends.
-                db.execute(
-                    "UPDATE providers SET open_until = ?2 WHERE name = ?1",
-                    params![name, now + timeout_ms + MINUTE],
-                )?;
-            }
             db.execute(
                 "INSERT INTO calls (provider, started_at) VALUES (?1, ?2)",
                 params![name, now],
             )?;
-            Ok(db.last_insert_rowid())
+            let id = db.last_insert_rowid();
+            if failures >= FAILURE_THRESHOLD {
+                // Half-open: this call is the only probe until it ends.
+                db.execute(
+                    "UPDATE providers SET open_until = ?2, probe = ?3 WHERE name = ?1",
+                    params![name, now + timeout_ms + MINUTE, id],
+                )?;
+            }
+            Ok(id)
         })
     }
 
@@ -544,26 +560,38 @@ impl Store {
                 "UPDATE calls SET ms = ?2, outcome = ?3 WHERE id = ?1",
                 params![id, ms, outcome],
             )?;
-            let failures: i64 =
-                db.query_row("SELECT failures FROM providers WHERE name = ?1", [name], |row| {
-                    row.get(0)
-                })?;
-            let (failures, pause, reason) = match outcome {
-                "ok" => (0, 0, ""),
-                "usage_limit" => (failures.max(FAILURE_THRESHOLD), HOUR, "usage limit reached"),
+            let (failures, until, probe, reason): (i64, i64, Option<i64>, String) = db.query_row(
+                "SELECT failures, open_until, probe, reason FROM providers WHERE name = ?1",
+                [name],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+            // Only the probe may shorten a pause. Any other call started before it.
+            let is_probe = probe == Some(id);
+            let floor = if is_probe { 0 } else { until };
+            let (failures, until, reason) = match outcome {
+                "ok" if is_probe || until <= now => (0, 0, String::new()),
+                "usage_limit" => {
+                    let failures = failures.max(FAILURE_THRESHOLD);
+                    (failures, floor.max(now + HOUR), "usage limit reached".into())
+                }
                 "transient" | "timeout" | "bad_output" => {
                     let failures = (failures + 1).min(20);
                     let doublings = u32::try_from(failures - FAILURE_THRESHOLD).ok();
-                    let pause = doublings.map_or(0, |n| (MINUTE << n).min(HOUR));
-                    (failures, pause, "repeated errors")
+                    let pause = doublings.map_or(0, |n| now + (MINUTE << n).min(HOUR));
+                    if pause > floor {
+                        (failures, pause, "repeated errors".into())
+                    } else {
+                        (failures, floor, reason)
+                    }
                 }
-                // Not evidence about the service. End a probe without a verdict.
-                _ if failures >= FAILURE_THRESHOLD => (failures, 0, "repeated errors"),
-                _ => return event(db, now, None, "call", &format!("{name} {outcome} {ms}ms")),
+                // Says nothing about the service.
+                _ => (failures, floor, reason),
             };
+            let probe = if is_probe { None } else { probe };
             db.execute(
-                "UPDATE providers SET failures = ?2, open_until = ?3, reason = ?4 WHERE name = ?1",
-                params![name, failures, if pause > 0 { now + pause } else { 0 }, reason],
+                "UPDATE providers SET failures = ?2, open_until = ?3, probe = ?4, reason = ?5
+                 WHERE name = ?1",
+                params![name, failures, until, probe, reason],
             )?;
             event(db, now, None, "call", &format!("{name} {outcome} {ms}ms"))
         })
@@ -699,7 +727,7 @@ fn read_reminder(row: &Row<'_>) -> rusqlite::Result<Reminder> {
     Ok(Reminder { id: row.get(0)?, text: row.get(1)?, due_at: row.get(2)?, fired_at: row.get(3)? })
 }
 
-fn check_prompt(prompt: &str) -> Result<()> {
+pub fn check_prompt(prompt: &str) -> Result<()> {
     if prompt.trim().is_empty() {
         return refuse("There is nothing to do in an empty request.");
     }
@@ -850,6 +878,43 @@ mod tests {
         assert!(store.begin_call("claude", 1_000).is_err());
         wait(2);
         assert!(store.begin_call("claude", 1_000).is_ok());
+    }
+
+    #[test]
+    fn an_overlapping_call_cannot_shorten_a_usage_pause() {
+        for late in ["ok", "stopped", "transient"] {
+            let (mut store, _folder) = open();
+            store.set_provider("claude", true, 100).expect("allow");
+            let first = store.begin_call("claude", 1_000).expect("a call");
+            let second = store.begin_call("claude", 1_000).expect("a call");
+            store.end_call(first, "claude", 5, "usage_limit").expect("end");
+            store.end_call(second, "claude", 5, late).expect("end");
+            wait(HOUR - 1);
+            assert!(store.begin_call("claude", 1_000).is_err(), "{late}");
+        }
+    }
+
+    #[test]
+    fn a_crash_or_stop_during_a_probe_allows_another() {
+        let (mut store, folder) = open();
+        store.set_provider("claude", true, 100).expect("allow");
+        let call = store.begin_call("claude", 1_000).expect("a call");
+        store.end_call(call, "claude", 5, "usage_limit").expect("end");
+        wait(HOUR);
+        let probe = store.begin_call("claude", 1_000).expect("a probe");
+        store.end_call(probe, "claude", 5, "stopped").expect("end");
+        store.begin_call("claude", 1_000).expect("another probe");
+        drop(store);
+        let mut store = Store::open(folder.path(), clock).expect("a store");
+        assert!(store.begin_call("claude", 1_000).is_ok());
+    }
+
+    #[test]
+    fn a_common_word_does_not_match_a_memory() {
+        let (mut store, _folder) = open();
+        store.remember("the clinic said my test was positive").expect("saved");
+        assert!(store.recall("what was the capital of France", 5).expect("found").is_empty());
+        assert_eq!(store.recall("which clinic was it?", 5).expect("found").len(), 1);
     }
 
     #[test]

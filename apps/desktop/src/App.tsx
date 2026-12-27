@@ -16,7 +16,7 @@ export function App() {
   const [speaking, setSpeaking] = useState(false);
   const [aloud, setAloud] = useState(() => localStorage.getItem("aloud") === "yes");
   const loads = useRef(0);
-  const lastSpoken = useRef<number | null>(null);
+  const heard = useRef<Set<number> | null>(null);
 
   const load = useCallback(async () => {
     const turn = ++loads.current;
@@ -46,15 +46,18 @@ export function App() {
     };
   }, [load]);
 
-  // Reads each new answer once, and never the ones from before this launch.
+  // Reads each new answer once, in the order they arrive, and never the ones
+  // from before this launch.
   useEffect(() => {
     if (!data) return;
-    const answered = data.tasks.findLast((task) => task.state === "succeeded");
-    const previous = lastSpoken.current;
-    lastSpoken.current = answered?.id ?? 0;
-    if (previous === null || !answered || answered.id <= previous || !aloud) return;
-    if (!speak(answered.answer ?? "", setSpeaking)) {
-      setProblem("This computer has no installed voice to read answers with.");
+    const answered = data.tasks.filter((task) => task.state === "succeeded");
+    const before = heard.current;
+    heard.current = new Set(answered.map((task) => task.id));
+    if (!before || !aloud) return;
+    for (const task of answered.filter(({ id }) => !before.has(id))) {
+      speak(task.answer ?? "", setSpeaking).then((spoke) => {
+        if (!spoke) setProblem("This computer has no installed voice to read answers with.");
+      });
     }
   }, [data, aloud]);
 

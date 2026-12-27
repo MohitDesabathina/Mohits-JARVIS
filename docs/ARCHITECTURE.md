@@ -18,7 +18,7 @@ job and has fewer ways to fail. Split a crate out when it has real contents.
 1. `intent::parse` matches the whole request against fixed patterns. Arithmetic,
    time, memory, reminders, provider choice, apps, folders and volume end here
    with no AI call.
-2. `Engine` saves the request in SQLite before doing anything.
+2. `Engine` saves every question and action in SQLite before starting it.
 3. An action runs through `Desktop::run`. If it needs approval, it is stored
    first, and the approval moves that stored action from `awaiting_approval` to
    `running` exactly once.
@@ -55,7 +55,8 @@ resumes by itself, because that would spend allowance unasked.
 
 ## Service levels
 
-Settings shows these from local data. They are targets, not results.
+These are targets, not results. Settings measures success and AI answer time from
+local data. Tests cover the rest.
 
 | Indicator | Objective |
 | --- | --- |
@@ -64,4 +65,4 @@ Settings shows these from local data. They are targets, not results.
 | Requests with a local answer | Under 300 ms |
 | Stop ends every call | Within 1 second |
 | Actions repeated after a crash | 0 |
-| Calls billed outside a subscription | 0 |
+| Calls made with an API key | 0. Paid extra usage in the account itself is outside JARVIS's view |

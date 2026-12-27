@@ -87,6 +87,10 @@ impl World {
     }
 
     fn with_sign_in(claude: &[Reply], codex: &[Reply], signed_in: bool) -> Self {
+        Self::with_backoff(claude, codex, signed_in, Duration::from_millis(1))
+    }
+
+    fn with_backoff(claude: &[Reply], codex: &[Reply], signed_in: bool, backoff: Duration) -> Self {
         let folder = TempDir::new().expect("a folder");
         let mut store = Store::open(folder.path(), now).expect("a store");
         let prompts = Arc::default();
@@ -100,7 +104,7 @@ impl World {
         }
         let providers = vec![script("claude", claude, signed_in), script("codex", codex, true)];
         let desktop = Box::new(Computer(Arc::clone(&actions)));
-        let engine = Engine::new(store, providers, desktop, Duration::from_millis(1), || {});
+        let engine = Engine::new(store, providers, desktop, backoff, || {});
         Self { engine, prompts, actions, _folder: folder }
     }
 
@@ -225,6 +229,72 @@ fn stop_ends_running_and_queued_work() {
     let tasks = world.engine.store().recent(10).expect("tasks");
     assert_eq!(tasks.iter().filter(|task| task.state == "cancelled").count(), 5);
     assert_eq!(world.calls(), 2, "nothing may start after a stop");
+}
+
+#[test]
+fn a_stop_misses_nothing_however_the_timing_falls() {
+    for round in 0..60 {
+        let world = World::new(&vec![Reply::UntilStopped; 6], &[]);
+        thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| world.engine.submit("why?").expect("accepted"));
+            }
+            scope.spawn(|| {
+                thread::sleep(Duration::from_micros(round * 50));
+                world.engine.stop_all().expect("stop");
+            });
+        });
+        assert!(world.calls() <= 4, "at most two before the stop and two after it");
+        world.engine.stop_all().expect("stop");
+        world.until("idle", || world.engine.snapshot().expect("a snapshot").phase == Phase::Idle);
+        let tasks = world.engine.store().recent(10).expect("tasks");
+        assert!(tasks.iter().all(|task| task.state == "cancelled"), "{tasks:?}");
+    }
+}
+
+#[test]
+fn only_two_questions_run_at_once() {
+    let world = World::new(&vec![Reply::UntilStopped; 8], &[]);
+    thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| world.engine.submit("why?").expect("accepted"));
+        }
+    });
+    world.until("two calls", || world.calls() == 2);
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(world.calls(), 2);
+    world.engine.stop_all().expect("stop");
+}
+
+#[test]
+fn a_stop_between_attempts_prevents_the_next_call() {
+    let replies = [Reply::Fail(Kind::Transient), Reply::Text("too late")];
+    let world = World::with_backoff(&replies, &[], true, Duration::from_secs(30));
+    world.engine.submit("use claude to explain monads").expect("accepted");
+    world.until("the first call", || {
+        let store = world.engine.store();
+        store.providers().expect("providers")[0].calls_today == 1 && world.calls() == 1
+    });
+    world.engine.stop_all().expect("stop");
+    assert_eq!(world.settled().state, "cancelled");
+    assert_eq!(world.calls(), 1);
+}
+
+#[test]
+fn research_sends_only_the_question() {
+    let world = World::new(&[], &[]);
+    world.say("remember that I prefer Java");
+    world.say("research the latest Java release");
+    world.settled();
+    assert!(!world.prompts.lock().expect("prompts")[0].contains("I prefer Java"));
+}
+
+#[test]
+fn a_refused_request_changes_nothing() {
+    let world = World::new(&[], &[]);
+    let long = format!("remind me to {} in 5 minutes", "x".repeat(60_000));
+    assert!(world.engine.submit(&long).is_err());
+    assert!(world.engine.store().reminders().expect("reminders").is_empty());
 }
 
 #[test]

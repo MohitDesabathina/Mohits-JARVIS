@@ -160,18 +160,47 @@ mod tree {
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
         SetInformationJobObject, TerminateJobObject,
     };
-    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+    use windows::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+    };
 
     /// A job object that ends its processes when the last handle closes.
     pub struct Tree(HANDLE);
 
     pub fn prepare(command: &mut Command) {
-        command.creation_flags(CREATE_NO_WINDOW.0);
+        command.creation_flags(CREATE_NO_WINDOW.0 | CREATE_SUSPENDED.0);
+    }
+
+    /// Starts the tool, which `prepare` left suspended.
+    fn resume(process: u32) -> io::Result<()> {
+        let mut entry = THREADENTRY32 {
+            dwSize: u32::try_from(size_of::<THREADENTRY32>()).map_err(io::Error::other)?,
+            ..Default::default()
+        };
+        // SAFETY: `entry` is a live local that states its size, and each handle is
+        // closed once after its last use.
+        unsafe {
+            let threads = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)?;
+            let mut found = Thread32First(threads, &raw mut entry);
+            while found.is_ok() && entry.th32OwnerProcessID != process {
+                found = Thread32Next(threads, &raw mut entry);
+            }
+            let _ = CloseHandle(threads);
+            found?;
+            let thread = OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID)?;
+            let failed = ResumeThread(thread) == u32::MAX;
+            let error = io::Error::last_os_error();
+            let _ = CloseHandle(thread);
+            if failed { Err(error) } else { Ok(()) }
+        }
     }
 
     impl Tree {
@@ -190,6 +219,7 @@ mod tree {
                     size,
                 )?;
                 AssignProcessToJobObject(tree.0, HANDLE(child.as_raw_handle()))?;
+                resume(child.id())?; // Only now, so nothing it starts escapes the job.
                 Ok(tree)
             }
         }
@@ -246,6 +276,9 @@ pub fn run(
     timeout: Duration,
     stop: &dyn Fn() -> bool,
 ) -> Result<Output, Failure> {
+    if stop() {
+        return Err(Failure::Stopped);
+    }
     let folder = ScratchFolder::new().map_err(Failure::Start)?;
     let mut command = Command::new(program);
     command
@@ -349,5 +382,43 @@ mod tests {
         let output = sh("env; ls -A", "", 5_000, &|| false).expect("output").stdout;
         assert!(!output.contains("CARGO"), "{output}");
         assert!(output.contains("PATH="), "{output}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn batch(folder: &Path, script: &str) -> PathBuf {
+        let file = folder.join("tool.cmd");
+        fs::write(&file, format!("@echo off\r\n{script}\r\n")).expect("a script");
+        file
+    }
+
+    #[test]
+    fn a_batch_tool_gets_empty_arguments_and_input() {
+        let folder = tempfile::TempDir::new().expect("a folder");
+        let tool = batch(folder.path(), "echo [%~1][%~2][%~3]\r\nfindstr x");
+        let limit = Duration::from_secs(20);
+        let output = run(&tool, &["--tools", "", "--next"], "xyz\r\n", limit, &|| false);
+        let text = output.expect("output").stdout;
+        assert!(text.contains("[--tools][][--next]") && text.contains("xyz"), "{text}");
+    }
+
+    #[test]
+    fn a_timeout_ends_everything_the_tool_started() {
+        let folder = tempfile::TempDir::new().expect("a folder");
+        let marker = folder.path().join("alive.txt");
+        let child = folder.path().join("child.cmd");
+        let script =
+            format!("@ping -n 4 127.0.0.1 >nul\r\n@echo alive > \"{}\"\r\n", marker.display());
+        fs::write(&child, script).expect("a script");
+        let script =
+            format!("start /b cmd /c \"{}\"\r\nping -n 20 127.0.0.1 >nul", child.display());
+        let tool = batch(folder.path(), &script);
+        let result = run(&tool, &[], "", Duration::from_secs(1), &|| false);
+        assert!(matches!(result, Err(Failure::TimedOut)), "{result:?}");
+        thread::sleep(Duration::from_secs(4));
+        assert!(!marker.exists());
     }
 }

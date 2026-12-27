@@ -43,16 +43,27 @@ pub fn pick(wanted: &str, names: &[String]) -> Match {
     }
 }
 
-/// Whether a window belongs to the app asked for. Titles put the app last, as in
-/// "notes.txt - Notepad", so a document that only mentions the app is not a match.
+/// Whether a window belongs to the app asked for, by its program or its title.
+///
+/// Titles put the app last, as in "notes.txt - Notepad". A title without that form
+/// counts only if it is exactly the name, or for a Store app, whose program is
+/// always the same frame host. So a document that mentions an app is not a match.
 pub fn owns_window(wanted: &str, title: &str, program: &str) -> bool {
     let wanted = words(wanted);
     if wanted.is_empty() {
         return false;
     }
+    if words(program).concat() == wanted.concat() || words(title) == wanted {
+        return true;
+    }
     let title = title.replace(['–', '—'], "-");
-    let app = words(title.rsplit(" - ").next().unwrap_or(&title));
-    words(program).concat() == wanted.concat() || wanted.iter().all(|word| app.contains(word))
+    let app = match title.rsplit_once(" - ") {
+        Some((_, app)) => app,
+        None if program.eq_ignore_ascii_case("ApplicationFrameHost") => &title,
+        None => return false,
+    };
+    let app = words(app);
+    wanted.iter().all(|word| app.contains(word))
 }
 
 #[cfg(test)]
@@ -95,6 +106,8 @@ mod tests {
         assert!(owns_window("google chrome", "News – Google Chrome", "chrome"));
         assert!(owns_window("chrome", "News - Google Chrome", "chrome"));
         assert!(!owns_window("notepad", "Notepad tips - Google Chrome", "chrome"));
+        assert!(!owns_window("chrome", "Chrome rollout checklist", "slack"));
+        assert!(owns_window("calculator", "Calculator", "ApplicationFrameHost"));
         assert!(!owns_window("", "Anything", "any"));
     }
 

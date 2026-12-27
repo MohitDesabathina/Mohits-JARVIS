@@ -24,8 +24,8 @@ use windows::Win32::UI::Shell::{
     SIGDN_PARENTRELATIVEPARSING, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    PostMessageW, SW_SHOWNORMAL, WM_CLOSE,
+    EnumWindows, GW_OWNER, GetShellWindow, GetWindow, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindowVisible, PostMessageW, SW_SHOWNORMAL, WM_CLOSE,
 };
 use windows::core::{BOOL, GUID, HSTRING, PCWSTR, PWSTR, w};
 
@@ -204,7 +204,10 @@ fn describe(handle: HWND) -> Option<Window> {
     // SAFETY: every pointer is a live local with its true size. A window that
     // has closed since makes these calls fail, not misbehave.
     unsafe {
-        if !IsWindowVisible(handle).as_bool() || GetWindow(handle, GW_OWNER).is_ok() {
+        if !IsWindowVisible(handle).as_bool()
+            || GetWindow(handle, GW_OWNER).is_ok()
+            || handle == GetShellWindow()
+        {
             return None;
         }
         let size = size_of::<u32>() as u32;
@@ -251,15 +254,23 @@ fn close(name: &str) -> Done {
     if open.is_empty() {
         return Err(format!("I can't see an open window for \"{name}\"."));
     }
-    for window in &open {
-        // SAFETY: posting takes no pointers. A handle that is gone returns an error.
-        unsafe { PostMessageW(Some(window.handle), WM_CLOSE, WPARAM(0), LPARAM(0)) }
-            .map_err(told)?;
-    }
+    // Ask every window, even if one refuses. A window that is already gone, or
+    // belongs to a program running as administrator, returns an error.
+    let ask = |window: &&Window| {
+        // SAFETY: posting takes no pointers, and a stale handle is an error.
+        unsafe { PostMessageW(Some(window.handle), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_err()
+    };
+    let refused = open.iter().filter(ask).count();
     if wait_until(CLOSE_WAIT, || windows_of(name).is_empty()) {
         return Ok(format!("{name} is closed."));
     }
-    Ok(format!("I asked {name} to close, but a window is still open. It may want you to save."))
+    let left = windows_of(name).len();
+    let why = if refused > 0 {
+        "Windows doesn't let me close a program that runs as administrator."
+    } else {
+        "It may want you to save."
+    };
+    Ok(format!("I asked {name} to close, but {left} of its windows are still open. {why}"))
 }
 
 fn volume(change: Volume) -> Done {

@@ -87,7 +87,8 @@ function ProviderCard({
         <strong>{title}</strong>
       </label>
       <p className="quiet">
-        When on, your questions, matching memories and recent messages go to {company}.
+        When on, your questions go to {company}, with recent messages and any memories that match.
+        Research sends only the question.
       </p>
       <dl>
         <dt>Sign-in</dt>
@@ -115,7 +116,10 @@ function ProviderCard({
         <dt>Allowance left</dt>
         <dd>Unknown. The tool doesn't report it.</dd>
         <dt>Extra API spending</dt>
-        <dd>$0. JARVIS refuses a sign-in that isn't a subscription.</dd>
+        <dd>
+          None through JARVIS: it never uses an API key. If you turned on paid extra usage in your{" "}
+          {company} account, turn it off there, because JARVIS can't see it.
+        </dd>
         {provider.paused_until && (
           <>
             <dt>Paused</dt>

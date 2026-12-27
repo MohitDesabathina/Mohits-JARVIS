@@ -12,16 +12,27 @@ export function spoken(markdown: string): string {
     .slice(0, 1500);
 }
 
-/** Only local voices, so an answer is never sent to an online speech service. */
-function localVoice(): SpeechSynthesisVoice | undefined {
-  const voices = speechSynthesis.getVoices().filter((voice) => voice.localService);
-  return voices.find((voice) => voice.lang.startsWith("en")) ?? voices[0];
+/** Voices can load a moment after the app does. */
+async function installedVoices(): Promise<SpeechSynthesisVoice[]> {
+  if (speechSynthesis.getVoices().length === 0) {
+    await new Promise<void>((resolve) => {
+      speechSynthesis.addEventListener("voiceschanged", () => resolve(), { once: true });
+      setTimeout(resolve, 2000);
+    });
+  }
+  // Only local voices, so an answer is never sent to an online speech service.
+  return speechSynthesis.getVoices().filter((voice) => voice.localService);
 }
 
-export function speak(text: string, onChange: (speaking: boolean) => void): boolean {
-  const voice = localVoice();
+let turn = 0;
+
+/** Says `text` after anything already being said. False if there is no voice. */
+export async function speak(text: string, onChange: (on: boolean) => void): Promise<boolean> {
+  const mine = turn;
+  const voices = await installedVoices();
+  const voice = voices.find((each) => each.lang.startsWith("en")) ?? voices[0];
   if (!voice) return false;
-  speechSynthesis.cancel();
+  if (mine !== turn) return true; // Silenced while the voices loaded.
   const speech = new SpeechSynthesisUtterance(spoken(text));
   speech.voice = voice;
   speech.onstart = () => onChange(true);
@@ -30,4 +41,7 @@ export function speak(text: string, onChange: (speaking: boolean) => void): bool
   return true;
 }
 
-export const hush = () => speechSynthesis.cancel();
+export function hush() {
+  turn += 1;
+  speechSynthesis.cancel();
+}

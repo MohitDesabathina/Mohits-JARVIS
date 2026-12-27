@@ -21,7 +21,10 @@ use tauri_plugin_notification::NotificationExt as _;
 const STOP_SHORTCUT: &str = "Ctrl+Alt+Backspace";
 const REMINDER_CHECK: Duration = Duration::from_secs(5);
 
-type Shared<'a> = State<'a, Arc<Engine>>;
+/// The engine, or why it could not start. The window shows the reason, because a
+/// release build has no console to print it to.
+type Startup = Result<Arc<Engine>, String>;
+type Shared<'a> = State<'a, Startup>;
 type Reply<T> = Result<T, String>;
 
 fn told(error: impl std::fmt::Display) -> String {
@@ -39,7 +42,7 @@ async fn away<T: Send + 'static>(
     engine: Shared<'_>,
     work: impl FnOnce(&Arc<Engine>) -> jarvis_core::store::Result<T> + Send + 'static,
 ) -> Reply<T> {
-    let engine = Arc::clone(&engine);
+    let engine = engine.as_ref().map_err(Clone::clone).map(Arc::clone)?;
     async_runtime::spawn_blocking(move || work(&engine)).await.map_err(told)?.map_err(told)
 }
 
@@ -172,11 +175,11 @@ fn watch_reminders(app: AppHandle, engine: Arc<Engine>) {
     });
 }
 
-fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    let folder = app.path().app_local_data_dir()?;
-    let store = Store::open(&folder, now_ms)?;
-    let handle = app.handle().clone();
-    let engine = Engine::new(
+fn start_engine(app: &AppHandle) -> Startup {
+    let folder = app.path().app_local_data_dir().map_err(told)?;
+    let store = Store::open(&folder, now_ms).map_err(told)?;
+    let handle = app.clone();
+    Ok(Engine::new(
         store,
         vec![Box::new(Claude), Box::new(Codex)],
         Box::new(ThisComputer),
@@ -184,8 +187,13 @@ fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         move || {
             let _ = handle.emit("changed", ()); // Fails only while the app is closing.
         },
-    );
-    app.manage(Arc::clone(&engine));
+    ))
+}
+
+fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let engine = start_engine(app.handle());
+    app.manage(engine.clone());
+    let Ok(engine) = engine else { return Ok(()) };
     watch_reminders(app.handle().clone(), Arc::clone(&engine));
 
     let stopper = Arc::clone(&engine);
@@ -235,7 +243,11 @@ fn main() {
         .setup(set_up)
         .on_window_event(|window, event| {
             // Closing the window keeps reminders running; the tray menu quits.
-            if let WindowEvent::CloseRequested { api, .. } = event {
+            // Without an engine there is no tray, so closing really closes.
+            let started = window.try_state::<Startup>().is_some_and(|engine| engine.is_ok());
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && started
+            {
                 api.prevent_close();
                 let _ = window.hide();
             }
