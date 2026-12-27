@@ -33,7 +33,7 @@ States: DONE (tested here), BUILT (written, not verified on the platform), NEXT,
   1.2% in a serif font with bold headings. It says so each time. Colours, bold and
   compressed pictures aren't corrected.
 - From a picture, a lone line is missed if the same line comes a whole turn of the wheel
-  later with only blank lines between. Long blank stretches can end reading with an error.
+  later with only blank lines between, or if it is only one narrow letter such as "l". Long blank stretches can end reading with an error.
 - A model download can't be stopped, only refused before it starts.
 - Outside Windows, the speech library that the build fetches isn't checked by us.
 

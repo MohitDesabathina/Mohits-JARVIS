@@ -371,6 +371,9 @@ const BLANK_PAGES: usize = 50;
 const LATE: usize = 3;
 /// How often a turn is tried again in small steps.
 const AGAIN: usize = 8;
+/// How often in a row an empty page may leave it to a guess how far the text moved. More
+/// than that is something that blinks.
+const GUESSES: usize = 10;
 
 struct Reader<'a, V> {
     view: &'a mut V,
@@ -484,6 +487,7 @@ pub fn read(
         let rows = Area { top: first.max(area.top), bottom: to, ..area };
         Strip { picture: now.crop(rows), left: area.left, down: down + rows.top }
     };
+    let mut guesses = 0;
     for _ in 0..PAGES {
         let cut = if end_of_ink(&now, area) == 0 {
             area.top + by // So that all of the next view is new.
@@ -529,13 +533,15 @@ pub fn read(
                 continue; // It answered late, and has moved.
             };
             let most = area.bottom - area.top - 1;
-            let mut found = if end_of_ink(&now, area) == 0 {
+            let mut guessed = end_of_ink(&now, area) == 0;
+            let mut found = if guessed {
                 Some((area, expected.min(most)))
             } else {
                 scrolled(&now, &next, Some(area), Some(expected))
             };
             while found.is_none() && turned > 1 {
                 if end_of_ink(&next, area) == 0 {
+                    guessed = true;
                     found = Some((area, expected.max(end_of_ink(&now, area)).min(most)));
                     break;
                 }
@@ -550,6 +556,10 @@ pub fn read(
             }
             let (wider, by) = found.ok_or("I lost my place in that window.")?;
             if by > 0 {
+                guesses = if guessed { guesses + 1 } else { 0 };
+                if guesses > GUESSES {
+                    return Err("I lost my place in that window.".into());
+                }
                 area = wider;
                 // Only a whole turn that didn't meet the end tells how far a step goes.
                 if turned > 2 && by <= step {
@@ -753,6 +763,8 @@ mod tests {
         step_by_step: bool,
         /// Where in view something turns by itself.
         spinner: Option<usize>,
+        /// Something that comes and goes, by its width.
+        blinking: Option<usize>,
     }
 
     impl Fake {
@@ -771,6 +783,7 @@ mod tests {
                 lazy: false,
                 step_by_step: false,
                 spinner: None,
+                blinking: None,
             }
         }
         fn of(lines: &[Vec<bool>]) -> Self {
@@ -808,6 +821,11 @@ mod tests {
                     let dark = (i + turn * 7).is_multiple_of(3);
                     pixels[(top + i / 20) * width + 340 + i % 20] = if dark { 20 } else { 250 };
                 }
+            }
+            if let Some(wide) =
+                self.blinking.filter(|_| (self.time.as_millis() / 530).is_multiple_of(2))
+            {
+                (0..16).for_each(|y| pixels[(174 + y) * width + 8..][..wide].fill(20));
             }
             Ok(Picture { width, height: 64 + self.seen, pixels })
         }
@@ -1056,6 +1074,22 @@ mod tests {
             read_whole += usize::from(end.is_ok());
         }
         assert!(read_whole > 22, "{read_whole}");
+    }
+
+    #[test]
+    fn something_that_blinks_on_an_empty_page_is_not_followed() {
+        for wide in [2, 8, 24] {
+            let mut lines = text(3, 40);
+            lines.extend(vec![vec![]; 25]);
+            let mut fake = Fake::of(&lines);
+            fake.blinking = Some(wide);
+            let mut strips = 0;
+            let _ = read(&mut fake, |_| {
+                strips += 1;
+                if strips < 40 { Ok(()) } else { Err("endless".into()) }
+            });
+            assert!(strips < 40 && fake.time < Duration::from_secs(60), "{wide}: {strips}");
+        }
     }
 
     #[test]
