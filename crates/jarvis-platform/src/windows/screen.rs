@@ -5,7 +5,8 @@
 //! computer. A window that keeps its picture from other programs is left alone.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,15 +35,17 @@ use windows::core::h;
 
 use super::fonts::Sheet;
 use super::told;
-use crate::letters::{Letters, Page as Learned};
+use crate::letters::Letters;
 use crate::picture::{self, End, Picture, Strip, View, Word, Writer};
 use crate::retype::{Page, Typist};
 
 /// Longer than recognising one page can take.
 const READING: Duration = Duration::from_secs(30);
 const READERS: usize = 3;
-/// Pages that wait to be read or typed. More would only fill the memory.
-const WAITING: usize = 12;
+/// A browser may go to another page while it is read.
+const ASK_AGAIN: Duration = Duration::from_secs(1);
+/// Pages that wait to be read, corrected or typed. More would only fill the memory.
+const WAITING: usize = LEARNING + 14;
 /// Pages that were read and are typed only after more were, because later pages can
 /// correct what earlier ones taught about a letter.
 const LEARNING: usize = 12;
@@ -52,6 +55,18 @@ const WHEEL_STEP: i32 = 120;
 
 const COVERED: &str = "Something covers the window that I was reading.";
 const HIDDEN: &str = "That window keeps its picture from other programs, so I can't read it.";
+
+const ASSISTANT: &str =
+    "I can't tell that this window doesn't show ChatGPT or Claude, which I don't read.";
+const STOPPED: &str = "You stopped this.";
+
+/// Refuses a window that keeps its picture from other programs.
+fn check_open(window: HWND) -> Result<(), String> {
+    let mut hidden = WDA_NONE.0;
+    // SAFETY: the pointer is a live local.
+    unsafe { GetWindowDisplayAffinity(window, &raw mut hidden) }.map_err(told)?;
+    if hidden == WDA_NONE.0 { Ok(()) } else { Err(HIDDEN.into()) }
+}
 
 /// Takes pictures of one window, which must keep its size.
 struct Camera {
@@ -68,16 +83,10 @@ struct Camera {
 
 impl Camera {
     fn new(window: HWND) -> Result<Self, String> {
+        check_open(window)?;
         let mut place = RECT::default();
-        let mut hidden = WDA_NONE.0;
-        // SAFETY: the pointers are live locals.
-        unsafe {
-            GetWindowDisplayAffinity(window, &raw mut hidden).map_err(told)?;
-            GetWindowRect(window, &raw mut place).map_err(told)?;
-        }
-        if hidden != WDA_NONE.0 {
-            return Err(HIDDEN.into());
-        }
+        // SAFETY: the pointer is a live local.
+        unsafe { GetWindowRect(window, &raw mut place) }.map_err(told)?;
         let (width, height) = (place.right - place.left, place.bottom - place.top);
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -146,6 +155,7 @@ impl Camera {
         if !taken {
             return Err("Windows couldn't take a picture of the window.".into());
         }
+        check_open(self.window)?; // Or this may show what is behind it.
         let (width, height) = (self.width as usize, self.height as usize);
         // SAFETY: the bitmap has four bytes for each pixel, lives as long as `self`, and
         // `GdiFlush` finishes what is still being drawn.
@@ -228,7 +238,7 @@ impl Wheel {
         unsafe {
             GetCursorPos(&raw mut now).map_err(told)?;
             if super::panes::is_an_assistant(self.window) {
-                return Err("That window now shows ChatGPT or Claude, which I don't read.".into());
+                return Err(ASSISTANT.into());
             }
             if (now.x - self.at.x).abs() > 3 || (now.y - self.at.y).abs() > 3 {
                 return Err("You moved the mouse, so I stopped.".into());
@@ -252,14 +262,26 @@ impl Drop for Wheel {
 }
 
 /// The window as [`picture::read`] uses it.
-struct Watched {
+struct Watched<'a> {
     camera: Camera,
     wheel: Wheel,
     started: Instant,
+    stop: &'a AtomicBool,
+    /// When a browser was last asked which page it shows.
+    asked: Option<Instant>,
 }
 
-impl View for Watched {
+impl View for Watched<'_> {
     fn look(&mut self) -> Result<Picture, String> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(STOPPED.into());
+        }
+        if self.asked.is_some_and(|asked| asked.elapsed() > ASK_AGAIN) {
+            if super::document::may_show_assistant(self.camera.window) {
+                return Err(ASSISTANT.into());
+            }
+            self.asked = Some(Instant::now());
+        }
         self.camera.shoot()
     }
     fn turn(&mut self, steps: i32) -> Result<(), String> {
@@ -276,7 +298,7 @@ impl View for Watched {
     }
 }
 
-type Read = Result<Vec<Word>, String>;
+type Read<T = Vec<Word>> = Result<T, String>;
 
 fn recognise(engine: &OcrEngine, strip: &Strip) -> windows::core::Result<Vec<Word>> {
     let large = strip.picture.enlarged(LARGER, BORDER);
@@ -300,6 +322,7 @@ fn recognise(engine: &OcrEngine, strip: &Strip) -> windows::core::Result<Vec<Wor
                 right: real(place.X + place.Width) + along,
                 top: real(place.Y) + down,
                 bottom: real(place.Y + place.Height) + down,
+                space: None,
             });
         }
     }
@@ -335,47 +358,90 @@ fn read_strips(strips: &Mutex<Receiver<(Strip, SyncSender<Read>)>>) {
     unsafe { CoUninitialize() };
 }
 
+/// Corrects what was read, page by page and in order, and sends one text for each.
+fn correct_strips(strips: &Receiver<(Strip, Receiver<Read>)>, texts: &SyncSender<Read<String>>) {
+    let mut letters = match Sheet::new() {
+        Ok(sheet) => Letters::new(sheet),
+        Err(why) => {
+            let _ = texts.send(Err(why));
+            return;
+        }
+    };
+    let mut writer = Writer::default();
+    let mut learned = VecDeque::new();
+    // Sending fails once nobody waits any more, as after a stop.
+    while let Ok((strip, read)) = strips.recv() {
+        let stopped = |_| Err("Windows' text recognition stopped answering.".into());
+        match read.recv_timeout(READING).unwrap_or_else(stopped) {
+            Ok(words) => learned.push_back(letters.learn(&strip, words)),
+            Err(why) => {
+                let _ = texts.send(Err(why));
+                return;
+            }
+        }
+        if learned.len() > LEARNING {
+            let text = learned.pop_front().map(|page| writer.write(letters.correct(page)));
+            if texts.send(Ok(text.unwrap_or_default())).is_err() {
+                return;
+            }
+        }
+    }
+    for page in learned {
+        if texts.send(Ok(writer.write(letters.correct(page)))).is_err() {
+            return;
+        }
+    }
+}
+
 /// Types strips in their order while others are still being read.
 struct Desk<'a, P> {
-    strips: SyncSender<(Strip, SyncSender<Read>)>,
-    waiting: VecDeque<(Strip, Receiver<Read>)>,
-    learned: VecDeque<Learned>,
-    letters: Letters<Sheet>,
-    writer: Writer,
+    readers: SyncSender<(Strip, SyncSender<Read>)>,
+    /// `None` once there are no more.
+    corrector: Option<SyncSender<(Strip, Receiver<Read>)>>,
+    texts: Receiver<Read<String>>,
+    /// How many texts are still to come.
+    coming: usize,
     typist: Typist<'a, P>,
 }
 
 impl<P: Page> Desk<'_, P> {
     fn take(&mut self, strip: Strip) -> Result<(), String> {
         let (answer, read) = sync_channel(1);
-        let nobody = |_| "Windows' text recognition didn't start.".to_string();
-        if self.typist.stopped() {
-            return Err("You stopped this.".into());
+        self.type_until(WAITING - 1)?;
+        let handed = self.readers.send((strip.clone(), answer)).is_ok()
+            && self.corrector.as_ref().is_some_and(|next| next.send((strip, read)).is_ok());
+        if !handed {
+            // The corrector may have said why it stopped.
+            self.type_until(0)?;
+            return Err("Windows' text recognition didn't start.".into());
         }
-        self.strips.send((strip.clone(), answer)).map_err(nobody)?;
-        self.waiting.push_back((strip, read));
-        self.type_until(WAITING, LEARNING)
+        self.coming += 1;
+        Ok(())
     }
 
-    fn type_until(&mut self, waiting: usize, learned: usize) -> Result<(), String> {
-        while self.waiting.len() > waiting {
-            let Some((strip, read)) = self.waiting.pop_front() else { break };
-            let words = read
-                .recv_timeout(READING)
-                .map_err(|_| "Windows' text recognition stopped answering.")??;
-            dump(&strip, &words);
-            self.learned.push_back(self.letters.learn(&strip, words));
-            self.type_learned(learned)?;
-        }
-        self.type_learned(learned)
+    fn finish(&mut self) -> Result<(), String> {
+        self.corrector = None;
+        self.type_until(0)
     }
 
-    fn type_learned(&mut self, left: usize) -> Result<(), String> {
-        while self.learned.len() > left {
-            let Some(page) = self.learned.pop_front() else { break };
-            let (words, space) = self.letters.correct(page);
-            let text: Vec<u16> = self.writer.write(words, space).encode_utf16().collect();
-            self.typist.add(&text)?;
+    /// Types what is ready, and waits until no more than this are still to come.
+    fn type_until(&mut self, coming: usize) -> Result<(), String> {
+        let mut since = Instant::now();
+        while self.coming > 0 {
+            if self.typist.stopped() {
+                return Err(STOPPED.into());
+            }
+            let wait = if self.coming > coming { 100 } else { 0 };
+            match self.texts.recv_timeout(Duration::from_millis(wait)) {
+                Ok(text) => {
+                    self.typist.add(&text?.encode_utf16().collect::<Vec<_>>())?;
+                    self.coming -= 1;
+                    since = Instant::now();
+                }
+                Err(RecvTimeoutError::Timeout) if wait == 0 => break,
+                Err(RecvTimeoutError::Timeout) if since.elapsed() < READING * 2 => {}
+                Err(_) => return Err("Windows' text recognition stopped answering.".into()),
+            }
         }
         Ok(())
     }
@@ -385,8 +451,11 @@ pub fn type_what_shows<P: Page>(
     window: HWND,
     typist: Typist<'_, P>,
     from: Side,
+    is_browser: bool,
+    stop: &AtomicBool,
 ) -> Result<String, String> {
-    let (strips, queue) = sync_channel(READERS);
+    // Room for all that may wait, so that handing one over never blocks.
+    let (readers, queue) = sync_channel(WAITING);
     let queue = Arc::new(Mutex::new(queue));
     for number in 0..READERS {
         let queue = Arc::clone(&queue);
@@ -394,27 +463,27 @@ pub fn type_what_shows<P: Page>(
         reader.spawn(move || read_strips(&queue)).map_err(|error| error.to_string())?;
     }
     drop(queue); // So that sending fails if every reader is gone.
-    let mut desk = Desk {
-        strips,
-        waiting: VecDeque::new(),
-        learned: VecDeque::new(),
-        letters: Letters::new(Sheet::new()?),
-        writer: Writer::default(),
-        typist,
-    };
-    let read = scroll_through(window, &mut desk);
+    let (corrector, strips) = sync_channel(WAITING);
+    let (texts, ready) = sync_channel(WAITING);
+    let correct = thread::Builder::new().name("corrector".into());
+    correct.spawn(move || correct_strips(&strips, &texts)).map_err(|error| error.to_string())?;
+    let mut desk = Desk { readers, corrector: Some(corrector), texts: ready, coming: 0, typist };
+    let read = scroll_through(window, &mut desk, is_browser, stop);
     // What was seen before the scrolling ended early is typed. After trouble with typing
     // or recognising, no more is, because that would leave a hole.
     let end = match read {
-        Ok(end) => desk.type_until(0, 0).map(|()| end),
+        Ok(end) => desk.finish().map(|()| end),
         Err(Trouble::Desk(why)) => Err(why),
         Err(Trouble::Window(why)) => {
-            Err(desk.type_until(0, 0).err().map_or(why.clone(), |other| format!("{why} {other}")))
+            Err(desk.finish().err().map_or(why.clone(), |other| format!("{why} {other}")))
         }
     };
     let (source, target) = (from.name(), from.other().name());
     let end = end.map_err(|why| {
         let so_far = desk.typist.so_far();
+        if why.contains(&so_far) {
+            return why; // The typist says so itself.
+        }
         format!("{why} I had typed {so_far} into the {target} window.")
     })?;
     let count = desk.typist.finish()?;
@@ -433,39 +502,22 @@ enum Trouble {
     Desk(String),
 }
 
-fn scroll_through<P: Page>(window: HWND, desk: &mut Desk<'_, P>) -> Result<End, Trouble> {
+fn scroll_through<P: Page>(
+    window: HWND,
+    desk: &mut Desk<'_, P>,
+    is_browser: bool,
+    stop: &AtomicBool,
+) -> Result<End, Trouble> {
     let wheel = Wheel::over(window).map_err(Trouble::Window)?;
     let camera = Camera::new(window).map_err(Trouble::Window)?;
-    let mut view = Watched { camera, wheel, started: Instant::now() };
+    let mut view = Watched {
+        camera,
+        wheel,
+        started: Instant::now(),
+        stop,
+        asked: is_browser.then(Instant::now),
+    };
     let mut in_desk = false;
     let end = picture::read(&mut view, |strip| desk.take(strip).inspect_err(|_| in_desk = true));
     end.map_err(|why| if in_desk { Trouble::Desk(why) } else { Trouble::Window(why) })
-}
-
-fn dump(strip: &Strip, words: &[Word]) {
-    use std::io::Write;
-    let Ok(folder) = std::env::var("JARVIS_DUMP") else { return };
-    let run = format!("{folder}/{}", std::env::var("JARVIS_RUN").unwrap_or_default());
-    std::fs::create_dir_all(&run).expect("d");
-    let name = format!("{run}/{:07}", strip.down);
-    let p = &strip.picture;
-    let mut out = format!("P5\n# {}\n{} {}\n255\n", strip.left, p.width, p.height).into_bytes();
-    out.extend(&p.pixels);
-    std::fs::write(format!("{name}.pgm"), out).expect("w");
-    let tsv: String = words.iter().map(|w| format!("{}\t{}\t{}\t{}\t{}\n", w.left, w.top, w.right, w.bottom, w.text)).collect();
-    std::fs::write(format!("{name}.2.tsv"), tsv).expect("w");
-    let all = format!("{folder}/fonts.bin");
-    if std::path::Path::new(&all).exists() { return }
-    use crate::letters::Fonts;
-    let sheet = Sheet::new().expect("s");
-    let mut out = std::io::BufWriter::new(std::fs::File::create(all).expect("f"));
-    for font in sheet.names() {
-        for l in " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~–—‘’“”•…€£°©®×éèáàíóúñüöäç".chars() {
-            for size in 12..=20 { for q in 0..2 {
-                let Some(d) = sheet.draw(font, size, q, l) else { continue };
-                writeln!(out, "{font}\t{size}\t{q}\t{l}\t{}\t{}\t{}\t{}\t{}", sheet.width(font, l).unwrap_or(0.0), d.picture.width, d.picture.height, d.origin, d.baseline).expect("w");
-                out.write_all(&d.picture.pixels).expect("w");
-            } }
-        }
-    }
 }

@@ -105,6 +105,16 @@ impl Sheet {
         }
     }
 
+    fn measure(&self, font: &str, size: i32, letter: char) -> Option<i32> {
+        let text: Vec<u16> = letter.to_string().encode_utf16().collect();
+        let mut found = SIZE::default();
+        // SAFETY: the pointers are live locals.
+        let measured = self.with(font, size, CLEARTYPE_QUALITY, || unsafe {
+            GetTextExtentPoint32W(self.memory, &text, &raw mut found)
+        });
+        measured.as_bool().then_some(found.cx)
+    }
+
     /// Windows quietly takes another font for one that it doesn't have.
     fn has(&self, name: &str) -> bool {
         let mut found = [0; 64];
@@ -123,13 +133,11 @@ impl Fonts for Sheet {
     }
 
     fn width(&self, font: &str, letter: char) -> Option<f32> {
-        let text: Vec<u16> = letter.to_string().encode_utf16().collect();
-        let mut size = SIZE::default();
-        // SAFETY: the pointers are live locals.
-        let measured = self.with(font, LARGE, CLEARTYPE_QUALITY, || unsafe {
-            GetTextExtentPoint32W(self.memory, &text, &raw mut size)
-        });
-        measured.as_bool().then_some(size.cx as f32 / LARGE as f32)
+        self.measure(font, LARGE, letter).map(|width| width as f32 / LARGE as f32)
+    }
+
+    fn step(&self, font: &str, size: usize, letter: char) -> Option<usize> {
+        usize::try_from(self.measure(font, size as i32, letter)?).ok()
     }
 
     fn draw(&self, font: &str, size: usize, smoothing: usize, letter: char) -> Option<Drawn> {

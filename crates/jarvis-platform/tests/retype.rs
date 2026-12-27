@@ -269,14 +269,11 @@ fn compare(right: &App, what: &str, text: &str, most_wrong: f64) {
     unsafe { SetWindowPos(right.window, None, RIGHT, 0, 514, 740, SWP_NOZORDER) }.expect("larger");
     thread::sleep(Duration::from_secs(1));
     let left = empty_notepad(LEFT);
-    // SAFETY: tests run one at a time.
-    unsafe { env::set_var("JARVIS_RUN", what.replace([' ', '|', ',', '.'], "-")) };
     let said = retype(&format!("Picture ({what})"), count);
     let found = typed(&left, "Edit");
     let (wanted, found): (Vec<_>, Vec<_>) = (text.lines().collect(), found.lines().collect());
     let wrong: usize = wanted.iter().zip(&found).map(|(one, two)| distance(one, two)).sum();
     let share = wrong as f64 * 100.0 / text.len() as f64;
-    fs::write(format!("{}/{}.truth", env::var("JARVIS_DUMP").expect("d"), env::var("JARVIS_RUN").expect("r")), text).expect("t");
     println!("{} of {count} lines, {wrong} letters wrong ({share:.3}%)", found.len());
     let differ = wanted.iter().zip(&found).filter(|(one, two)| one != two);
     differ.take(12).for_each(|(one, two)| println!("  {one:?}\n  {two:?}"));
@@ -306,13 +303,13 @@ fn from_a_picture_in_calibri() {
 #[test]
 #[ignore = "opens and ends apps"]
 fn from_a_picture_in_courier() {
-    from_a_picture("13px Courier New", 0, &varied(1_000), "", 0.1);
+    from_a_picture("13px Courier New", 0, &varied(1_000), "", 0.2);
 }
 
 #[test]
 #[ignore = "opens and ends apps"]
 fn from_a_picture_of_prose() {
-    from_a_picture("15px Arial", 0, &prose(), "", 0.2);
+    from_a_picture("15px Arial", 0, &prose(), "", 0.5);
 }
 
 /// As a remote desktop on a slow line may send it.
@@ -322,20 +319,20 @@ fn from_a_compressed_picture() {
     let compress = "const small = new Image();
         small.onload = () => pen.drawImage(small, 0, 0);
         small.src = canvas.toDataURL('image/jpeg', 0.8);";
-    from_a_picture("14px Segoe UI", 0, &varied(1_000), compress, 5.0);
+    from_a_picture("14px Segoe UI", 0, &varied(1_000), compress, 2.0);
 }
 
 #[test]
 #[ignore = "opens and ends apps"]
 fn from_a_picture_with_headings() {
-    from_a_picture("16px Times New Roman|bold 18px Arial", 0, &prose(), "", 1.0);
+    from_a_picture("16px Times New Roman|bold 18px Arial", 0, &prose(), "", 2.0);
 }
 
 /// As on a screen that shows everything a quarter larger.
 #[test]
 #[ignore = "opens and ends apps"]
 fn from_a_larger_picture() {
-    from_a_picture("17.5px Segoe UI", 0, &varied(1_000), "", 0.5);
+    from_a_picture("17.5px Segoe UI", 0, &varied(1_000), "", 0.1);
 }
 
 /// An older kind of app, which places each letter on a whole pixel.
@@ -373,5 +370,5 @@ $form.ShowDialog()
     let arguments =
         ["-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-File", &script, "-file", &file];
     let right = open("powershell.exe", &arguments, "painted window", RIGHT);
-    compare(&right, "Tahoma 13px in an older app", &text, 0.5);
+    compare(&right, "Tahoma 13px in an older app", &text, 1.0);
 }

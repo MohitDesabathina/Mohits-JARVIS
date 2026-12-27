@@ -267,14 +267,25 @@ fn moved_up(
     equal.min_by_key(|by| expected.map_or(*by, |expected| by.abs_diff(expected)))
 }
 
-/// The emptiest row near the middle of the area from `first` on, so that a cut there
-/// goes through no letter.
+/// A row near the middle of the area from `first` on, so that a cut there goes through
+/// no letter: in the middle of a wide gap, not between the strokes of an equals sign.
 fn gap_after(picture: &Picture, area: Area, first: usize) -> usize {
     let rows = rows(picture, area);
+    let inks: Vec<usize> = (first..area.bottom).map(|y| ink(&rows[y - area.top])).collect();
+    let least = inks.iter().min().copied().unwrap_or(0);
+    let mut gaps: Vec<(usize, usize)> = Vec::new();
+    for (y, _) in inks.iter().enumerate().filter(|(_, ink)| **ink == least) {
+        match gaps.last_mut() {
+            Some(gap) if gap.1 == y => gap.1 = y + 1,
+            _ => gaps.push((y, y + 1)),
+        }
+    }
+    // An empty half of a page is one gap, and the others in it are no worse for that.
+    let widest = gaps.iter().map(|(from, to)| to - from).max().unwrap_or(0).min(12);
+    let center = |(from, to): (usize, usize)| first + usize::midpoint(from, to);
     let middle = usize::midpoint(first, area.bottom);
-    (first..area.bottom)
-        .min_by_key(|y| (ink(&rows[y - area.top]), y.abs_diff(middle)))
-        .unwrap_or(first)
+    let wide = gaps.into_iter().filter(|(from, to)| (to - from) * 2 >= widest).map(center);
+    wide.min_by_key(|y| y.abs_diff(middle)).unwrap_or(first)
 }
 
 /// The row after the last ink, counted from the top of the area. 0 if it is blank.
@@ -362,6 +373,20 @@ impl<V: View> Reader<'_, V> {
         }
     }
 
+    /// Like `is_at_end`, where something in the text keeps changing by itself.
+    fn scrolls_back(&mut self, now: &Picture, area: Area) -> Result<(), String> {
+        self.view.turn(-1)?;
+        let asked = self.view.now();
+        while self.view.now() - asked <= PATIENCE {
+            self.view.wait(LOOK);
+            let back = self.view.look()?;
+            if scrolled(&back, now, Some(area), None).is_some_and(|(_, by)| by > 0) {
+                return self.view.turn(1);
+            }
+        }
+        Err("That window stopped answering.".into())
+    }
+
     /// Tells the end of the text from a window that stopped answering: at the end, it
     /// still scrolls back.
     fn is_at_end(&mut self, now: &Picture, area: Area) -> Result<bool, String> {
@@ -418,6 +443,7 @@ pub fn read(
         let mut turned = steps;
         let mut blank = 0;
         reader.view.turn(turned)?;
+        let mut asked = reader.view.now();
         (next, by) = loop {
             let expected = turned as usize * step;
             let patience = (reader.answer * 6).clamp(Duration::from_millis(300), PATIENCE);
@@ -428,6 +454,7 @@ pub fn read(
                     blank += 1;
                     down += expected;
                     reader.view.turn(turned)?;
+                    asked = reader.view.now();
                     continue;
                 }
                 if is_blank || reader.is_at_end(&now, area)? {
@@ -471,6 +498,13 @@ pub fn read(
             }
             // Something else changed, such as a clock. Keep the newer picture.
             now = next;
+            if reader.view.now() - asked > PATIENCE {
+                reader.scrolls_back(&now, area)?;
+                if area.bottom > first.max(area.top) {
+                    take(strip(&now, area, first, area.bottom, down))?;
+                }
+                return Ok(End::Scrolled);
+            }
         };
     }
     Err("That text is too long for me to read from the screen.".into())
@@ -484,6 +518,8 @@ pub struct Word {
     pub right: f32,
     pub top: f32,
     pub bottom: f32,
+    /// How wide a space is there, if its font is known.
+    pub space: Option<f32>,
 }
 
 fn middle(word: &Word) -> f32 {
@@ -507,13 +543,14 @@ struct Layout {
 #[derive(Default)]
 pub struct Writer {
     layout: Option<Layout>,
+    /// How wide a space was last known to be.
+    space: Option<f32>,
     /// The middle of the last line.
     last: Option<f32>,
 }
 
 impl Writer {
-    /// `space` is the width of a space, if it is known better than from the words.
-    pub fn write(&mut self, mut words: Vec<Word>, space: Option<f32>) -> String {
+    pub fn write(&mut self, mut words: Vec<Word>) -> String {
         words.retain(|word| !word.text.is_empty());
         words.sort_by(|a, b| middle(a).total_cmp(&middle(b)));
         let height = quantile(words.iter().map(|w| w.bottom - w.top).collect(), 0.5).unwrap_or(1.0);
@@ -542,6 +579,7 @@ impl Writer {
                     .max(1.0),
             })
         });
+        self.space = lines.iter().flatten().find_map(|word| word.space).or(self.space);
         let mut out = String::new();
         if let Some(layout) = &layout {
             for (line, place) in lines.iter_mut().zip(places) {
@@ -551,12 +589,22 @@ impl Writer {
                 line.sort_by(|a, b| a.left.total_cmp(&b.left));
                 let mut end = layout.margin;
                 for (index, word) in line.iter().enumerate() {
-                    let gap = (word.left - end) / space.unwrap_or(layout.letter);
-                    let spaces = match (index, gap) {
-                        (0, gap) => gap.round().max(0.0),
-                        (_, gap) if gap < 0.35 => 0.0,
-                        (_, gap) if gap < 2.0 => 1.0,
-                        (_, gap) => gap.round(),
+                    let wide = word.left - end;
+                    let gap = wide / layout.letter;
+                    let known = |word: &Word| word.space;
+                    let spaces = match index {
+                        // Letters begin a little to the right of their place.
+                        0 => (wide / self.space.unwrap_or(layout.letter)
+                            - if word.space.is_some() { 0.0 } else { 0.25 })
+                        .round()
+                        .max(0.0),
+                        _ => match (known(&line[index - 1]), known(word)) {
+                            (Some(space), Some(_)) => (wide / space - 0.25).round().max(0.0),
+                            (Some(space), None) | (None, Some(space)) if wide < space * 0.45 => 0.0,
+                            (None, None) if gap < 0.1 => 0.0,
+                            _ if gap < 2.0 => 1.0,
+                            _ => gap.round(),
+                        },
                     };
                     out.push_str(&" ".repeat((spaces as usize).min(200)));
                     out.push_str(&word.text);
@@ -606,6 +654,8 @@ mod tests {
         /// Whether it takes several steps at once as one, unless they come one by one.
         lazy: bool,
         step_by_step: bool,
+        /// Where in view something turns by itself.
+        spinner: Option<usize>,
     }
 
     impl Fake {
@@ -623,6 +673,7 @@ mod tests {
                 frozen_after: usize::MAX,
                 lazy: false,
                 step_by_step: false,
+                spinner: None,
             }
         }
         fn of(lines: &[Vec<bool>]) -> Self {
@@ -654,6 +705,13 @@ mod tests {
             let mut clock = vec![250; width * 40];
             clock[width * 36 + self.time.as_secs() as usize % 50..][..20].fill(20);
             pixels.extend(clock);
+            if let Some(top) = self.spinner {
+                let turn = self.time.as_millis() as usize / 8;
+                for i in 0..400 {
+                    let dark = (i + turn * 7).is_multiple_of(3);
+                    pixels[(top + i / 20) * width + 340 + i % 20] = if dark { 20 } else { 250 };
+                }
+            }
             Ok(Picture { width, height: 64 + self.seen, pixels })
         }
         fn turn(&mut self, steps: i32) -> Result<(), String> {
@@ -765,6 +823,34 @@ mod tests {
     }
 
     #[test]
+    fn something_that_keeps_moving_is_not_waited_for() {
+        let mut fake = Fake::of(&text(9, 80));
+        fake.spinner = Some(120);
+        assert_eq!(read_all(&mut fake).0, Ok(End::Scrolled));
+        assert_eq!(fake.at, fake.page.height - fake.seen);
+        assert!(fake.time < Duration::from_secs(60), "{:?}", fake.time);
+        let mut fake = Fake::of(&text(9, 80));
+        fake.spinner = Some(120);
+        fake.frozen_after = 2;
+        assert_eq!(read_all(&mut fake).0, Err("That window stopped answering.".into()));
+    }
+
+    #[test]
+    fn no_cut_goes_between_two_strokes() {
+        let rules = Picture {
+            width: 100,
+            height: 300,
+            pixels: (0..30_000)
+                .map(|i| if [4, 5, 8, 9].contains(&(i / 100 % 19)) { 20 } else { 250 })
+                .collect(),
+        };
+        for first in 0..250 {
+            let cut = gap_after(&rules, rules.whole(), first);
+            assert!(first > 230 || ![5, 6, 7, 8, 9].contains(&(cut % 19)), "{first} {cut}");
+        }
+    }
+
+    #[test]
     fn a_window_that_takes_many_steps_as_one_is_read() {
         let mut fake = Fake::of(&text(9, 80));
         fake.lazy = true;
@@ -818,7 +904,7 @@ mod tests {
         let left = 7.0 + column as f32 * 10.0;
         let top = line as f32 * 20.0;
         let right = left + text.len() as f32 * 10.0 - 2.0;
-        Word { text: text.into(), left, right, top, bottom: top + 12.0 }
+        Word { text: text.into(), left, right, top, bottom: top + 12.0, space: None }
     }
 
     #[test]
@@ -833,10 +919,10 @@ mod tests {
             word("done", 0, 2),
             word("next", 0, 4),
         ];
-        assert_eq!(writer.write(first, None), "fn main();\r\n    return total\r\ndone\r\n\r\nnext");
+        assert_eq!(writer.write(first), "fn main();\r\n    return total\r\ndone\r\n\r\nnext");
         let second = vec![word("column", 0, 6), word("other", 12, 6)];
-        assert_eq!(writer.write(second, None), "\r\n\r\ncolumn      other");
-        assert_eq!(writer.write(vec![], None), "");
-        assert_eq!(writer.write(vec![word("end", 2, 7)], None), "\r\n  end");
+        assert_eq!(writer.write(second), "\r\n\r\ncolumn      other");
+        assert_eq!(writer.write(vec![]), "");
+        assert_eq!(writer.write(vec![word("end", 2, 7)]), "\r\n  end");
     }
 }

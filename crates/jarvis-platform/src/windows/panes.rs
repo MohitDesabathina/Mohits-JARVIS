@@ -180,9 +180,9 @@ pub fn is_in_front(window: HWND, place: RECT) -> bool {
 }
 
 /// Whether the window is the ChatGPT or Claude app, or its title names one. In a remote
-/// desktop, or a browser that hides its address, the title is the only sign.
+/// desktop the title is the only sign, so a window without one may be either.
 pub fn is_an_assistant(window: HWND) -> bool {
-    super::describe(window).is_some_and(|window| {
+    super::describe(window).is_none_or(|window| {
         let title = window.title.to_lowercase();
         ["chatgpt", "claude"].iter().any(|name| window.program == *name || title.contains(name))
     })
@@ -263,6 +263,10 @@ pub fn retype(from: Side, stop: &AtomicBool) -> Done {
     retype::check_empty(&target, to)?;
     match text_of(source)? {
         Some(text) => retype::enter(&text, &target, to, stop),
-        None => screen::type_what_shows(source.handle, Typist::new(&target, to, stop)?, from),
+        None => {
+            let is_browser = retype::is_browser(&source.program);
+            let typist = Typist::new(&target, to, stop)?;
+            screen::type_what_shows(source.handle, typist, from, is_browser, stop)
+        }
     }
 }

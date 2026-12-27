@@ -58,6 +58,14 @@ finds how many rows it moved by. It cuts between lines, so each row is read once
 Windows' own text recognition, on this computer. Three readers work while the window
 scrolls on. It starts from what is in view. If the person moves the mouse, it stops.
 
+Recognition alone mistakes or drops some letters every time. On a screen, one letter is
+drawn with the same pixels over and over, so `letters.rs` names each shape once, from
+what recognition said about all its copies, and compares it with letters that
+`windows/fonts.rs` draws in this computer's fonts. A word is corrected only if all its
+shapes look like that font at that size. Other words, such as headings and bold ones,
+stay as they were read, and so does everything if no font fits or the picture is
+compressed. Each page has a limit of comparisons.
+
 ## Task states
 
     queued -> running -> succeeded | failed | cancelled

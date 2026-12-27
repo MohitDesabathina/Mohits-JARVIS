@@ -16,7 +16,9 @@ use super::told;
 use crate::retype::{MOST, is_assistant_page};
 
 /// Browsers begin to describe a page only once something asks, which takes a moment.
-const WAKING: Duration = Duration::from_secs(3);
+const WAKING: Duration = Duration::from_secs(10);
+/// A page that has an address but no text by then is a picture.
+const TEXTLESS: Duration = Duration::from_secs(2);
 const ANSWER_MS: u32 = 60_000;
 /// Stands for a picture or a box within the text.
 const OBJECT: u16 = 0xFFFC;
@@ -31,6 +33,7 @@ pub fn text_of(window: HWND, is_browser: bool) -> Result<Option<Vec<u16>>, Strin
     unsafe { automation.SetTransactionTimeout(ANSWER_MS) }.map_err(told)?;
     let started = Instant::now();
     let mut knows_page = false;
+    let mut known_since = None;
     loop {
         // A page that is still loading can fail or be empty.
         if let Ok(Some(document)) = &largest_document(&automation, window) {
@@ -48,7 +51,10 @@ pub fn text_of(window: HWND, is_browser: bool) -> Result<Option<Vec<u16>>, Strin
             if has_text && (knows_page || !is_browser) {
                 return Ok(Some(text));
             }
-        } else if !is_browser && started.elapsed() > WAKING / 5 {
+            if knows_page && known_since.get_or_insert_with(Instant::now).elapsed() > TEXTLESS {
+                return Ok(None);
+            }
+        } else if !is_browser && started.elapsed() > TEXTLESS / 4 {
             return Ok(None);
         }
         if started.elapsed() > WAKING {
@@ -61,6 +67,26 @@ pub fn text_of(window: HWND, is_browser: bool) -> Result<Option<Vec<u16>>, Strin
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Whether a browser shows ChatGPT or Claude, or doesn't say what it shows.
+pub fn may_show_assistant(window: HWND) -> bool {
+    // SAFETY: as in `text_of`.
+    let automation: windows::core::Result<IUIAutomation2> =
+        unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) };
+    let Ok(automation) = automation else { return true };
+    let page = || {
+        let address = address(&largest_document(&automation, window).ok()??).ok()?;
+        (!address.is_empty()).then_some(address)
+    };
+    // It can fail for a moment while the page changes.
+    let page = (0..3).find_map(|_| {
+        page().or_else(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            None
+        })
+    });
+    page.is_none_or(|address| is_assistant_page(&address))
 }
 
 fn largest_document(

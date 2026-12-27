@@ -40,6 +40,11 @@ into browsers, Word, ChatGPT or Claude. It never reads those last two either.
 **Pictures are read with Windows' own text recognition.** It is on every Windows 11
 computer, needs no download and sends nothing away. It doesn't read Hindi or Telugu.
 
+**Letters are corrected by their shape, without a model of our own.** Comparing them with
+the computer's own fonts is exact, explains itself and needs no download. A trained model
+would add a dependency and still guess. Its price: only text in a common font, at one
+main size, gets better.
+
 **Reference code.** Nothing was copied. EricTechPro/jarvis is AGPL, so it is for
 ideas only. OpenUltron is a renamed fork of Stanford's OpenJarvis (Apache 2.0).
 

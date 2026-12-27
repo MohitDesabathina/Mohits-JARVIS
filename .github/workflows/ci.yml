@@ -61,16 +61,7 @@ jobs:
         timeout-minutes: 10
         env:
           JARVIS_TEST_LINES: 1000000
-          JARVIS_DUMP: ${{ github.workspace }}/dump
-        run: cargo test --locked --release -p jarvis-platform --test retype -- --ignored --nocapture --test-threads=1 picture
-      - if: always()
-        shell: python
-        run: |
-          import base64, io, tarfile
-          data = io.BytesIO()
-          with tarfile.open(fileobj=data, mode="w:xz") as tar: tar.add("dump")
-          text = base64.b64encode(data.getvalue()).decode()
-          for i in range(0, len(text), 4000): print("DUMP", text[i:i+4000])
+        run: cargo test --locked --release -p jarvis-platform --test retype -- --ignored --nocapture --test-threads=1
 
   installer:
     runs-on: windows-latest
