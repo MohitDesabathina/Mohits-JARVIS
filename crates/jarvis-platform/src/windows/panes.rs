@@ -1,7 +1,8 @@
 //! Reads the text of one window and enters it in another, without the clipboard.
 //!
 //! A text area is read and filled with the messages that Windows defines for it, and a
-//! web page or document is read through UI Automation, as screen readers do.
+//! web page or document is read through UI Automation, as screen readers do. Any other
+//! window is read from its picture.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, TryLockError};
@@ -20,8 +21,8 @@ use windows::core::BOOL;
 
 use windows::Win32::System::Threading::GetCurrentProcessId;
 
-use super::{Done, document, windows};
-use crate::retype::{self, Page, Place};
+use super::{Done, document, screen, windows};
+use crate::retype::{self, Page, Place, Typist};
 
 /// For one message. Windows waits inside it while the app takes in a whole block.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -191,19 +192,19 @@ fn in_view() -> Vec<Seen> {
         .collect()
 }
 
-/// The text of a source window, by the most exact way it offers.
-fn text_of(window: &Seen, name: &str) -> Result<Vec<u16>, String> {
+/// The text of a source window if the window can tell it, and `None` if it can only be
+/// seen.
+fn text_of(window: &Seen) -> Result<Option<Vec<u16>>, String> {
     if let Some(pane) = text_area(window) {
         if pane.has_style(ES_PASSWORD) && !pane.scintilla {
             return Err("That is a password box, so I left it alone.".into());
         }
-        return pane.read();
+        return pane.read().map(Some);
     }
     if ["chatgpt", "claude"].contains(&window.program.as_str()) {
         return Err("I don't read the ChatGPT and Claude apps.".into());
     }
-    document::text_of(window.handle)?
-        .ok_or_else(|| format!("I can't read the text of the {name} window yet."))
+    document::text_of(window.handle)
 }
 
 pub fn retype(from: Side, stop: &AtomicBool) -> Done {
@@ -242,6 +243,8 @@ pub fn retype(from: Side, stop: &AtomicBool) -> Done {
         return Err(format!("The {} window doesn't allow typing.", to.name()));
     }
     retype::check_empty(&target, to)?;
-    let text = text_of(source, from.name())?;
-    retype::enter(&text, &target, to, stop)
+    match text_of(source)? {
+        Some(text) => retype::enter(&text, &target, to, stop),
+        None => screen::type_what_shows(source.handle, Typist::new(&target, to, stop)?, from),
+    }
 }

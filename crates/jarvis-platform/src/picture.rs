@@ -320,7 +320,7 @@ mod tests {
                 } else {
                     let row = y - 24 + scroll;
                     let letter = lines.get(row / PITCH).and_then(|line| line.get(x / 8));
-                    row % PITCH < 10 && letter == Some(&true) && (x + row) % 3 != 0
+                    row % PITCH < 10 && letter == Some(&true) && !(x + row).is_multiple_of(3)
                 };
                 if ink && (24..300).contains(&y) || ink && y % 2 == 0 {
                     pixels[y * width + x] = 20;

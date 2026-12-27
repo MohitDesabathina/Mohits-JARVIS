@@ -37,6 +37,7 @@ use windows::core::{BOOL, GUID, HSTRING, PCWSTR, PWSTR, w};
 
 mod document;
 mod panes;
+mod screen;
 
 use crate::names::{Match, closest, owns_window, pick, site};
 

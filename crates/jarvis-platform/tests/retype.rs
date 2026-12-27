@@ -117,6 +117,54 @@ fn retype(what: &str, lines: usize) -> Result<String, String> {
     said
 }
 
+/// Everyday English, numbers and code, with indents and empty lines.
+fn varied(lines: usize) -> String {
+    let words: Vec<_> = "the report shows that monthly revenue increased by 12% while costs in \
+        Q3 fell to $4,870 because our team reviewed each invoice before Friday and nobody \
+        questioned why shipping from Dallas took 9 days instead of 3 so please confirm with \
+        James (ext. 5521) whether zone B-17 will be ready; I'll email john@example.com today"
+        .split_whitespace()
+        .collect();
+    let code = ["if (count == 0) {", "    return null;", "}", "int total = a + b * 2;"];
+    let mut state = 7u32;
+    let mut next = |below: usize| {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (state >> 16) as usize % below
+    };
+    let mut text = String::new();
+    for line in 1..=lines {
+        match next(12) {
+            0 if line > 1 && line < lines => {}
+            1 => text.push_str(code[next(code.len())]),
+            _ => {
+                let start = next(words.len());
+                let count = 3 + next(5);
+                write!(text, "{line}").expect("text");
+                words.iter().cycle().skip(start).take(count).for_each(|word| {
+                    text.push(' ');
+                    text.push_str(word);
+                });
+            }
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// How many letters must change to turn one line into the other.
+fn distance(one: &str, two: &str) -> usize {
+    let two: Vec<_> = two.chars().collect();
+    let mut row: Vec<_> = (0..=two.len()).collect();
+    for (index, a) in one.chars().enumerate() {
+        let mut corner = std::mem::replace(&mut row[0], index + 1);
+        for (at, b) in two.iter().enumerate() {
+            let best = (corner + usize::from(a != *b)).min(row[at] + 1).min(row[at + 1] + 1);
+            corner = std::mem::replace(&mut row[at + 1], best);
+        }
+    }
+    row[two.len()]
+}
+
 fn many() -> usize {
     env::var("JARVIS_TEST_LINES").map_or(20_000, |lines| lines.parse().expect("a number"))
 }
@@ -167,4 +215,64 @@ fn from_a_chrome_page_to_notepad() {
     let found = typed(&left, "Edit");
     assert_eq!(found.lines().count(), LINES);
     assert!(found.trim_end() == text.trim_end(), "{:?}", found.lines().take(3).collect::<Vec<_>>());
+}
+
+/// A page that only draws its text, and answers the wheel after a while, as a remote
+/// desktop does.
+fn from_a_picture(style: &str, delay_ms: usize) {
+    const LINES: usize = 1_000;
+    let (folder, text) = (TempDir::new().expect("a folder"), varied(LINES));
+    let page = folder.path().join("page.html");
+    let html = format!(
+        "<meta charset=utf-8><title>drawn page</title>
+        <style>body{{margin:0;overflow:hidden}}</style><canvas id=c></canvas><script>
+        const lines = {text:?}.split('\\n'), canvas = document.getElementById('c');
+        const pen = canvas.getContext('2d', {{alpha: false}}), pitch = 19;
+        let top = 0;
+        const draw = () => {{
+          canvas.width = innerWidth; canvas.height = innerHeight;
+          pen.fillStyle = '#fff'; pen.fillRect(0, 0, innerWidth, innerHeight);
+          pen.fillStyle = '#000'; pen.font = '{style}'; pen.textBaseline = 'top';
+          for (let i = 0; i * pitch < innerHeight; i++)
+            pen.fillText(lines[top + i] ?? '', 6, i * pitch + 2);
+        }};
+        onresize = draw; draw();
+        onwheel = event => {{
+          const last = Math.max(0, lines.length - Math.floor(innerHeight / pitch));
+          const to = Math.min(last, Math.max(0, top + 3 * Math.sign(event.deltaY)));
+          top = to; setTimeout(draw, {delay_ms});
+        }};</script>"
+    );
+    fs::write(&page, html).expect("a file");
+    let profile = format!("--user-data-dir={}", folder.path().join("profile").display());
+    let page = page.to_str().expect("a path");
+    let arguments = [&profile, "--no-first-run", "--no-default-browser-check", page];
+    let right = open(CHROME, &arguments, "drawn page - ", RIGHT);
+    // SAFETY: takes no pointers.
+    unsafe { SetWindowPos(right.window, None, RIGHT, 0, 514, 740, SWP_NOZORDER) }.expect("larger");
+    thread::sleep(Duration::from_secs(1));
+    let left = empty_notepad(LEFT);
+    let said = retype(&format!("Picture ({style}, {delay_ms} ms)"), LINES);
+    let found = typed(&left, "Edit");
+    let (wanted, found): (Vec<_>, Vec<_>) = (text.lines().collect(), found.lines().collect());
+    let wrong: usize = wanted.iter().zip(&found).map(|(one, two)| distance(one, two)).sum();
+    let share = wrong as f64 * 100.0 / text.len() as f64;
+    println!("{} of {LINES} lines, {wrong} letters wrong ({share:.2}%)", found.len());
+    let differ = wanted.iter().zip(&found).filter(|(one, two)| one != two);
+    differ.take(12).for_each(|(one, two)| println!("  {one:?}\n  {two:?}"));
+    said.expect("typed");
+    assert_eq!(found.len(), wanted.len());
+    assert!(share < 5.0);
+}
+
+#[test]
+#[ignore = "opens and ends apps"]
+fn from_a_picture_to_notepad() {
+    from_a_picture("14px Consolas", 0);
+}
+
+#[test]
+#[ignore = "opens and ends apps"]
+fn from_a_slow_picture_to_notepad() {
+    from_a_picture("14px Segoe UI", 80);
 }
