@@ -180,7 +180,7 @@ fn number(word: &str) -> Option<i64> {
         (70, &["सत्तर", "sattar", "డెబ్బై", "debbai", "seventy"]),
         (80, &["अस्सी", "assi", "ఎనభై", "enabhai", "eighty"]),
         (90, &["नब्बे", "nabbe", "తొంభై", "tombhai", "ninety"]),
-        (100, &["सौ", "sau", "వంద", "vanda", "hundred"]),
+        (100, &["सौ", "sau", "వంద", "vanda", "నూట", "nuta", "noota", "hundred"]),
     ];
     // Hindi and Telugu digits count too.
     let digits: Option<String> = word
@@ -195,6 +195,26 @@ fn number(word: &str) -> Option<i64> {
         return Some(value);
     }
     WORDS.iter().find(|(_, names)| is(word, names)).map(|(value, _)| *value)
+}
+
+/// Telugu joins "in" to its units: "10 నిమిషాల్లో" becomes "10 నిమిషాల లో".
+fn split_endings(body: &str) -> String {
+    let joined = [
+        ("ఈ రోజు", "ఈరోజు"),
+        ("ee roju", "eeroju"),
+        ("నిమిషాల్లో", "నిమిషాల లో"),
+        ("నిమిషాలలో", "నిమిషాల లో"),
+        ("నిమిషంలో", "నిమిషాల లో"),
+        ("nimishallo", "nimishala lo"),
+        ("nimishalalo", "nimishala lo"),
+        ("గంటల్లో", "గంటల లో"),
+        ("గంటలలో", "గంటల లో"),
+        ("గంటలో", "గంట లో"),
+        ("gantallo", "gantala lo"),
+        ("gantalalo", "gantala lo"),
+        ("gantalo", "ganta lo"),
+    ];
+    joined.iter().fold(body.into(), |text: String, (from, to)| text.replace(from, to))
 }
 
 /// "ఇరవై ఐదు" becomes "25".
@@ -230,16 +250,25 @@ const BEFORE: &[&str] =
 /// Whether a word names a day, a date or a repeat, which can't be set yet.
 fn is_another_day(word: &str) -> bool {
     let list = &[
-        "परसों", "परसो", "पर्सों", "parson", "parso", "parsoon", "ఎల్లుండి", "ellundi", "हर", "har",
-        "रोज", "रोजाना", "roz", "rozana", "rojana", "प्रतिदिन", "pratidin", "రోజు", "రోజూ", "roju",
-        "rojoo", "రోజుల", "हफ्ते", "हफ्ता", "hafte", "hafta", "महीने", "महीना", "mahine", "mahina",
-        "నెల", "nela", "सवा", "sava", "पौने", "paune", "दिन", "din", "tareekh", "tarikh", "tareek",
-        "తేదీ", "తేదీన", "తారీఖు", "tedi", "मई", "జూన్", "మే", "మేలో",
+        "परसों", "परसो", "पर्सों", "नरसों", "parson", "parso", "parsoon", "हर", "हरेक", "har", "रोज",
+        "रोजाना", "हमेशा", "roz", "rozana", "rojana", "hamesha", "प्रतिदिन", "pratidin", "रोज़",
+        "nela", "सवा", "sava", "पौने", "paune", "दिन", "दिनों", "din", "dino", "dinon", "तिथि",
+        "tedi", "मई", "మే", "మేలో", "मर्नाडు", "మర్నాడు", "marnadu", "jumme", "jumma", "sombar", "शनिचर",
+        "जुम्मे", "जुमे", "saal", "agle", "agla", "agli", "vacche", "vachche", "diwali", "holi", "होली",
     ];
+    // With any ending, such as "in" or "to".
     let starts = [
-        "ప్రతి", "prati", "तारीख", "తారీఖ", "जनवरी", "फरवरी", "मार्च", "अप्रैल", "जून", "जुलाई", "अगस्त",
-        "सितंबर", "सितम्बर", "अक्टूबर", "अक्तूबर", "नवंबर", "नवम्बर", "दिसंबर", "दिसम्बर", "జనవరి", "ఫిబ్రవరి",
-        "మార్చి", "ఏప్రిల్", "జులై", "జూలై", "ఆగస్ట", "సెప్టెంబ", "అక్టోబ", "నవంబ", "డిసెంబ",
+        "ఎల్లుండి", "ellundi", "రోజు", "రోజూ", "roju", "rojoo", "ప్రతి", "prati", "నెల", "తేదీ", "తారీఖ",
+        "వచ్చే", "సంవత్సర", "samvatsar", "ఏడాది", "दिवाली", "दीपावली", "दीवाली", "తర్వాతి", "తరువాతి",
+        "तारीख", "tareek", "tarikh", "हफ्त", "haft", "सप्ताह", "महीन", "mahin", "साल", "अगले", "अगला",
+        "अगली", "जनवरी", "फरवरी", "मार्च", "अप्रैल", "जून", "जुलाई", "अगस्त", "सितंबर", "सितम्बर", "अक्टूबर",
+        "अक्तूबर", "नवंबर", "नवम्बर", "दिसंबर", "दिसम्बर", "జనవరి", "ఫిబ్రవరి", "మార్చి", "ఏప్రిల్", "జూన్", "జులై",
+        "జూలై", "ఆగస్ట", "సెప్టెంబ", "అక్టోబ", "నవంబ", "డిసెంబ",
+        // English days, as speech recognition writes them.
+        "संडे", "सन्डे", "मंडे", "मन्डे", "ट्यूसडे", "ट्यूज़डे", "वेडनेसडे", "वेडनसडे", "वेन्सडे", "थर्सडे", "फ्राइडे",
+        "फ्रायडे", "सैटरडे", "सेटरडे", "सटरडे", "डेली", "एवरीडे", "वीक", "नेक्स्ट", "టుమారో", "టుమారో", "సండే",
+        "మండే", "ట్యూస్డే", "ట్యూజ్డే", "వెడ్నెస్డే", "వెన్స్డే", "థర్స్డే", "ఫ్రైడే", "సాటర్డే", "శాటర్డే", "డైలీ", "ఎవ్రీడే",
+        "వీక్", "నెక్స్ట్",
     ];
     let weekday = |ends: &[&str], stems: &[&str]| {
         ends.iter().any(|end| word.strip_suffix(end).is_some_and(|stem| stems.contains(&stem)))
@@ -260,7 +289,10 @@ fn is_another_day(word: &str) -> bool {
             ],
         )
         // Telugu weekdays and "week" itself, with any ending.
-        || ["వారం", "వారా", "varam", "vaaram", "varaniki", "vaaraniki"].iter().any(|end| word.contains(end))
+        || !["పరివార", "parivar", "parivaar"].iter().any(|family| word.starts_with(family))
+            && ["వారం", "వారము", "వారా", "varam", "vaaram", "varaniki", "vaaraniki"]
+                .iter()
+                .any(|end| word.contains(end))
 }
 
 fn volume(text: &str) -> Option<Volume> {
@@ -334,48 +366,92 @@ fn hour(part: &Part, hour: i64) -> Option<(i64, bool)> {
 
 /// "शाम 6 बजे माँ को फ़ोन करने की" or "10 minute baad paani peene ki".
 fn reminder(body: &str, now: &Zoned) -> Option<Intent> {
-    let body = body.replace("ఈ రోజు", "ఈరోజు").replace("ee roju", "eeroju");
-    let mut words = join_numbers(body.split(' ').collect());
-    fn take(words: &mut Vec<String>, list: &[&str]) -> Option<usize> {
-        let index = words.iter().position(|word| is(word, list))?;
-        words.remove(index);
-        Some(index)
+    const OF: &[&str] = &["का", "के", "की", "ka", "ke", "ki"];
+    const AND: &[&str] = &["और", "aur", "మరియు", "ani", "and"];
+    let mut words = join_numbers(split_endings(body).split(' ').collect());
+    let at_word = |words: &[String], index: usize, list: &[&str]| {
+        words.get(index).is_some_and(|word| is(word, list))
+    };
+    let mut take = |list: &[&str], needs_no_of: bool| {
+        let found = (0..words.len()).find(|index| {
+            at_word(&words, *index, list) && !(needs_no_of && at_word(&words, index + 1, OF))
+        });
+        found.map(|index| words.remove(index)).is_some()
+    };
+    take(&["मुझे", "मुझको", "mujhe", "naaku", "naku", "నాకు"], false);
+    // "Kal ki meeting" is what the reminder is about.
+    let kal = ["कल", "kal", "రేపు", "రేపటి", "repu", "repati", "tomorrow", "टुमारो", "టుమారో"];
+    let tomorrow = take(&kal, true);
+    let today = take(&["आज", "aaj", "ఈరోజు", "eeroju", "today"], true);
+    let half =
+        take(&["साढ़े", "साढे", "साड़े", "sadhe", "saadhe", "sade", "saade", "sarhe", "saarhe"], false);
+
+    // The part of the day, unless it belongs to something, as in "raat ka khana".
+    let part_of_day = |index: usize| {
+        let parts = [
+            (
+                Part::Morning,
+                &["सुबह", "सवेरे", "subah", "ఉదయం", "పొద్దున", "పొద్దున్న", "udayam", "podduna"][..],
+            ),
+            (Part::Noon, &["दोपहर", "dopahar", "dopeher", "మధ్యాహ్నం", "madhyahnam"][..]),
+            (Part::Evening, &["शाम", "shaam", "sham", "సాయంత్రం", "sayantram", "saayantram"][..]),
+            (Part::Night, &["रात", "raat", "రాత్రి", "raatri", "ratri"][..]),
+        ];
+        let (part, _) = parts.into_iter().find(|(_, names)| at_word(&words, index, names))?;
+        let of = at_word(&words, index + 1, OF);
+        let is_time = words.get(index + 2).is_some_and(|w| number(w).is_some() || w.contains(':'));
+        (!of || is_time).then_some(part)
+    };
+    let mut parts = (0..words.len()).filter_map(|i| part_of_day(i).map(|part| (i, part)));
+    let part = parts.next();
+    if parts.next().is_some() {
+        return None; // "Morning and night" would need two.
     }
-    take(&mut words, &["मुझे", "मुझको", "mujhe", "naaku", "naku", "నాకు"]);
-    let tomorrow = take(&mut words, &["कल", "kal", "రేపు", "repu", "tomorrow"]).is_some();
-    let today = take(&mut words, &["आज", "aaj", "ఈరోజు", "eeroju", "today"]).is_some();
-    let part = [
-        (
-            Part::Morning,
-            &["सुबह", "सवेरे", "subah", "ఉదయం", "పొద్దున", "పొద్దున్న", "udayam", "podduna"][..],
-        ),
-        (Part::Noon, &["दोपहर", "dopahar", "dopeher", "మధ్యాహ్నం", "madhyahnam"][..]),
-        (Part::Evening, &["शाम", "shaam", "sham", "సాయంత్రం", "sayantram", "saayantram"][..]),
-        (Part::Night, &["रात", "raat", "రాత్రి", "raatri", "ratri"][..]),
-    ]
-    .into_iter()
-    .find_map(|(part, names)| {
-        let index = take(&mut words, names)?;
-        // "raat ko" and "raat" both mean at night.
-        if words.get(index).is_some_and(|word| is(word, &["को", "ko"])) {
+    drop(parts);
+    let part = part.map(|(index, part)| {
+        words.remove(index);
+        // "raat ko" and "raat ke 9 baje".
+        if at_word(&words, index, &["को", "ko", "के", "ke"]) {
             words.remove(index);
         }
-        Some(part)
+        part
     });
-    let half = take(&mut words, &["साढ़े", "साढे", "sadhe", "saadhe"]).is_some();
-    let names_another = |words: &[String]| {
-        words.iter().any(|word| is_another_day(word)) || names_a_day(&words.join(" "))
+
+    // "May" and "sun" are also words in Hindi typed with English letters.
+    let is_number = |index: Option<usize>| {
+        index.and_then(|index| words.get(index)).is_some_and(|word| number(word).is_some())
     };
-    if names_another(&words) || (today && tomorrow) {
+    let english: Vec<_> = (0..words.len())
+        .filter(|index| {
+            !["may", "sun", "mar", "sat"].contains(&words[*index].as_str())
+                || is_number(index.checked_sub(1))
+                || is_number(Some(index + 1))
+        })
+        .map(|index| words[index].as_str())
+        .collect();
+    // "Mangal ko" is on Tuesday. "Ravi ko" is to Ravi.
+    let short = ["सोम", "मंगल", "बुध", "शुक्र", "शनि", "som", "mangal", "budh", "shukra", "shani"];
+    let short_day = (0..words.len())
+        .any(|index| at_word(&words, index, &short) && at_word(&words, index + 1, &["को", "ko"]));
+    if short_day
+        || words.iter().any(|word| is_another_day(word))
+        || names_a_day(&english.join(" "))
+        || (today && tomorrow)
+    {
         return None;
     }
 
-    let has = |index: usize, list: &[&str]| words.get(index).is_some_and(|word| is(word, list));
+    let has = |index: usize, list: &[&str]| at_word(&words, index, list);
+    let count_at = |index: usize| words.get(index).and_then(|word| number(word));
     // How many minutes, how many words say so, and the minutes past a clock's hour.
     let unit = |index: usize| {
         let word = words[index].as_str();
-        if has(index, &["అరగంట", "aragantalo", "araganta"]) && has(index + 1, AFTER) {
-            return Some((30, 2, None));
+        let one = usize::from(number(word) == Some(1));
+        if has(index + one, &["అరగంట", "araganta"]) && has(index + one + 1, AFTER) {
+            return Some((30, 2 + one, None));
+        }
+        if has(index, HOURS) && has(index + 1, AFTER) {
+            return Some((60, 2, None)); // "గంట తర్వాత"
         }
         let part_of_hours = [
             (30, &["आधे", "आधा", "aadhe", "aadha", "adhe", "అర"][..]),
@@ -399,14 +475,26 @@ fn reminder(body: &str, now: &Zoned) -> Option<Intent> {
         if has(index + 1, MINUTES) && has(index + 2, AFTER) {
             return Some((count, 3, None));
         }
+        // "6 bajkar 30 minute par" and "6 గంటల 30 నిమిషాలకు".
+        let past = count_at(index + 2).and_then(|n| i8::try_from(n).ok()).filter(|n| *n < 60);
+        if let Some(past) = past
+            && has(index + 1, &["बजकर", "bajkar", "bajke", "గంటల", "gantala"])
+        {
+            if has(index + 3, &["నిమిషాలకు", "nimishalaku"]) {
+                return Some((count, 4, Some(past)));
+            }
+            if has(index + 3, MINUTES) && has(index + 4, &["पर", "par", "pe"]) {
+                return Some((count, 5, Some(past)));
+            }
+        }
         if !has(index + 1, HOURS) {
             return None;
         }
         if has(index + 2, AFTER) {
             return Some((count.checked_mul(60)?, 3, None));
         }
-        let and = usize::from(has(index + 2, &["और", "aur", "మరియు"]));
-        let more = words.get(index + 2 + and).and_then(|word| number(word))?;
+        let and = usize::from(has(index + 2, AND));
+        let more = count_at(index + 2 + and)?;
         let whole = has(index + 3 + and, MINUTES) && has(index + 4 + and, AFTER);
         whole.then_some((count.checked_mul(60)?.checked_add(more)?, 5 + and, None))
     };
@@ -414,8 +502,12 @@ fn reminder(body: &str, now: &Zoned) -> Option<Intent> {
         (0..words.len()).find_map(|index| unit(index).map(|found| (index, found)))?;
     let next = index + length;
     let is_before = has(next, BEFORE) || has(next, &["से", "se"]) && has(next + 1, BEFORE);
-    // "5 10 minute baad" could be either.
-    if is_before || index > 0 && number(&words[index - 1]).is_some() {
+    // "5 10 minute baad" and "6 ya 7 baje" could be either.
+    let or = ["से", "se", "या", "ya", "లేదా", "leda", "నుంచి", "నుండి", "nunchi", "nundi", "or", "to"];
+    let joins = |index: usize| has(index, &or) || has(index, AND);
+    let is_range = index > 0 && count_at(index - 1).is_some()
+        || index > 1 && joins(index - 1) && count_at(index - 2).is_some();
+    if is_before || is_range {
         return None;
     }
     let at = if let Some(past) = past {
@@ -438,18 +530,26 @@ fn reminder(body: &str, now: &Zoned) -> Option<Intent> {
         now.checked_add(count.minutes()).ok()?
     };
     words.drain(index..next);
-    let units = [MINUTES, HOURS, CLOCK].concat();
-    if words.iter().any(|word| is(word, &units)) {
-        return None; // A second time, which setting only the first would lose.
+    // A second time, which setting only the first would lose, or "after" something else.
+    let later = ["बाद", "baad", "తర్వాత", "తరువాత", "tarvata", "tarwata", "taruvata"];
+    let more = [MINUTES, HOURS, CLOCK, &later, &["అరగంట", "araganta"]].concat();
+    if words.iter().any(|word| is(word, &more) || word.contains(':')) {
+        return None;
     }
     let what = words.join(" ");
-    let endings = [
-        "करने की", "के लिए", "की", "को", "कि", "ki", "ke liye", "ko", "అని", "ani", "కోసం", "కి",
-        "kosam",
-    ];
-    let what = before(&what, &endings[1..]).unwrap_or(&what).trim();
+    let endings =
+        ["के लिए", "की", "को", "कि", "ki", "ke liye", "ko", "అని", "ani", "కోసం", "కి", "kosam"];
+    let what = before(&what, &endings).unwrap_or(&what).trim();
     let text = if what.is_empty() { "Reminder" } else { what };
     Some(Intent::Remind { text: text.into(), at })
+}
+
+/// "Search mat karo": a verb with a "not" just before it.
+pub fn is_refusal(text: &str) -> bool {
+    let text = plain(text);
+    let verbs = [OPEN, CLOSE, SET, &["karna", "करना", "karo", "do", "दो"]].concat();
+    before(&text, &verbs)
+        .is_some_and(|rest| rest.split(' ').next_back().is_some_and(|word| is(word, NOT)))
 }
 
 /// `None` means the request isn't one of these, not that it is wrong.
@@ -606,6 +706,31 @@ mod tests {
             ("shaam 6:45 baje dawa yaad dilana", "dawa", "2026-12-27T18:45"),
             ("ఈ రోజు సాయంత్రం 6 గంటలకు మందు గుర్తు చెయ్యి", "మందు", "2026-12-27T18:00"),
             ("रवि को शाम 6 बजे फ़ोन करने की याद दिलाना", "रवि को फोन करने", "2026-12-27T18:00"),
+            ("10 నిమిషాల్లో మందు గుర్తు చెయ్యి", "మందు", "2026-12-27T17:40"),
+            ("పది నిమిషాలలో మందు గుర్తు చెయ్యి", "మందు", "2026-12-27T17:40"),
+            ("గంటలో మందు గుర్తు చెయ్యి", "మందు", "2026-12-27T18:30"),
+            ("ఒక అరగంట తర్వాత మందు గుర్తు చెయ్యి", "మందు", "2026-12-27T18:00"),
+            ("సాయంత్రం 6 గంటల 30 నిమిషాలకు మందు గుర్తు చెయ్యి", "మందు", "2026-12-27T18:30"),
+            ("shaam 6 bajkar 30 minute par dawa yaad dilana", "dawa", "2026-12-27T18:30"),
+            ("shaam sade 6 baje dawa yaad dilana", "dawa", "2026-12-27T18:30"),
+            ("शाम साड़े 6 बजे दवा याद दिलाना", "दवा", "2026-12-27T18:30"),
+            ("रात के 9 बजे दवा याद दिलाना", "दवा", "2026-12-27T21:00"),
+            ("రేపటి సాయంత్రం 6 గంటలకు మందు గుర్తు చెయ్యి", "మందు", "2026-12-28T18:00"),
+            ("रात 9 बजे सुबह का अलार्म लगाने की याद दिलाना", "सुबह का अलार्म लगाने", "2026-12-27T21:00"),
+            (
+                "10 minute baad raat ka khana banane ki yaad dilana", "raat ka khana banane",
+                "2026-12-27T17:40",
+            ),
+            (
+                "शाम 6 बजे कल की मीटिंग की तैयारी याद दिलाना",
+                "कल की मीटिंग की तैयारी",
+                "2026-12-27T18:00",
+            ),
+            (
+                "10 minute baad may ko call karne ki yaad dilana", "may ko call karne",
+                "2026-12-27T17:40",
+            ),
+            ("సాయంత్రం 6 గంటలకు పరివారం ఫోన్ గుర్తు చెయ్యి", "పరివారం ఫోన్", "2026-12-27T18:00"),
             ("shaam 6 baje 2 roti lene ki yaad dilana", "2 roti lene", "2026-12-27T18:00"),
         ] {
             let at = format!("{at}:00[America/New_York]").parse().expect("a time");
@@ -645,6 +770,27 @@ mod tests {
             "परसो सुबह 9 बजे दवा याद दिलाना",
             "सुबह 9 बजे और रात 9 बजे दवा याद दिलाना",
             "subah 9 baje se pehle dawa yaad dilana",
+            "నూట ఇరవై నిమిషాల తర్వాత మందు గుర్తు చెయ్యి",
+            "5 se 10 minute baad dawa yaad dilana",
+            "संडे को शाम 6 बजे दवा याद दिलाना",
+            "फ्राइडे शाम 6 बजे दवा याद दिलाना",
+            "डेली सुबह 9 बजे दवा याद दिलाना",
+            "नेक्स्ट वीक शाम 6 बजे दवा याद दिलाना",
+            "సండే సాయంత్రం 6 గంటలకు మందు గుర్తు చెయ్యి",
+            "ఎల్లుండికి సాయంత్రం 6 గంటలకు మందు గుర్తు చెయ్యి",
+            "రెండు నెలల తర్వాత ఉదయం 9 గంటలకు మందు గుర్తు చెయ్యి",
+            "శుక్రవారము సాయంత్రం 6 గంటలకు మందు గుర్తు చెయ్యి",
+            "दो हफ़्तों बाद शाम 6 बजे दवा याद दिलाना",
+            "तीन दिनों बाद शाम 6 बजे दवा याद दिलाना",
+            "मंगल को शाम 6 बजे दवा याद दिलाना",
+            "agle saal shaam 6 baje dawa yaad dilana",
+            "వచ్చే ఏడాది సాయంత్రం 6 గంటలకు మందు గుర్తు చెయ్యి",
+            "शाम 6 से 7 बजे दवा याद दिलाना",
+            "shaam 6 ya 7 baje dawa yaad dilana",
+            "సాయంత్రం 6 లేదా 7 గంటలకు మందు గుర్తు చెయ్యి",
+            "सुबह और रात 9 बजे दवा याद दिलाना",
+            "ఉదయం మరియు రాత్రి 9 గంటలకు మందు గుర్తు చెయ్యి",
+            "सुबह शाम 8 बजे दवा याद दिलाना",
         ] {
             assert_eq!(parse(text, &now()), Some(Intent::Say(WHEN.into())), "{text}");
         }

@@ -216,6 +216,8 @@ fn a_stop_while_a_request_is_being_understood_wins() {
     let before = world.engine.stops();
     world.engine.stop_all().expect("stop");
     world.engine.submit_since("open Chrome", before).expect("accepted");
+    world.engine.submit_since("remember that I like tea", before).expect("accepted");
+    assert!(world.engine.store().recall("", 5).expect("memories").is_empty());
     world.until("idle", || world.engine.snapshot().expect("a snapshot").phase == Phase::Idle);
     assert!(world.actions().is_empty());
 }

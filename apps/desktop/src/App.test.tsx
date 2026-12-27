@@ -244,6 +244,6 @@ test("the stop shortcut silences JARVIS and leaves no complaint", async () => {
   const before = vi.mocked(speechSynthesis.cancel).mock.calls.length;
   await act(async () => on("stopped")());
   await act(async () => hear(false));
-  expect(vi.mocked(speechSynthesis.cancel).mock.calls.length).toBe(before + 1);
+  expect(vi.mocked(speechSynthesis.cancel).mock.calls.length).toBeGreaterThan(before);
   expect(screen.queryByRole("alert")).toBeNull();
 });

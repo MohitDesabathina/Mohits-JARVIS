@@ -110,6 +110,7 @@ export function App() {
         return;
       }
       if (stopped.current) return;
+      hush(); // Again, for anything said since.
       setMic("listening");
       spoke.current = true;
       const heard = await api.listen();

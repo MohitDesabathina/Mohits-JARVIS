@@ -142,6 +142,12 @@ async fn listen(app: AppHandle, engine: Shared<'_>, voice: State<'_, Arc<Voice>>
     // Read first, so a stop from here on ends this request.
     let ticket = voice.ticket();
     let stops = engine.as_ref().map_err(Clone::clone)?.stops();
+    let shows = |window: &tauri::WebviewWindow| {
+        window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true)
+    };
+    if !app.get_webview_window("main").is_some_and(|window| shows(&window)) {
+        return Ok(false); // Closed just after Talk was pressed.
+    }
     let voice = Arc::clone(&voice);
     away(engine, move |engine| {
         let (_, languages) = languages(engine)?;
@@ -380,6 +386,7 @@ fn main() {
             };
             if gone && let Some(voice) = window.try_state::<Arc<Voice>>() {
                 voice.cancel();
+                let _ = window.emit("stopped", ()); // Fails only while closing.
             }
             // Closing the window keeps reminders running; the tray menu quits.
             // Without an engine there is no tray, so closing really closes.

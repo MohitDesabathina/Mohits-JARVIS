@@ -70,11 +70,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Always with the day, so a wrong one is noticed.
 fn local_time(ms: i64) -> String {
     let time = Timestamp::from_millisecond(ms).unwrap_or(Timestamp::UNIX_EPOCH);
     let time = time.to_zoned(TimeZone::system());
-    let today = time.date() == Zoned::now().date();
-    time.strftime(if today { "%-I:%M %p" } else { "%a, %b %-d at %-I:%M %p" }).to_string()
+    let today = Zoned::now().date();
+    let format = if time.date() == today {
+        "today at %-I:%M %p"
+    } else if today.tomorrow().is_ok_and(|tomorrow| time.date() == tomorrow) {
+        "tomorrow at %-I:%M %p"
+    } else {
+        "on %a, %b %-d at %-I:%M %p"
+    };
+    time.strftime(format).to_string()
 }
 
 fn in_a_sentence(effect: &str) -> String {
@@ -169,6 +177,9 @@ impl Engine {
             Intent::Unknown(_) => self.misses.fetch_add(1, Ordering::Relaxed),
             _ => self.misses.swap(0, Ordering::Relaxed),
         };
+        if self.stops() != stops && !matches!(intent, Intent::Stop | Intent::No) {
+            return self.store().record(text, "You stopped this.").map(drop);
+        }
         let answer = match intent {
             Intent::Stop => {
                 let count = self.stop_all()?;
@@ -191,7 +202,7 @@ impl Engine {
             Intent::Remind { text, at } => {
                 let due = at.timestamp().as_millisecond();
                 self.store().remind(&text, due)?;
-                format!("I'll remind you at {}: {text}", local_time(due))
+                format!("I'll remind you {}: {text}", local_time(due))
             }
             Intent::Yes => {
                 let waiting = self.store().awaiting()?;
@@ -219,7 +230,7 @@ impl Engine {
                     self.store().record(text, "OK, I won't.")?;
                     return self.stop(id);
                 }
-                one_or_many(&waiting)
+                if waiting.is_empty() { "OK, I won't.".into() } else { one_or_many(&waiting) }
             }
             Intent::Unknown(heard) => {
                 if misses == 0 {

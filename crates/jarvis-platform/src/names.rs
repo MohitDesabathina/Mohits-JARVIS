@@ -100,8 +100,53 @@ fn alike(a: &str, b: &str) -> bool {
     a.len().max(b.len()) - end <= most
 }
 
+/// Names too short to know by their consonants.
+const SHORT: &[(&str, &[&str])] = &[
+    ("zoom", &["जूम", "ज़ूम", "జూమ్"]),
+    ("edge", &["एज", "ఎడ్జ్"]),
+    ("vlc", &["वीएलसी", "వీఎల్సీ", "వీఎల్‌సీ"]),
+    ("mail", &["मेल", "మెయిల్"]),
+    ("youtube", &["यूट्यूब", "यूटूब", "యూట్యూబ్", "you tube"]),
+    ("gmail", &["जीमेल", "జీమెయిల్", "జీమెయిల్‌"]),
+    ("google", &["गूगल", "గూగుల్"]),
+    ("facebook", &["फेसबुक", "ఫేస్బుక్", "ఫేస్‌బుక్"]),
+    ("instagram", &["इंस्टाग्राम", "ఇన్స్టాగ్రామ్", "ఇన్‌స్టాగ్రామ్"]),
+    ("whatsapp", &["व्हाट्सएप", "व्हाट्सऐप", "वॉट्सऐप", "వాట్సాప్", "whats app"]),
+    ("netflix", &["नेटफ्लिक्स", "నెట్ఫ్లిక్స్", "నెట్‌ఫ్లిక్స్"]),
+];
+
+fn full_name(spoken: &str) -> String {
+    let spoken = spoken.trim().to_lowercase();
+    let known = SHORT.iter().find(|(_, names)| names.contains(&spoken.as_str()));
+    known.map_or(spoken, |(name, _)| (*name).into())
+}
+
+/// Well-known sites that people open by name, for when no app has it.
+pub fn site(name: &str) -> Option<(&'static str, &'static str)> {
+    let sites = [
+        ("YouTube", "https://www.youtube.com/"),
+        ("Gmail", "https://mail.google.com/"),
+        ("Google", "https://www.google.com/"),
+        ("Google Maps", "https://www.google.com/maps"),
+        ("Facebook", "https://www.facebook.com/"),
+        ("Instagram", "https://www.instagram.com/"),
+        ("WhatsApp", "https://web.whatsapp.com/"),
+        ("Netflix", "https://www.netflix.com/"),
+        ("Amazon", "https://www.amazon.com/"),
+        ("LinkedIn", "https://www.linkedin.com/"),
+        ("GitHub", "https://github.com/"),
+        ("Spotify", "https://open.spotify.com/"),
+        ("ChatGPT", "https://chatgpt.com/"),
+        ("Claude", "https://claude.ai/"),
+    ];
+    let name = full_name(name);
+    sites.into_iter().find(|(site, _)| site.to_lowercase() == name)
+}
+
 /// The name that a spoken or misspelled one most likely means, if only one does.
 pub fn closest(wanted: &str, names: &[String]) -> Option<usize> {
+    let wanted = full_name(wanted);
+    let wanted = wanted.as_str();
     match pick(wanted, names) {
         Match::One(index) => return Some(index),
         Match::Several(_) => return None, // The person has to choose.
@@ -277,6 +322,16 @@ mod tests {
         ] {
             assert_eq!(find(wanted), Some(expected), "{wanted}");
         }
+    }
+
+    #[test]
+    fn a_site_opens_only_by_its_name() {
+        let find = |name| site(name).map(|(name, _)| name);
+        assert_eq!(find("YouTube"), Some("YouTube"));
+        assert_eq!(find("यूट्यूब"), Some("YouTube"));
+        assert_eq!(find("వాట్సాప్"), Some("WhatsApp"));
+        assert_eq!(find("tube"), None);
+        assert_eq!(closest("ज़ूम", &["Zoom Workplace".into(), "Word".into()]), Some(0));
     }
 
     #[test]
