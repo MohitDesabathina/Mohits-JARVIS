@@ -25,7 +25,7 @@ const task = (over: Partial<Task>): Task => ({
 let data: Snapshot;
 let refuse: string | null;
 let downloadMb: number;
-let hear: (words: string | null) => void;
+let hear: (submitted: boolean) => void;
 
 beforeEach(() => {
   data = {
@@ -188,8 +188,7 @@ test("a spoken request is submitted, and its question and failure are spoken", a
   expect(screen.getByRole("status").textContent).toBe("Listening");
   await act(async () => on("hearing")({ payload: null }));
   expect(screen.getByRole("status").textContent).toBe("Working out what you said");
-  await act(async () => hear("close Notepad"));
-  expect(bridge.invoke).toHaveBeenCalledWith("submit", { text: "close Notepad" });
+  await act(async () => hear(true));
   const show = async (tasks: Task[]) => {
     data = { ...data, tasks };
     await act(async () => on("changed")());
@@ -205,11 +204,11 @@ test("a second press ends the recording, and stop leaves no complaint", async ()
   fireEvent.click(screen.getByRole("button", { name: "Done" }));
   expect(bridge.invoke).toHaveBeenCalledWith("finish_listening");
   fireEvent.click(screen.getByText("Stop everything"));
-  await act(async () => hear(null));
+  await act(async () => hear(false));
   expect(screen.queryByRole("alert")).toBeNull();
   expect(screen.getByRole("status").textContent).toBe("Ready");
   await act(async () => void on("talk")());
-  await act(async () => hear(null));
+  await act(async () => hear(false));
   expect(screen.getByRole("alert").textContent).toContain("didn't hear anything");
 });
 
@@ -223,4 +222,28 @@ test("asks before downloading, and the microphone stays off until then", async (
   await press("Download");
   expect(bridge.invoke).toHaveBeenCalledWith("install_speech");
   expect(screen.queryByText(/531 MB/)).toBeNull();
+});
+
+test("a question that arrives while listening is spoken afterwards", async () => {
+  const said = recordSpeech();
+  render(<App />);
+  await press("Talk");
+  data = {
+    ...data,
+    tasks: [task({ state: "awaiting_approval", answer: null, effect: "Close every Notepad window" })],
+  };
+  await act(async () => on("changed")());
+  expect(said).toEqual([]);
+  await act(async () => hear(true));
+  expect(said).toEqual(["Close every Notepad window?"]);
+});
+
+test("the stop shortcut silences JARVIS and leaves no complaint", async () => {
+  render(<App />);
+  await press("Talk");
+  const before = vi.mocked(speechSynthesis.cancel).mock.calls.length;
+  await act(async () => on("stopped")());
+  await act(async () => hear(false));
+  expect(vi.mocked(speechSynthesis.cancel).mock.calls.length).toBe(before + 1);
+  expect(screen.queryByRole("alert")).toBeNull();
 });

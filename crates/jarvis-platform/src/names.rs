@@ -46,31 +46,58 @@ fn in_latin(c: char) -> Option<&'static str> {
     })
 }
 
-/// The consonants of a name as they sound, so spellings of one name agree.
-fn sound(word: &str) -> String {
-    let word = word.replace("ph", "f").replace("ck", "k").replace("sh", "s").replace("x", "ks");
+/// The letters a word sounds like, so "krome" is "chrome" and "exel" is "excel".
+fn simple(word: &str) -> String {
+    let mut word: String = word.to_lowercase();
+    for (from, to) in [
+        ("ch", "k"),
+        ("ph", "f"),
+        ("ck", "k"),
+        ("sh", "s"),
+        ("ce", "se"),
+        ("ci", "si"),
+        ("cy", "sy"),
+        ("c", "k"),
+        ("q", "k"),
+        ("x", "ks"),
+        ("z", "s"),
+        ("w", "v"),
+    ] {
+        word = word.replace(from, to);
+    }
     let mut out = String::new();
-    for c in word.chars() {
-        let sound = match c {
-            'a' | 'e' | 'i' | 'o' | 'u' | 'h' | 'y' => "",
-            'c' | 'q' => "k",
-            'z' => "s",
-            'w' => "v",
-            _ => match in_latin(c) {
-                Some(sound) => sound,
-                None => {
-                    if !out.ends_with(c) {
-                        out.push(c);
-                    }
-                    continue;
-                }
-            },
-        };
-        if !out.ends_with(sound) || out.is_empty() {
-            out += sound;
+    for c in word.trim_end_matches('e').chars() {
+        if !out.ends_with(c) {
+            out.push(c);
         }
     }
     out
+}
+
+/// The consonants of a word as they sound. The two Indian scripts write English names
+/// with many different vowels.
+fn sound(word: &str) -> String {
+    let mut out = String::new();
+    for c in simple(word).chars() {
+        let sound = match c {
+            'a' | 'e' | 'i' | 'o' | 'u' | 'h' | 'y' => continue,
+            _ => in_latin(c).map_or_else(|| c.to_string(), Into::into),
+        };
+        if !sound.is_empty() && !out.ends_with(&sound) {
+            out += &sound;
+        }
+    }
+    out
+}
+
+/// Whether two spellings are the same or, in a long name, one letter apart.
+fn alike(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<_>, Vec<_>) = (a.chars().collect(), b.chars().collect());
+    let same = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&a[same..], &b[same..]);
+    let end = a.iter().rev().zip(b.iter().rev()).take_while(|(a, b)| a == b).count();
+    let most = usize::from(same + end >= 5);
+    a.len().max(b.len()) - end <= most
 }
 
 /// The name that a spoken or misspelled one most likely means, if only one does.
@@ -81,7 +108,8 @@ pub fn closest(wanted: &str, names: &[String]) -> Option<usize> {
         Match::None => {}
     }
     let only = |fits: &dyn Fn(&str) -> bool| {
-        let mut found = names.iter().enumerate().filter(|(_, name)| fits(name));
+        let removes = |name: &str| words(name).iter().any(|word| word == "uninstall");
+        let mut found = names.iter().enumerate().filter(|(_, name)| !removes(name) && fits(name));
         found.next().filter(|_| found.next().is_none()).map(|(index, _)| index)
     };
     // "note pad" is "Notepad".
@@ -89,11 +117,21 @@ pub fn closest(wanted: &str, names: &[String]) -> Option<usize> {
     if let Some(index) = only(&|name| app_words(name).concat() == joined) {
         return Some(index);
     }
-    let whole = |name: &str| app_words(name).iter().map(|word| sound(word)).collect::<String>();
-    let wanted: String = spoken_words(wanted).iter().map(|word| sound(word)).collect();
-    if wanted.chars().count() < 3 {
-        return None; // Too little to tell names apart.
+    let spoken = spoken_words(wanted);
+    if spoken.iter().all(|word| word.is_ascii()) {
+        let wanted: String = spoken.iter().map(|word| simple(word)).collect();
+        if wanted.len() < 3 {
+            return None; // Too little to tell names apart.
+        }
+        let whole = |name: &str| app_words(name).iter().map(|w| simple(w)).collect::<String>();
+        return only(&|name| whole(name) == wanted)
+            .or_else(|| only(&|name| alike(&whole(name), &wanted)));
     }
+    let wanted: String = spoken.iter().map(|word| sound(word)).collect();
+    if wanted.chars().count() < 3 {
+        return None;
+    }
+    let whole = |name: &str| app_words(name).iter().map(|word| sound(word)).collect::<String>();
     only(&|name| whole(name) == wanted)
         .or_else(|| only(&|name| words(name).iter().any(|word| sound(word) == wanted)))
 }
@@ -210,6 +248,34 @@ mod tests {
             ("ab", None),
         ] {
             assert_eq!(find(wanted).as_deref(), expected, "{wanted}");
+        }
+    }
+
+    #[test]
+    fn a_word_that_only_resembles_an_app_is_not_it() {
+        let names: Vec<String> = [
+            "Google Chrome", "Paint", "Microsoft Teams", "Word", "Clock", "Excel", "Spotify",
+            "Solitaire & Casual Games", "Uninstall Brave", "Notepad",
+        ]
+        .map(Into::into)
+        .into();
+        let find = |wanted| closest(wanted, &names).map(|index| names[index].as_str());
+        for wanted in [
+            "point", "crime", "karma", "cream", "times", "thames", "weird", "click", "axle",
+            "bravo", "ब्रेव",
+        ] {
+            assert_eq!(find(wanted), None, "{wanted}");
+        }
+        for (wanted, expected) in [
+            ("एक्सेल", "Excel"),
+            ("ఎక్సెల్", "Excel"),
+            ("exel", "Excel"),
+            ("krome", "Google Chrome"),
+            ("spotfy", "Spotify"),
+            ("noteped", "Notepad"),
+            ("note pad", "Notepad"),
+        ] {
+            assert_eq!(find(wanted), Some(expected), "{wanted}");
         }
     }
 

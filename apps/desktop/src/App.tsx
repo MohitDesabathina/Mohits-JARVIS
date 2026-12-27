@@ -71,21 +71,21 @@ export function App() {
   // Says each new answer, failure and question once, in the order they arrive, and
   // never the ones from before this launch.
   useEffect(() => {
-    if (!data) return;
+    // The microphone would hear JARVIS too, so this runs again once it is off.
+    if (!data || mic === "listening") return;
     const news = data.tasks.flatMap((task) => {
       const words = toSay(task);
       return words ? [{ key: `${task.id} ${task.state}`, words }] : [];
     });
     const before = heard.current;
     heard.current = new Set(news.map(({ key }) => key));
-    // The microphone would hear JARVIS too.
-    if (!before || !(aloud || spoke.current) || micOn.current) return;
+    if (!before || !(aloud || spoke.current)) return;
     for (const { words } of news.filter(({ key }) => !before.has(key))) {
       speak(words, setSpeaking).then((said) => {
         if (!said) setProblem("This computer has no installed voice to read answers with.");
       });
     }
-  }, [data, aloud]);
+  }, [data, aloud, mic]);
 
   const loadSpeech = useCallback(
     () => api.speech().then(setSpeech, (error: unknown) => setProblem(String(error))),
@@ -97,32 +97,31 @@ export function App() {
       act(api.finishListening()); // A second press means "that's all".
       return;
     }
-    if (!speech) return;
-    if (speech.download_mb > 0) {
-      setOffer(true);
-      return;
-    }
     micOn.current = true;
     stopped.current = false;
     hush(); // JARVIS stops talking when you start.
     setProblem("");
     setLevel(0);
-    setMic("listening");
     try {
-      const words = await api.listen();
-      if (words) {
-        spoke.current = true;
-        act(api.submit(words));
-      } else if (!stopped.current) {
-        setProblem("I didn't hear anything.");
+      const current = await api.speech();
+      setSpeech(current);
+      if (current.download_mb > 0) {
+        setOffer(true);
+        return;
       }
+      if (stopped.current) return;
+      setMic("listening");
+      spoke.current = true;
+      const heard = await api.listen();
+      if (!heard && !stopped.current) setProblem("I didn't hear anything.");
     } catch (error) {
       setProblem(String(error));
     } finally {
       micOn.current = false;
       setMic("off");
+      load();
     }
-  }, [act, speech]);
+  }, [act, load]);
 
   useEffect(() => {
     loadSpeech();
@@ -131,6 +130,10 @@ export function App() {
   useEffect(() => {
     const events = [
       api.onTalk(talk),
+      api.onStopped(() => {
+        hush();
+        stopped.current = true;
+      }),
       api.onHearing((heard) => {
         if (!micOn.current) return;
         if (heard === null) setMic("transcribing");
@@ -183,7 +186,7 @@ export function App() {
   };
 
   const stopEverything = () => {
-    hush();
+    hush(); // At once. The reply to this also silences and marks it, as the shortcut does.
     stopped.current = true;
     act(api.stopAll());
   };

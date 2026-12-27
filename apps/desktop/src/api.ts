@@ -49,8 +49,8 @@ export const api = {
   speech: () => invoke<Speech>("speech"),
   setSpeechLanguage: (language: Language) => invoke<void>("set_speech_language", { language }),
   installSpeech: () => invoke<void>("install_speech"),
-  /** The words of one spoken request, or null if nobody spoke. */
-  listen: () => invoke<string | null>("listen"),
+  /** Hears and submits one request. False if nobody spoke or it was stopped. */
+  listen: () => invoke<boolean>("listen"),
   finishListening: () => invoke<void>("finish_listening"),
   setOwner: (name: string) => invoke<void>("set_owner", { name }),
   forget: (id: number) => invoke<void>("forget", { id }),
@@ -62,6 +62,7 @@ export const api = {
   keepsAwake: () => invoke<boolean>("keeps_awake"),
   setKeepsAwake: (enabled: boolean) => invoke<void>("set_keeps_awake", { enabled }),
   onChanged: (handler: () => void) => listen("changed", handler),
+  onStopped: (handler: () => void) => listen("stopped", handler),
   onTalk: (handler: () => void) => listen("talk", handler),
   /** The microphone's level from 0 to 1, or null once it is off. */
   onHearing: (handler: (level: number | null) => void) =>

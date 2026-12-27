@@ -140,7 +140,8 @@ export function Settings({
         Keep my PC awake while JARVIS runs
       </label>
       <p className="quiet">
-        The screen can still turn off, and you can still choose Sleep yourself. A reminder that comes
+        The screen can still turn off, and you can still choose Sleep yourself. A laptop on battery
+        may sleep anyway. A reminder that comes
         due during sleep appears when the PC wakes.
       </p>
       <p className="quiet">

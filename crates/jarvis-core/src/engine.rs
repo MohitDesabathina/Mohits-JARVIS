@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
@@ -60,6 +60,8 @@ pub struct Engine {
     changed: Box<dyn Fn() + Send + Sync>,
     /// Requests in a row that made no sense.
     misses: AtomicUsize,
+    /// Emergency stops so far. A request begun before one never starts an action.
+    stops: AtomicU64,
 }
 
 /// A panic elsewhere can't leave these half-changed: each holds one value that
@@ -73,6 +75,11 @@ fn local_time(ms: i64) -> String {
     let time = time.to_zoned(TimeZone::system());
     let today = time.date() == Zoned::now().date();
     time.strftime(if today { "%-I:%M %p" } else { "%a, %b %-d at %-I:%M %p" }).to_string()
+}
+
+fn in_a_sentence(effect: &str) -> String {
+    let mut letters = effect.chars();
+    letters.next().map(|first| first.to_lowercase().chain(letters).collect()).unwrap_or_default()
 }
 
 fn one_or_many(waiting: &[i64]) -> String {
@@ -95,6 +102,7 @@ impl Engine {
             desktop,
             changed: Box::new(changed),
             misses: AtomicUsize::new(0),
+            stops: AtomicU64::new(0),
         })
     }
 
@@ -138,17 +146,29 @@ impl Engine {
 
     /// Handles one request. Returns once it is answered or safely started.
     pub fn submit(self: &Arc<Self>, text: &str) -> Result<()> {
+        self.submit_since(text, self.stops())
+    }
+
+    /// The count to give [`Self::submit_since`].
+    pub fn stops(&self) -> u64 {
+        self.stops.load(Ordering::SeqCst)
+    }
+
+    /// Like [`Self::submit`], for a request that began when `stops` was read, such as
+    /// a spoken one. A stop since then wins.
+    pub fn submit_since(self: &Arc<Self>, text: &str, stops: u64) -> Result<()> {
+        check_prompt(text)?;
         let intent = parse(text, &Zoned::now());
-        let result = self.dispatch(text, intent);
+        let result = self.dispatch(text, intent, stops);
         (self.changed)();
         result
     }
 
-    fn dispatch(self: &Arc<Self>, text: &str, intent: Intent) -> Result<()> {
-        check_prompt(text)?;
-        if !matches!(intent, Intent::Unknown(_)) {
-            self.misses.store(0, Ordering::Relaxed);
-        }
+    fn dispatch(self: &Arc<Self>, text: &str, intent: Intent, stops: u64) -> Result<()> {
+        let misses = match intent {
+            Intent::Unknown(_) => self.misses.fetch_add(1, Ordering::Relaxed),
+            _ => self.misses.swap(0, Ordering::Relaxed),
+        };
         let answer = match intent {
             Intent::Stop => {
                 let count = self.stop_all()?;
@@ -176,6 +196,18 @@ impl Engine {
             Intent::Yes => {
                 let waiting = self.store().awaiting()?;
                 if let [id] = waiting[..] {
+                    if !self.just_asked(id, misses)? {
+                        let effect = self.store().task(id)?.effect.unwrap_or_default();
+                        let answer = format!(
+                            "I asked that a while ago. To {}, press its Yes button or tell me again.",
+                            in_a_sentence(&effect)
+                        );
+                        self.store().record(text, &answer)?;
+                        return Ok(());
+                    }
+                    if self.stops() != stops {
+                        return Ok(());
+                    }
                     self.store().record(text, "OK.")?;
                     return self.approve(id);
                 }
@@ -190,16 +222,23 @@ impl Engine {
                 one_or_many(&waiting)
             }
             Intent::Unknown(heard) => {
-                if self.misses.fetch_add(1, Ordering::Relaxed) == 0 {
+                if misses == 0 {
                     format!("I don't know how to do \"{heard}\" yet. Can you say it another way?")
                 } else {
                     format!("I still didn't understand \"{heard}\". {HELP}")
                 }
             }
-            Intent::Act(action) => return self.start(text, self.with_app_name(action)),
+            Intent::Act(action) => return self.start(text, self.with_app_name(action), stops),
         };
         self.store().record(text, &answer)?;
         Ok(())
+    }
+
+    /// Whether nothing but misheard requests came after a question. A "yes" to anything
+    /// older may be about something else.
+    fn just_asked(&self, id: i64, misses: usize) -> Result<bool> {
+        let since = i64::try_from(misses).unwrap_or(i64::MAX).saturating_add(1);
+        Ok(self.store().recent(since)?.first().is_some_and(|task| task.id == id))
     }
 
     /// Puts the app's proper name in the action, so a question about closing it, and
@@ -213,9 +252,13 @@ impl Engine {
         }
     }
 
-    fn start(self: &Arc<Self>, prompt: &str, action: Action) -> Result<()> {
+    fn start(self: &Arc<Self>, prompt: &str, action: Action, stops: u64) -> Result<()> {
         let started = {
             let mut store = self.store();
+            // A later stop needs the store too, and will find this action registered.
+            if self.stops() != stops {
+                return store.record(prompt, "You stopped this.").map(drop);
+            }
             let id = store.create(prompt, &action)?.id;
             self.begin(&mut store, id, Store::start)?
         };
@@ -312,6 +355,7 @@ impl Engine {
             running.values().for_each(|stop| stop.store(true, Ordering::Relaxed));
             running.len()
         };
+        self.stops.fetch_add(1, Ordering::SeqCst);
         signal(); // At once, and even if the store is busy or its disk fails.
         let stopped = {
             // Nothing can start while this holds the store, so nothing is missed.

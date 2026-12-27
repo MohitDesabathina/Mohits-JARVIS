@@ -69,7 +69,11 @@ const TELUGU_TOKENS: Download = Download {
     sha256: "dc0b7bbb9eca8d3c8aebf1eb86e3144c90d692b4008cf5a32d46437b942b23ac",
 };
 /// Taken out of the English archive.
-const FILES: [&str; 3] = ["base-encoder.int8.onnx", "base-decoder.int8.onnx", "base-tokens.txt"];
+const FILES: [(&str, u64); 3] = [
+    ("base-encoder.int8.onnx", 29_120_534),
+    ("base-decoder.int8.onnx", 130_672_026),
+    ("base-tokens.txt", 816_730),
+];
 
 struct Download {
     source: &'static str,
@@ -101,8 +105,20 @@ fn told(error: impl std::fmt::Display) -> String {
     format!("The speech model could not be downloaded: {error}")
 }
 
+fn is_whole(folder: &Path, name: &str, size: u64) -> bool {
+    fs::metadata(folder.join(name)).is_ok_and(|file| file.is_file() && file.len() == size)
+}
+
+/// Looks at the files too, so a deleted or cut-off one is offered for download again.
 pub fn is_installed(folder: &Path, language: Language) -> bool {
+    let whole = |download: &&Download| is_whole(folder, download.saved, download.size);
     folder.join(mark(language)).is_file()
+        && match language {
+            Language::English => {
+                whole(&&DETECTOR) && FILES.iter().all(|(name, size)| is_whole(folder, name, *size))
+            }
+            _ => downloads(language).iter().all(whole),
+        }
 }
 
 /// `progress` gets the bytes received so far.
@@ -111,9 +127,16 @@ pub fn install(folder: &Path, language: Language, progress: impl Fn(u64)) -> Res
     let mut before = 0;
     for download in downloads(language) {
         let to = folder.join(download.saved);
-        let part = folder.join(format!("{}.part", download.saved));
-        fetch(download, &part, |done| progress(before + done))?;
-        fs::rename(&part, &to).map_err(told)?;
+        // Kept from an earlier try, and checked then.
+        if !is_whole(folder, download.saved, download.size) {
+            let part = folder.join(format!("{}.part", download.saved));
+            let fetched = fetch(download, &part, |done| progress(before + done));
+            if fetched.is_err() {
+                let _ = fs::remove_file(&part); // Only wastes space if it stays.
+            }
+            fetched?;
+            fs::rename(&part, &to).map_err(told)?;
+        }
         before += download.size;
     }
     if language == Language::English {
@@ -176,11 +199,12 @@ fn unpack(archive: impl Read, folder: &Path) -> Result<(), String> {
     for entry in archive.entries().map_err(told)? {
         let mut entry = entry.map_err(told)?;
         let path = entry.path().map_err(told)?.into_owned();
-        let Some(index) = missing.iter().position(|name| path.file_name() == Some(name.as_ref()))
+        let Some(index) =
+            missing.iter().position(|(name, _)| path.file_name() == Some(name.as_ref()))
         else {
             continue;
         };
-        let mut file = File::create(folder.join(missing.remove(index))).map_err(told)?;
+        let mut file = File::create(folder.join(missing.remove(index).0)).map_err(told)?;
         io::copy(&mut entry, &mut file).map_err(told)?;
         file.sync_all().map_err(told)?;
         if missing.is_empty() {
@@ -200,26 +224,32 @@ pub fn recognizer(folder: &Path, language: Language) -> Result<OfflineRecognizer
     model.num_threads = 4;
     let (network, tokens) = match language {
         Language::English => {
-            model.whisper.encoder = path(folder, FILES[0]);
-            model.whisper.decoder = path(folder, FILES[1]);
+            model.whisper.encoder = path(folder, FILES[0].0);
+            model.whisper.decoder = path(folder, FILES[1].0);
             model.whisper.language = Some("en".into());
             model.whisper.task = Some("transcribe".into());
-            (None, FILES[2])
+            (None, FILES[2].0)
         }
         Language::Hindi => (Some(HINDI_MODEL.saved), HINDI_TOKENS.saved),
         Language::Telugu => (Some(TELUGU_MODEL.saved), TELUGU_TOKENS.saved),
     };
     model.nemo_ctc.model = network.and_then(|name| path(folder, name));
     model.tokens = path(folder, tokens);
-    OfflineRecognizer::create(&config)
-        .ok_or_else(|| format!("The {language:?} speech model can't be opened."))
+    OfflineRecognizer::create(&config).ok_or_else(|| {
+        // Without its mark and network, it is offered for download again.
+        let network = network.unwrap_or(FILES[0].0);
+        for name in [mark(language).as_str(), network] {
+            let _ = fs::remove_file(folder.join(name));
+        }
+        format!("The {language:?} speech model is damaged. Press Talk to download it again.")
+    })
 }
 
 /// Tells languages apart with the English model, which was trained on all of them.
 pub fn identifier(folder: &Path) -> Option<SpokenLanguageIdentification> {
     let mut config = SpokenLanguageIdentificationConfig::default();
-    config.whisper.encoder = path(folder, FILES[0]);
-    config.whisper.decoder = path(folder, FILES[1]);
+    config.whisper.encoder = path(folder, FILES[0].0);
+    config.whisper.decoder = path(folder, FILES[1].0);
     config.num_threads = 4;
     SpokenLanguageIdentification::create(&config)
 }
@@ -285,10 +315,27 @@ mod tests {
             packed
         };
         let folder = tempfile::tempdir().expect("a folder");
-        let all = pack(&["other", FILES[0], FILES[1], FILES[2]]);
+        let names = FILES.map(|(name, _)| name);
+        let all = pack(&["other", names[0], names[1], names[2]]);
         assert!(unpack(&all[..], folder.path()).is_ok());
-        assert!(FILES.iter().all(|name| folder.path().join(name).is_file()));
+        assert!(names.iter().all(|name| folder.path().join(name).is_file()));
         assert!(!folder.path().join("other").exists());
-        assert!(unpack(&pack(&FILES[..2])[..], folder.path()).is_err());
+        assert!(unpack(&pack(&names[..2])[..], folder.path()).is_err());
+    }
+
+    #[test]
+    fn a_damaged_model_does_not_count_as_installed() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let make = |name: &str, size| {
+            File::create(folder.path().join(name)).expect("made").set_len(size).expect("sized");
+        };
+        for download in downloads(Language::Hindi) {
+            make(download.saved, download.size);
+        }
+        assert!(!is_installed(folder.path(), Language::Hindi));
+        make(&mark(Language::Hindi), 0);
+        assert!(is_installed(folder.path(), Language::Hindi));
+        make(HINDI_MODEL.saved, 5);
+        assert!(!is_installed(folder.path(), Language::Hindi));
     }
 }

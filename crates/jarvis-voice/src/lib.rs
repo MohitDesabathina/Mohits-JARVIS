@@ -6,7 +6,7 @@ mod microphone;
 mod model;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -57,23 +57,38 @@ pub enum Progress {
 pub struct Voice {
     folder: PathBuf,
     signal: Mutex<Option<Arc<AtomicU8>>>,
+    /// Cancellations so far, so one that comes before the microphone opens still counts.
+    cancels: AtomicU64,
+    /// One model of each language loads at a time, however often Talk is pressed.
+    loading: [Arc<Mutex<()>>; 3],
     installing: Mutex<()>,
 }
 
 type Loading = (Language, JoinHandle<Result<OfflineRecognizer, String>>);
+
+/// A request to listen, made before the work begins.
+#[derive(Clone, Copy)]
+pub struct Ticket(u64);
 
 /// Frees the microphone for the next request however this one ends.
 struct Session<'a>(&'a Voice, Arc<AtomicU8>);
 
 impl Drop for Session<'_> {
     fn drop(&mut self) {
+        self.1.store(CANCELLED, Ordering::SeqCst); // Models still waiting to load needn't.
         *self.0.signal() = None;
     }
 }
 
 impl Voice {
     pub fn new(folder: PathBuf) -> Self {
-        Self { folder, signal: Mutex::new(None), installing: Mutex::new(()) }
+        Self {
+            folder,
+            signal: Mutex::default(),
+            cancels: AtomicU64::new(0),
+            loading: Default::default(),
+            installing: Mutex::default(),
+        }
     }
 
     pub fn is_installed(&self, language: Language) -> bool {
@@ -109,11 +124,16 @@ impl Voice {
         Ok(())
     }
 
+    pub fn ticket(&self) -> Ticket {
+        Ticket(self.cancels.load(Ordering::SeqCst))
+    }
+
     /// Records one request and returns its words, or `None` if nobody spoke or it was
     /// cancelled. It ends by itself after a pause. `score` says how well some words
     /// make sense, from 0 to 2, and settles which language was spoken.
     pub fn listen(
         &self,
+        ticket: Ticket,
         languages: &[Language],
         progress: impl Fn(Progress),
         score: impl Fn(&str) -> u8,
@@ -121,15 +141,17 @@ impl Voice {
         if languages.is_empty() || !self.missing(languages).is_empty() {
             return Err("Download the speech models first.".into());
         }
-        let session = self.begin()?;
+        let Some(session) = self.begin(ticket)? else { return Ok(None) };
         // Loading while the person talks hides the wait, and dropping the models
         // afterwards leaves no memory in use between requests.
-        let models = self.load(languages);
+        let models = self.load(languages, &session.1);
         let Some(speech) = self.record(&session.1, &progress)? else { return Ok(None) };
         progress(Progress::Transcribing);
-        let text = self.choose(&speech, models, score)?;
-        let cancelled = session.1.load(Ordering::SeqCst) == CANCELLED;
-        Ok(text.filter(|_| !cancelled))
+        let text = self.choose(&speech, models, score);
+        if session.1.load(Ordering::SeqCst) == CANCELLED {
+            return Ok(None);
+        }
+        text
     }
 
     /// The words in a recording at 16 kHz. See [`Self::listen`].
@@ -139,13 +161,22 @@ impl Voice {
         languages: &[Language],
         score: impl Fn(&str) -> u8,
     ) -> Result<Option<String>, String> {
-        self.choose(speech, self.load(languages), score)
+        let signal = Arc::new(AtomicU8::new(LISTENING));
+        self.choose(speech, self.load(languages, &signal), score)
     }
 
-    fn load(&self, languages: &[Language]) -> Vec<Loading> {
+    fn load(&self, languages: &[Language], signal: &Arc<AtomicU8>) -> Vec<Loading> {
         let load = |language: Language| {
-            let folder = self.folder.clone();
-            (language, thread::spawn(move || model::recognizer(&folder, language)))
+            let (folder, signal) = (self.folder.clone(), Arc::clone(signal));
+            let turn = Arc::clone(&self.loading[language as usize]);
+            let work = move || {
+                let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+                if signal.load(Ordering::SeqCst) == CANCELLED {
+                    return Err("Cancelled.".into());
+                }
+                model::recognizer(&folder, language)
+            };
+            (language, thread::spawn(work))
         };
         languages.iter().copied().map(load).collect()
     }
@@ -197,7 +228,9 @@ impl Voice {
 
     /// Ends the recording now and forgets it.
     pub fn cancel(&self) {
-        if let Some(signal) = self.signal().as_ref() {
+        let current = self.signal(); // Held, so a request can't begin in between.
+        self.cancels.fetch_add(1, Ordering::SeqCst);
+        if let Some(signal) = current.as_ref() {
             signal.store(CANCELLED, Ordering::SeqCst);
         }
     }
@@ -206,14 +239,18 @@ impl Voice {
         self.signal.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn begin(&self) -> Result<Session<'_>, String> {
+    /// `None` if it was cancelled before it began.
+    fn begin(&self, ticket: Ticket) -> Result<Option<Session<'_>>, String> {
         let mut current = self.signal();
         if current.is_some() {
             return Err("JARVIS is already listening.".into());
         }
+        if self.cancels.load(Ordering::SeqCst) != ticket.0 {
+            return Ok(None);
+        }
         let signal = Arc::new(AtomicU8::new(LISTENING));
         *current = Some(Arc::clone(&signal));
-        Ok(Session(self, signal))
+        Ok(Some(Session(self, signal)))
     }
 
     fn record(
@@ -314,20 +351,22 @@ mod tests {
     #[test]
     fn one_request_at_a_time_and_cancel_wins() {
         let voice = Voice::new(PathBuf::new());
-        let first = voice.begin().expect("free");
-        assert!(voice.begin().is_err());
+        let first = voice.begin(voice.ticket()).expect("free").expect("not cancelled");
+        assert!(voice.begin(voice.ticket()).is_err());
+        let early = voice.ticket();
         voice.cancel();
         voice.finish();
         assert_eq!(first.1.load(Ordering::SeqCst), CANCELLED);
         drop(first);
-        assert!(voice.begin().is_ok());
+        assert!(voice.begin(early).expect("free").is_none());
+        assert!(voice.begin(voice.ticket()).expect("free").is_some());
     }
 
     #[test]
     fn listening_needs_the_model() {
         let folder = tempfile::tempdir().expect("a folder");
         let voice = Voice::new(folder.path().into());
-        assert!(voice.listen(&Language::ALL, |_| (), |_| 0).is_err());
+        assert!(voice.listen(voice.ticket(), &Language::ALL, |_| (), |_| 0).is_err());
         assert!(voice.megabytes(&Language::ALL) > 400);
     }
 }
