@@ -98,7 +98,7 @@ impl Picture {
 }
 
 /// The most common shade.
-fn background(pixels: &[u8]) -> u8 {
+pub fn background(pixels: &[u8]) -> u8 {
     let mut counts = [0usize; 256];
     for pixel in pixels {
         counts[usize::from(*pixel)] += 1;
@@ -294,6 +294,7 @@ pub trait View {
 }
 
 /// New rows of a text, and where they were in the first picture's rows and columns.
+#[derive(Clone)]
 pub struct Strip {
     pub picture: Picture,
     pub left: usize,
@@ -511,7 +512,8 @@ pub struct Writer {
 }
 
 impl Writer {
-    pub fn write(&mut self, mut words: Vec<Word>) -> String {
+    /// `space` is the width of a space, if it is known better than from the words.
+    pub fn write(&mut self, mut words: Vec<Word>, space: Option<f32>) -> String {
         words.retain(|word| !word.text.is_empty());
         words.sort_by(|a, b| middle(a).total_cmp(&middle(b)));
         let height = quantile(words.iter().map(|w| w.bottom - w.top).collect(), 0.5).unwrap_or(1.0);
@@ -549,7 +551,7 @@ impl Writer {
                 line.sort_by(|a, b| a.left.total_cmp(&b.left));
                 let mut end = layout.margin;
                 for (index, word) in line.iter().enumerate() {
-                    let gap = (word.left - end) / layout.letter;
+                    let gap = (word.left - end) / space.unwrap_or(layout.letter);
                     let spaces = match (index, gap) {
                         (0, gap) => gap.round().max(0.0),
                         (_, gap) if gap < 0.35 => 0.0,
@@ -831,10 +833,10 @@ mod tests {
             word("done", 0, 2),
             word("next", 0, 4),
         ];
-        assert_eq!(writer.write(first), "fn main();\r\n    return total\r\ndone\r\n\r\nnext");
+        assert_eq!(writer.write(first, None), "fn main();\r\n    return total\r\ndone\r\n\r\nnext");
         let second = vec![word("column", 0, 6), word("other", 12, 6)];
-        assert_eq!(writer.write(second), "\r\n\r\ncolumn      other");
-        assert_eq!(writer.write(vec![]), "");
-        assert_eq!(writer.write(vec![word("end", 2, 7)]), "\r\n  end");
+        assert_eq!(writer.write(second, None), "\r\n\r\ncolumn      other");
+        assert_eq!(writer.write(vec![], None), "");
+        assert_eq!(writer.write(vec![word("end", 2, 7)], None), "\r\n  end");
     }
 }

@@ -4,6 +4,7 @@
 //! Windows' own text recognition read the new rows. Pictures stay in memory, on this
 //! computer. A window that keeps its picture from other programs is left alone.
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -31,7 +32,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::h;
 
+use super::fonts::Sheet;
 use super::told;
+use crate::letters::{Letters, Page as Learned};
 use crate::picture::{self, End, Picture, Strip, View, Word, Writer};
 use crate::retype::{Page, Typist};
 
@@ -40,6 +43,10 @@ const READING: Duration = Duration::from_secs(30);
 const READERS: usize = 3;
 /// Pages that wait to be read or typed. More would only fill the memory.
 const WAITING: usize = 12;
+/// Pages that were read and are typed only after more were, because later pages can
+/// correct what earlier ones taught about a letter.
+const LEARNING: usize = 12;
+const LARGER: usize = 2;
 const BORDER: usize = 24;
 const WHEEL_STEP: i32 = 120;
 
@@ -251,17 +258,9 @@ struct Watched {
     started: Instant,
 }
 
-static LOOKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static LOOKT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static OCRT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static OCRN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 impl View for Watched {
     fn look(&mut self) -> Result<Picture, String> {
-        let t = Instant::now();
-        let r = self.camera.shoot();
-        LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        LOOKT.fetch_add(t.elapsed().as_micros() as usize, std::sync::atomic::Ordering::Relaxed);
-        r
+        self.camera.shoot()
     }
     fn turn(&mut self, steps: i32) -> Result<(), String> {
         self.wheel.turn(steps)
@@ -279,7 +278,7 @@ impl View for Watched {
 
 type Read = Result<Vec<Word>, String>;
 
-fn recognise(engine: &OcrEngine, strip: &Strip, LARGER: usize) -> windows::core::Result<Vec<Word>> {
+fn recognise(engine: &OcrEngine, strip: &Strip) -> windows::core::Result<Vec<Word>> {
     let large = strip.picture.enlarged(LARGER, BORDER);
     let writer = DataWriter::new()?;
     writer.WriteBytes(&large.pixels)?;
@@ -324,20 +323,7 @@ fn read_strips(strips: &Mutex<Receiver<(Strip, SyncSender<Read>)>>) {
             let next = strips.lock().unwrap_or_else(PoisonError::into_inner).recv();
             let Ok((strip, answer)) = next else { break };
             let read = match &engine {
-                Ok(engine) => {
-                    let t = Instant::now();
-                    let r = recognise(engine, &strip, 2).map_err(told);
-                    dump(&strip, &r, 2);
-                    for x in [0usize; 0] {
-                        dump(&strip, &recognise(engine, &strip, x).map_err(told), x)
-                    }
-                    OCRN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    OCRT.fetch_add(
-                        t.elapsed().as_micros() as usize,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    r
-                }
+                Ok(engine) => recognise(engine, &strip).map_err(told),
                 Err(_) => Err("Windows' text recognition isn't installed. Add it in Settings, \
                                under Language & region."
                     .into()),
@@ -352,7 +338,9 @@ fn read_strips(strips: &Mutex<Receiver<(Strip, SyncSender<Read>)>>) {
 /// Types strips in their order while others are still being read.
 struct Desk<'a, P> {
     strips: SyncSender<(Strip, SyncSender<Read>)>,
-    waiting: std::collections::VecDeque<Receiver<Read>>,
+    waiting: VecDeque<(Strip, Receiver<Read>)>,
+    learned: VecDeque<Learned>,
+    letters: Letters<Sheet>,
     writer: Writer,
     typist: Typist<'a, P>,
 }
@@ -364,18 +352,28 @@ impl<P: Page> Desk<'_, P> {
         if self.typist.stopped() {
             return Err("You stopped this.".into());
         }
-        self.strips.send((strip, answer)).map_err(nobody)?;
-        self.waiting.push_back(read);
-        self.type_until(WAITING)
+        self.strips.send((strip.clone(), answer)).map_err(nobody)?;
+        self.waiting.push_back((strip, read));
+        self.type_until(WAITING, LEARNING)
     }
 
-    fn type_until(&mut self, waiting: usize) -> Result<(), String> {
+    fn type_until(&mut self, waiting: usize, learned: usize) -> Result<(), String> {
         while self.waiting.len() > waiting {
-            let Some(read) = self.waiting.pop_front() else { break };
+            let Some((strip, read)) = self.waiting.pop_front() else { break };
             let words = read
                 .recv_timeout(READING)
                 .map_err(|_| "Windows' text recognition stopped answering.")??;
-            let text: Vec<u16> = self.writer.write(words).encode_utf16().collect();
+            self.learned.push_back(self.letters.learn(&strip, words));
+            self.type_learned(learned)?;
+        }
+        self.type_learned(learned)
+    }
+
+    fn type_learned(&mut self, left: usize) -> Result<(), String> {
+        while self.learned.len() > left {
+            let Some(page) = self.learned.pop_front() else { break };
+            let (words, space) = self.letters.correct(page);
+            let text: Vec<u16> = self.writer.write(words, space).encode_utf16().collect();
             self.typist.add(&text)?;
         }
         Ok(())
@@ -395,17 +393,22 @@ pub fn type_what_shows<P: Page>(
         reader.spawn(move || read_strips(&queue)).map_err(|error| error.to_string())?;
     }
     drop(queue); // So that sending fails if every reader is gone.
-    let waiting = std::collections::VecDeque::new();
-    let mut desk = Desk { strips, waiting, writer: Writer::default(), typist };
+    let mut desk = Desk {
+        strips,
+        waiting: VecDeque::new(),
+        learned: VecDeque::new(),
+        letters: Letters::new(Sheet::new()?),
+        writer: Writer::default(),
+        typist,
+    };
     let read = scroll_through(window, &mut desk);
-    println!("TRACE looks {LOOKS:?} {LOOKT:?}us ocr {OCRN:?} {OCRT:?}us from_screen?");
     // What was seen before the scrolling ended early is typed. After trouble with typing
     // or recognising, no more is, because that would leave a hole.
     let end = match read {
-        Ok(end) => desk.type_until(0).map(|()| end),
+        Ok(end) => desk.type_until(0, 0).map(|()| end),
         Err(Trouble::Desk(why)) => Err(why),
         Err(Trouble::Window(why)) => {
-            Err(desk.type_until(0).err().map_or(why.clone(), |other| format!("{why} {other}")))
+            Err(desk.type_until(0, 0).err().map_or(why.clone(), |other| format!("{why} {other}")))
         }
     };
     let (source, target) = (from.name(), from.other().name());
@@ -436,61 +439,4 @@ fn scroll_through<P: Page>(window: HWND, desk: &mut Desk<'_, P>) -> Result<End, 
     let mut in_desk = false;
     let end = picture::read(&mut view, |strip| desk.take(strip).inspect_err(|_| in_desk = true));
     end.map_err(|why| if in_desk { Trouble::Desk(why) } else { Trouble::Window(why) })
-}
-
-fn dump(strip: &Strip, words: &Read, scale: usize) {
-    use std::io::Write as _;
-    static RUN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let Ok(folder) = std::env::var("JARVIS_DUMP") else { return };
-    RUN.get_or_init(|| {
-        let _ = std::fs::create_dir_all(&folder);
-        let mut out = std::fs::File::create(format!("{folder}/fonts.bin")).expect("f");
-        let sheet = super::letters::Sheet::new().expect("sheet");
-        let texts: Vec<String> = (33u8..127).map(|c| char::from(c).to_string()).collect();
-        for font in [
-            "Consolas", "Courier New", "Lucida Console", "Cascadia Mono", "Segoe UI", "Calibri",
-            "Arial", "Times New Roman", "Verdana", "Tahoma", "Cambria",
-        ] {
-            for (size, quality) in [
-                (128, 4u8),
-                (13, 4),
-                (14, 4),
-                (15, 4),
-                (13, 5),
-                (14, 5),
-                (15, 5),
-                (13, 6),
-                (14, 6),
-                (15, 6),
-            ] {
-                let widths = sheet.widths(font, size, &texts);
-                for ((text, p), w) in texts
-                    .iter()
-                    .zip(sheet.draw(
-                        font,
-                        size,
-                        &texts,
-                        windows::Win32::Graphics::Gdi::FONT_QUALITY(quality),
-                    ))
-                    .zip(widths)
-                {
-                    write!(out, "{font}\t{size}\t{quality}\t{text}\t{w}\n").expect("w");
-                    out.write_all(&p.pixels).expect("w");
-                }
-            }
-        }
-        String::new()
-    });
-    let folder = format!("{folder}/{}", std::env::var("JARVIS_RUN").unwrap_or_default());
-    let _ = std::fs::create_dir_all(&folder);
-    let name = format!("{folder}/{:07}", strip.down);
-    let mut file = std::fs::File::create(format!("{name}.pgm")).expect("file");
-    write!(file, "P5\n# {}\n{} {}\n255\n", strip.left, strip.picture.width, strip.picture.height)
-        .expect("w");
-    file.write_all(&strip.picture.pixels).expect("w");
-    let mut text = String::new();
-    for w in words.as_ref().map_or(&[][..], |w| &w[..]) {
-        text += &format!("{}\t{}\t{}\t{}\t{}\n", w.left, w.top, w.right, w.bottom, w.text);
-    }
-    std::fs::write(format!("{name}.{scale}.tsv"), text).expect("w");
 }

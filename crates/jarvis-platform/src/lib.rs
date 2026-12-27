@@ -1,6 +1,7 @@
 //! Carries out [`Action`]s on the computer and reports what it then observed.
 
 mod awake;
+mod letters;
 mod names;
 mod picture;
 mod retype;

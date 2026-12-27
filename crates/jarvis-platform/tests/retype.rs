@@ -219,9 +219,17 @@ fn from_a_chrome_page_to_notepad() {
 
 /// A page that only draws its text, and answers the wheel after a while, as a remote
 /// desktop does.
-fn from_a_picture(style: &str, delay_ms: usize) {
-    const LINES: usize = 1_000;
-    let (folder, text) = (TempDir::new().expect("a folder"), varied(LINES));
+/// Lines of the brief, which no part of the reading was made with.
+fn prose() -> String {
+    let cut = |line: &str| line.chars().take(58).collect::<String>().trim_end().to_string();
+    let lines = include_str!("../../../docs/BRIEF.md").trim().lines().take(1_000).map(cut);
+    lines.collect::<Vec<_>>().join("\n").trim_end().to_string()
+}
+
+/// `after` is what the page does once it has drawn its text.
+fn from_a_picture(style: &str, delay_ms: usize, text: &str, after: &str, most_wrong: f64) {
+    let folder = TempDir::new().expect("a folder");
+    let count = text.lines().count();
     let page = folder.path().join("page.html");
     let html = format!(
         "<meta charset=utf-8><title>drawn page</title>
@@ -235,6 +243,7 @@ fn from_a_picture(style: &str, delay_ms: usize) {
           pen.fillStyle = '#000'; pen.font = '{style}'; pen.textBaseline = 'top';
           for (let i = 0; i * pitch < innerHeight; i++)
             pen.fillText(lines[first + i] ?? '', 6, i * pitch + 2);
+          {after}
         }};
         onresize = draw; draw();
         onwheel = event => {{
@@ -252,41 +261,55 @@ fn from_a_picture(style: &str, delay_ms: usize) {
     unsafe { SetWindowPos(right.window, None, RIGHT, 0, 514, 740, SWP_NOZORDER) }.expect("larger");
     thread::sleep(Duration::from_secs(1));
     let left = empty_notepad(LEFT);
-    // SAFETY: tests run one at a time.
-    unsafe { env::set_var("JARVIS_RUN", format!("{}-{delay_ms}", style.replace(' ', "-"))) };
-    let said = retype(&format!("Picture ({style}, {delay_ms} ms)"), LINES);
+    let said = retype(&format!("Picture ({style}, {delay_ms} ms)"), count);
     let found = typed(&left, "Edit");
     let (wanted, found): (Vec<_>, Vec<_>) = (text.lines().collect(), found.lines().collect());
     let wrong: usize = wanted.iter().zip(&found).map(|(one, two)| distance(one, two)).sum();
     let share = wrong as f64 * 100.0 / text.len() as f64;
-    println!("{} of {LINES} lines, {wrong} letters wrong ({share:.2}%)", found.len());
+    println!("{} of {count} lines, {wrong} letters wrong ({share:.3}%)", found.len());
     let differ = wanted.iter().zip(&found).filter(|(one, two)| one != two);
     differ.take(12).for_each(|(one, two)| println!("  {one:?}\n  {two:?}"));
     said.expect("typed");
     assert_eq!(found.len(), wanted.len());
-    assert!(share < 5.0);
+    assert!(share <= most_wrong);
 }
 
 #[test]
 #[ignore = "opens and ends apps"]
 fn from_a_picture_to_notepad() {
-    from_a_picture("14px Consolas", 0);
+    from_a_picture("14px Consolas", 0, &varied(1_000), "", 0.1);
 }
 
 #[test]
 #[ignore = "opens and ends apps"]
 fn from_a_slow_picture_to_notepad() {
-    from_a_picture("14px Segoe UI", 80);
+    from_a_picture("14px Segoe UI", 80, &varied(1_000), "", 0.1);
 }
 
 #[test]
 #[ignore = "opens and ends apps"]
 fn from_a_picture_in_calibri() {
-    from_a_picture("15px Calibri", 0);
+    from_a_picture("15px Calibri", 0, &varied(1_000), "", 0.1);
 }
 
 #[test]
 #[ignore = "opens and ends apps"]
 fn from_a_picture_in_courier() {
-    from_a_picture("13px Courier New", 0);
+    from_a_picture("13px Courier New", 0, &varied(1_000), "", 0.1);
+}
+
+#[test]
+#[ignore = "opens and ends apps"]
+fn from_a_picture_of_prose() {
+    from_a_picture("15px Arial", 0, &prose(), "", 0.2);
+}
+
+/// As a remote desktop on a slow line may send it.
+#[test]
+#[ignore = "opens and ends apps"]
+fn from_a_compressed_picture() {
+    let compress = "const small = new Image();
+        small.onload = () => pen.drawImage(small, 0, 0);
+        small.src = canvas.toDataURL('image/jpeg', 0.8);";
+    from_a_picture("14px Segoe UI", 0, &varied(1_000), compress, 5.0);
 }
