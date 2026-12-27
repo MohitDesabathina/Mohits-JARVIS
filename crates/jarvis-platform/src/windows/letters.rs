@@ -2,20 +2,20 @@
 
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
-    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, FF_DONTCARE, FW_NORMAL, FillRect, GdiFlush, GetStockObject, HBITMAP, HBRUSH, HDC,
-    HGDIOBJ, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextAlign, SetTextColor, TA_BASELINE,
-    TRANSPARENT, TextOutW, WHITE_BRUSH,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CreateCompatibleDC,
+    CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+    FF_DONTCARE, FONT_QUALITY, FW_NORMAL, FillRect, GdiFlush, GetStockObject,
+    GetTextExtentPoint32W, HBITMAP, HBRUSH, HDC, HGDIOBJ, OUT_DEFAULT_PRECIS, SelectObject,
+    SetBkMode, SetTextAlign, SetTextColor, TA_BASELINE, TRANSPARENT, TextOutW, WHITE_BRUSH,
 };
 use windows::core::HSTRING;
 
 use crate::picture::Picture;
 
-const WIDTH: i32 = 160;
-const HEIGHT: i32 = 96;
+pub const WIDTH: i32 = 224;
+pub const HEIGHT: i32 = 192;
 /// The row that letters stand on.
-pub const BASELINE: i32 = 64;
+pub const BASELINE: i32 = 136;
 
 /// A small sheet of white paper to draw on.
 pub struct Sheet {
@@ -59,7 +59,13 @@ impl Sheet {
     }
 
     /// Each text drawn in this font, black on white, on [`BASELINE`].
-    pub fn draw(&self, font: &str, size: i32, texts: &[String]) -> Vec<Picture> {
+    pub fn draw(
+        &self,
+        font: &str,
+        size: i32,
+        texts: &[String],
+        quality: FONT_QUALITY,
+    ) -> Vec<Picture> {
         let font = HSTRING::from(font);
         // SAFETY: the font is freed after its last use, once another is selected.
         let font = unsafe {
@@ -75,7 +81,7 @@ impl Sheet {
                 DEFAULT_CHARSET,
                 OUT_DEFAULT_PRECIS,
                 CLIP_DEFAULT_PRECIS,
-                ANTIALIASED_QUALITY,
+                quality,
                 u32::from(FF_DONTCARE.0),
                 &font,
             )
@@ -89,11 +95,16 @@ impl Sheet {
             // `self`, and `GdiFlush` finishes the drawing.
             let colours = unsafe {
                 FillRect(self.memory, &raw const sheet, HBRUSH(GetStockObject(WHITE_BRUSH).0));
-                let _ = TextOutW(self.memory, 16, BASELINE, &text);
+                let _ = TextOutW(self.memory, 32, BASELINE, &text);
                 let _ = GdiFlush();
                 std::slice::from_raw_parts(self.pixels, (WIDTH * HEIGHT * 4) as usize)
             };
-            let pixels = colours.as_chunks::<4>().0.iter().map(|colour| colour[1]).collect();
+            let pixels = colours
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| ((u16::from(c[0]) + u16::from(c[1]) + u16::from(c[2])) / 3) as u8)
+                .collect();
             Picture { width: WIDTH as usize, height: HEIGHT as usize, pixels }
         };
         let drawn = texts.iter().map(one).collect();
@@ -103,6 +114,43 @@ impl Sheet {
             let _ = DeleteObject(font.into());
         }
         drawn
+    }
+}
+
+impl Sheet {
+    pub fn widths(&self, font: &str, size: i32, texts: &[String]) -> Vec<i32> {
+        let font = HSTRING::from(font);
+        unsafe {
+            let font = CreateFontW(
+                -size,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                FONT_QUALITY(4),
+                u32::from(FF_DONTCARE.0),
+                &font,
+            );
+            let before = SelectObject(self.memory, font.into());
+            let all = texts
+                .iter()
+                .map(|t| {
+                    let t: Vec<u16> = t.encode_utf16().collect();
+                    let mut s = windows::Win32::Foundation::SIZE::default();
+                    let _ = GetTextExtentPoint32W(self.memory, &t, &raw mut s);
+                    s.cx
+                })
+                .collect();
+            SelectObject(self.memory, before);
+            let _ = DeleteObject(font.into());
+            all
+        }
     }
 }
 

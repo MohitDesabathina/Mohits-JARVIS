@@ -328,7 +328,7 @@ fn read_strips(strips: &Mutex<Receiver<(Strip, SyncSender<Read>)>>) {
                     let t = Instant::now();
                     let r = recognise(engine, &strip, 2).map_err(told);
                     dump(&strip, &r, 2);
-                    for x in [3, 4] {
+                    for x in [0usize; 0] {
                         dump(&strip, &recognise(engine, &strip, x).map_err(told), x)
                     }
                     OCRN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -451,9 +451,30 @@ fn dump(strip: &Strip, words: &Read, scale: usize) {
             "Consolas", "Courier New", "Lucida Console", "Cascadia Mono", "Segoe UI", "Calibri",
             "Arial", "Times New Roman", "Verdana", "Tahoma", "Cambria",
         ] {
-            for size in 12..=17 {
-                for (text, p) in texts.iter().zip(sheet.draw(font, size, &texts)) {
-                    write!(out, "{font}\t{size}\t{text}\n").expect("w");
+            for (size, quality) in [
+                (128, 4u8),
+                (13, 4),
+                (14, 4),
+                (15, 4),
+                (13, 5),
+                (14, 5),
+                (15, 5),
+                (13, 6),
+                (14, 6),
+                (15, 6),
+            ] {
+                let widths = sheet.widths(font, size, &texts);
+                for ((text, p), w) in texts
+                    .iter()
+                    .zip(sheet.draw(
+                        font,
+                        size,
+                        &texts,
+                        windows::Win32::Graphics::Gdi::FONT_QUALITY(quality),
+                    ))
+                    .zip(widths)
+                {
+                    write!(out, "{font}\t{size}\t{quality}\t{text}\t{w}\n").expect("w");
                     out.write_all(&p.pixels).expect("w");
                 }
             }
