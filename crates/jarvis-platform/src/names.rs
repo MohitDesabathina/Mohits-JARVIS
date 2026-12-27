@@ -66,6 +66,8 @@ pub fn owns_window(wanted: &str, title: &str, program: &str) -> bool {
     let title = title.strip_prefix("Administrator: ").unwrap_or(title);
     let title = title.replace(['–', '—', '|'], "-");
     let app = title.rsplit_once(" - ").map_or(title.as_str(), |(_, app)| app);
+    // Such as "Visual Studio Code [Administrator]" or "Reader (64-bit)".
+    let app = app.split(['[', '(']).next().unwrap_or(app);
     words(program).concat() == wanted.concat() || app_words(app) == wanted
 }
 
@@ -113,6 +115,11 @@ mod tests {
         assert!(!owns_window("chrome", "Migration - Chrome rollout", "slack"));
         assert!(!owns_window("visual studio", "main.rs - Visual Studio Code", "code"));
         assert!(owns_window("visual studio code", "main.rs - Visual Studio Code", "code"));
+        assert!(owns_window(
+            "visual studio code",
+            "a - Visual Studio Code [Administrator]",
+            "code"
+        ));
         assert!(owns_window("teams", "Chat | Microsoft Teams", "ms-teams"));
         assert!(owns_window("powershell", "Administrator: Windows PowerShell", "windowsterminal"));
         assert!(owns_window("calculator", "Calculator", "ApplicationFrameHost"));

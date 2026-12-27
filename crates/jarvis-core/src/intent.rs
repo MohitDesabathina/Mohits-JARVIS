@@ -136,7 +136,9 @@ fn research(text: &str) -> Option<String> {
         ["research ", "search the web for ", "search online for ", "search for ", "look up "];
     // "Google Chrome is slow" is not a search.
     let google = || {
-        strip(text, &["google "]).filter(|rest| !rest.to_ascii_lowercase().starts_with("chrome"))
+        strip(text, &["google "]).filter(|rest| {
+            !rest.split(' ').next().is_some_and(|word| word.eq_ignore_ascii_case("chrome"))
+        })
     };
     strip(text, &prefixes).or_else(google).map(Into::into)
 }
@@ -194,24 +196,50 @@ fn delay(text: &str) -> Option<i64> {
 }
 
 /// Words that name a day or a repeat, which a bare "at 5 pm" would lose.
-const DAYS: &str = " monday tuesday wednesday thursday friday saturday sunday mon tue tues wed thu \
-    thur thurs fri sat sun day days daily week weeks weekly weekday weekdays weekend weekends \
-    month months monthly year years yearly every each tomorrow january february march april may \
-    june july august september october november december jan feb mar apr jun jul aug sep sept oct \
-    nov dec christmas ";
+const DAYS: &str = " monday tuesday wednesday thursday friday saturday sunday mon tue tues wed \
+    weds thu thur thurs fri sat sun day daily everyday week weekly weekday weekend fortnight \
+    fortnightly month monthly quarterly year yearly annually every each hourly nightly tomorrow \
+    tmr tmrw january february march april may june july august september october november december \
+    jan feb mar apr jun jul aug sep sept oct nov dec christmas easter ";
 
+const ORDINALS: &str = " first second third fourth fifth sixth seventh eighth ninth tenth eleventh \
+    twelfth thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth twentieth \
+    thirtieth last ";
+
+/// Whether the text names a day, as in "on Friday", "on the 5th" or "every day".
+/// "Friday's cake" does not.
 fn names_a_day(text: &str) -> bool {
-    text.split(|c: char| !c.is_alphanumeric() && c != '/').any(|word| {
-        let word = word.to_ascii_lowercase();
-        let is_date = word.starts_with(|c: char| c.is_ascii_digit())
-            && (word.contains('/') || ["st", "nd", "rd", "th"].iter().any(|e| word.ends_with(e)));
-        !word.is_empty() && (is_date || DAYS.contains(&format!(" {word} ")))
-    })
+    let text = text.to_ascii_lowercase().replace('\u{2019}', "'");
+    let listed = |list: &str, word: &str| !word.is_empty() && list.contains(&format!(" {word} "));
+    let words: Vec<_> = text
+        .split([' ', ','])
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|word| !word.is_empty() && !word.contains('\''))
+        .collect();
+    let on_the_nth = words.windows(3).any(|three| {
+        three[..2] == ["on", "the"] && three[2].split('-').any(|word| listed(ORDINALS, word))
+    });
+    on_the_nth
+        || words.iter().any(|word| {
+            let digits = word.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+            let is_nth = digits.parse::<u32>().is_ok()
+                && ["st", "nd", "rd", "th"].contains(&&word[digits.len()..]);
+            let is_date = word.chars().all(|c| c.is_ascii_digit() || "/-.".contains(c))
+                && (word.contains(['/', '-']) || word.matches('.').count() == 2);
+            is_nth
+                || is_date
+                || word.split('-').any(|part| {
+                    listed(DAYS, part) || part.strip_suffix('s').is_some_and(|p| listed(DAYS, p))
+                })
+        })
 }
 
-/// `what` is the rest of the reminder. If it names a day that `when` doesn't, there
-/// is no answer, because a reminder on the wrong day is worse than a question.
+/// `what` is the rest of the reminder. If it names a day there is no answer, because
+/// a reminder on the wrong day is worse than a question.
 fn moment(when: &str, what: &str, now: &Zoned) -> Option<Zoned> {
+    if names_a_day(what) {
+        return None;
+    }
     if let Some(minutes) = strip(when, &["in "]).and_then(delay) {
         return now.checked_add(minutes.minutes()).ok();
     }
@@ -231,21 +259,24 @@ fn moment(when: &str, what: &str, now: &Zoned) -> Option<Zoned> {
     if tomorrow {
         return at.checked_add(1.day()).ok();
     }
-    if !today && names_a_day(what) {
-        return None;
-    }
     if at > *now {
         return Some(at);
     }
     let what = what.to_ascii_lowercase();
-    let must_be_today = today || what.contains("today") || what.contains("tonight");
+    let must_be_today =
+        today || ["today", "tonight", "this "].iter().any(|word| what.contains(word));
     if must_be_today { None } else { at.checked_add(1.day()).ok() }
 }
 
 /// "remind me to X in 5 minutes", "remind me at 6pm to X".
 fn reminder(text: &str, now: &Zoned) -> Option<Intent> {
     let rest = strip(text, &["remind me "])?;
-    if strip(rest, &["what ", "how ", "why ", "who ", "where ", "which "]).is_some() {
+    if strip(
+        rest,
+        &["what ", "what's ", "how ", "why ", "who ", "who's ", "whose ", "where ", "which "],
+    )
+    .is_some()
+    {
         return None; // "remind me how tides work" asks for an answer.
     }
     Some(parse_reminder(rest, now).unwrap_or_else(|| {
@@ -436,6 +467,11 @@ mod tests {
                 "buy Friday's cake",
                 "2026-12-28T09:00",
             ),
+            (
+                "remind me to buy 2 cakes on the way at 6pm",
+                "buy 2 cakes on the way",
+                "2026-12-27T18:00",
+            ),
             ("remind me to call Sam at 18:15", "call Sam", "2026-12-27T18:15"),
         ] {
             let at = format!("{at}:00[America/New_York]").parse().expect("a valid time");
@@ -458,6 +494,16 @@ mod tests {
             "remind me to call Sam in 2 days at 6pm",
             "remind me to take my pills every day at 9am",
             "remind me tomorrow to call Sam at 6pm",
+            "remind me to call Sam the day after tomorrow at 9am",
+            "remind me to swim on mondays at 6pm",
+            "remind me to pay rent on the fifth at 6pm",
+            "remind me to pay rent on 2026-12-30 at 6pm",
+            "remind me to pay rent on 12-30 at 6pm",
+            "remind me to call Sam tmr at 6pm",
+            "remind me to stretch every day in 5 minutes",
+            "remind me on Friday to call Sam in 20 minutes",
+            "remind me to stretch every day tomorrow at 9am",
+            "remind me to call Sam this evening at 5pm",
             "remind me to call Sam at 5pm today",
             "remind me to call Sam today at 5pm",
         ] {

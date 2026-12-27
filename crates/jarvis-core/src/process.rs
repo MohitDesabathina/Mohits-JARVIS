@@ -182,7 +182,7 @@ mod tree {
     }
 
     /// Starts the tool, which `prepare` left suspended. Security software may have
-    /// added a thread of its own, so this resumes every thread.
+    /// added a thread of its own, so this resumes every thread. One may end meanwhile.
     fn resume(process: u32) -> io::Result<()> {
         let mut entry = THREADENTRY32 {
             dwSize: u32::try_from(size_of::<THREADENTRY32>()).map_err(io::Error::other)?,
@@ -196,10 +196,7 @@ mod tree {
             let mut found = Thread32First(threads, &raw mut entry);
             while found.is_ok() {
                 if entry.th32OwnerProcessID == process {
-                    result = resume_thread(entry.th32ThreadID);
-                    if result.is_err() {
-                        break;
-                    }
+                    result = resume_thread(entry.th32ThreadID).or(result);
                 }
                 found = Thread32Next(threads, &raw mut entry);
             }

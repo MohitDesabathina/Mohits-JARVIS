@@ -193,7 +193,12 @@ fn start_engine(app: &AppHandle) -> Startup {
 fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let engine = start_engine(app.handle());
     app.manage(engine.clone());
-    let Ok(engine) = engine else { return Ok(()) };
+    let Ok(engine) = engine else {
+        if let Some(window) = app.get_webview_window("main") {
+            window.set_title("JARVIS could not start")?;
+        }
+        return Ok(());
+    };
     watch_reminders(app.handle().clone(), Arc::clone(&engine));
 
     let stopper = Arc::clone(&engine);

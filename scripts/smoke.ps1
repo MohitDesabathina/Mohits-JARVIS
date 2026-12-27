@@ -21,7 +21,8 @@ function Start-Jarvis {
         Start-Sleep -Milliseconds 100
     }
     Assert (-not $app.HasExited) "JARVIS keeps running"
-    Assert ($app.MainWindowTitle -eq "Mohit's JARVIS") "its window opens"
+    # The title says so when the engine fails.
+    Assert ($app.MainWindowTitle -eq "Mohit's JARVIS") "its window opens and the engine started"
     Assert (Test-Path $database) "its data file exists"
     Write-Host "measured: window after $($watch.ElapsedMilliseconds) ms"
     $app
@@ -39,6 +40,7 @@ function Get-Tree($id) {
     Get-Process -Id $ids -ErrorAction SilentlyContinue
 }
 
+Assert (-not (Test-Path $database)) "this computer has no JARVIS data"
 $setup = Start-Process $Installer -ArgumentList "/S" -Wait -PassThru
 Assert ($setup.ExitCode -eq 0) "the installer succeeds"
 Assert (Test-Path $exe) "the program is installed for this user only"

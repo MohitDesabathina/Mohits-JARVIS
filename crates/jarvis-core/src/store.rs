@@ -229,14 +229,21 @@ const COMMON: &str = " the and for are was were has had have that this these tho
     many one two new out now too very use used using want need know tell give show best good \
     better way thing things say says said been being also only really please explain describe \
     don dont doesn didn isn aren wasn weren won wouldn couldn shouldn hasn haven hadn ain \
-    first last next work works working people person time times day days today year years \
+    mustn needn first last next time times day days today year years \
     think thought long great right sure still even ever never always because ";
 
-/// Quotes each telling word, so no input can be read as full-text query syntax.
-fn match_any(text: &str) -> String {
-    let words = text.split(|c: char| !c.is_alphanumeric()).filter(|word| {
-        word.chars().count() > 2 && !COMMON.contains(&format!(" {} ", word.to_lowercase()))
-    });
+fn memory(row: &Row<'_>) -> rusqlite::Result<Memory> {
+    Ok(Memory { id: row.get(0)?, text: row.get(1)?, created_at: row.get(2)? })
+}
+
+fn is_telling(word: &str) -> bool {
+    word.chars().count() > 2 && !COMMON.contains(&format!(" {} ", word.to_lowercase()))
+}
+
+/// Quotes each word, so no input can be read as full-text query syntax.
+fn match_any(text: &str, keep: impl Fn(&str) -> bool) -> String {
+    let words =
+        text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty() && keep(word));
     words.take(30).map(|word| format!("\"{word}\"")).collect::<Vec<_>>().join(" OR ")
 }
 
@@ -622,24 +629,30 @@ impl Store {
     }
 
     /// Memories about `topic`, best first, or the newest ones for an empty topic.
+    /// What the person asked to see: every memory, or those about a topic.
     pub fn recall(&self, topic: &str, limit: i64) -> Result<Vec<Memory>> {
-        let read = |row: &Row<'_>| {
-            Ok(Memory { id: row.get(0)?, text: row.get(1)?, created_at: row.get(2)? })
-        };
-        let query = match_any(topic);
+        if !topic.trim().is_empty() {
+            return self.search(&match_any(topic, |_| true), limit);
+        }
+        let sql = "SELECT rowid, text, created_at FROM memories ORDER BY rowid DESC LIMIT ?1";
+        let mut statement = self.db.prepare_cached(sql)?;
+        Ok(statement.query_map([limit], memory)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Memories to send with a question. Common words alone never select one.
+    pub fn relevant(&self, question: &str, limit: i64) -> Result<Vec<Memory>> {
+        self.search(&match_any(question, is_telling), limit)
+    }
+
+    fn search(&self, query: &str, limit: i64) -> Result<Vec<Memory>> {
         if query.is_empty() {
-            if !topic.trim().is_empty() {
-                return Ok(Vec::new());
-            }
-            let sql = "SELECT rowid, text, created_at FROM memories ORDER BY rowid DESC LIMIT ?1";
-            let mut statement = self.db.prepare_cached(sql)?;
-            return Ok(statement.query_map([limit], read)?.collect::<rusqlite::Result<_>>()?);
+            return Ok(Vec::new());
         }
         let mut statement = self.db.prepare_cached(
             "SELECT rowid, text, created_at FROM memories WHERE memories MATCH ?1
              ORDER BY rank LIMIT ?2",
         )?;
-        Ok(statement.query_map(params![query, limit], read)?.collect::<rusqlite::Result<_>>()?)
+        Ok(statement.query_map(params![query, limit], memory)?.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn forget(&mut self, id: i64) -> Result<()> {
@@ -916,10 +929,14 @@ mod tests {
     fn a_common_word_does_not_match_a_memory() {
         let (mut store, _folder) = open();
         store.remember("the clinic said my test was positive").expect("saved");
-        assert!(store.recall("what was the capital of France", 5).expect("found").is_empty());
+        assert!(store.relevant("what was the capital of France", 5).expect("found").is_empty());
         store.remember("I don't want my parents to know I lost my job").expect("saved");
-        assert!(store.recall("Why don't magnets stick to wood?", 5).expect("found").is_empty());
-        assert_eq!(store.recall("which clinic was it?", 5).expect("found").len(), 1);
+        assert!(store.relevant("Why don't magnets stick to wood?", 5).expect("found").is_empty());
+        assert_eq!(store.relevant("which clinic was it?", 5).expect("found").len(), 1);
+        store.remember("I work at Acme").expect("saved");
+        assert_eq!(store.relevant("where do I work?", 5).expect("found").len(), 1);
+        store.remember("Today is my birthday").expect("saved");
+        assert_eq!(store.recall("today", 5).expect("found").len(), 1);
     }
 
     #[test]
@@ -928,7 +945,7 @@ mod tests {
         store.remember("I prefer Java").expect("saved");
         store.remember("i prefer java").expect("saved");
         store.remember("My sister lives in Pune").expect("saved");
-        let found = store.recall("which language, Java or Go?", 5).expect("found");
+        let found = store.relevant("which language, Java or Go?", 5).expect("found");
         assert_eq!(found.len(), 1);
         store.forget(found[0].id).expect("forgotten");
         assert!(store.recall("java", 5).expect("found").is_empty());
