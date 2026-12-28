@@ -4,6 +4,7 @@
 //! what each recording says and what JARVIS would do. The models are downloaded into
 //! MODELS if they aren't there. The recordings must be 16 kHz, one channel.
 
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use jarvis_core::intent::{Action, Intent, parse};
@@ -22,7 +23,7 @@ fn main() -> Result<(), String> {
     let mut arguments = std::env::args().skip(1);
     let models = arguments.next().ok_or("Give the folder for the models.")?;
     let voice = Voice::new(models.into());
-    voice.install(&Language::ALL, |percent| eprint!("\r{percent}%"))?;
+    voice.install(&Language::ALL, &AtomicBool::new(false), |percent| eprint!("\r{percent}%"))?;
     for file in arguments {
         let sound = sherpa_onnx::Wave::read(&file).ok_or(format!("{file} can't be read"))?;
         let started = Instant::now();

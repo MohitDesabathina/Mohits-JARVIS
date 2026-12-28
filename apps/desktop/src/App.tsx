@@ -264,10 +264,13 @@ export function App() {
                 <button onClick={() => setOffer(false)}>Not now</button>
               </>
             ) : (
-              <label>
-                Downloading speech understanding: {download}%
-                <progress max={100} value={download} />
-              </label>
+              <>
+                <label>
+                  Downloading speech understanding: {download}%
+                  <progress max={100} value={download} />
+                </label>
+                <button onClick={() => act(api.stopDownload())}>Stop</button>
+              </>
             )}
           </div>
         )}

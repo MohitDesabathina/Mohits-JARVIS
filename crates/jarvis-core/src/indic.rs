@@ -642,8 +642,7 @@ fn reminder(body: &str, now: &Zoned) -> Option<Intent> {
     };
     words.drain(index..next);
     // A second time, which setting only the first would lose, or "after" something else.
-    let more =
-        [MINUTES, HOURS, CLOCK, &LATER[..], &["అరగంట", "araganta", "बजकर", "bajkar"]].concat();
+    let more = [MINUTES, HOURS, CLOCK, LATER, &["అరగంట", "araganta", "बजकर", "bajkar"]].concat();
     if words.iter().any(|word| is(word, &more) || word.contains(':')) {
         return None;
     }

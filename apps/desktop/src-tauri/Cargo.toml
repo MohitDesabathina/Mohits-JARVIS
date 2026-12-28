@@ -15,10 +15,10 @@ tauri-build = { version = "2", features = [] }
 jarvis-core = { path = "../../../crates/jarvis-core" }
 jarvis-platform = { path = "../../../crates/jarvis-platform" }
 jarvis-voice = { path = "../../../crates/jarvis-voice" }
+notify-rust = "4"
 serde = { version = "1", features = ["derive"] }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-global-shortcut = "2"
-tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"

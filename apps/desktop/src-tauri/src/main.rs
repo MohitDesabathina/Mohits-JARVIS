@@ -1,6 +1,7 @@
 //! The desktop shell: a window, a tray icon and a shortcut around the engine.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,7 +17,6 @@ use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, async_runtime};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt as _, ShortcutState};
-use tauri_plugin_notification::NotificationExt as _;
 
 const STOP_SHORTCUT: &str = "Ctrl+Alt+Backspace";
 const TALK_SHORTCUT: &str = "Ctrl+Alt+Space";
@@ -29,6 +29,9 @@ const REMINDER_CHECK: Duration = Duration::from_secs(5);
 type Startup = Result<Arc<Engine>, String>;
 /// Present while JARVIS keeps the computer awake.
 type KeptAwake = Arc<Mutex<Option<Awake>>>;
+/// Set to end a download.
+#[derive(Clone, Default)]
+struct StopDownload(Arc<AtomicBool>);
 type Shared<'a> = State<'a, Startup>;
 type Reply<T> = Result<T, String>;
 
@@ -124,15 +127,23 @@ async fn install_speech(
     app: AppHandle,
     engine: Shared<'_>,
     voice: State<'_, Arc<Voice>>,
+    stop: State<'_, StopDownload>,
 ) -> Reply<()> {
     let voice = Arc::clone(&voice);
+    let stop = Arc::clone(&stop.0);
+    stop.store(false, Ordering::SeqCst);
     away(engine, move |engine| {
         let (_, languages) = languages(engine)?;
-        Ok(voice.install(&languages, |percent| {
+        Ok(voice.install(&languages, &stop, |percent| {
             let _ = app.emit("speech-download", percent); // Fails only while closing.
         }))
     })
     .await?
+}
+
+#[tauri::command]
+fn stop_download(stop: State<'_, StopDownload>) {
+    stop.0.store(true, Ordering::SeqCst);
 }
 
 /// Listens to one request and submits it, as if it was typed. False if nobody spoke
@@ -256,6 +267,20 @@ fn show(app: &AppHandle) {
     }
 }
 
+/// Reports a failure, which Tauri's own notification plugin doesn't.
+fn announce(app: &AppHandle, text: &str) -> Reply<()> {
+    let mut notice = notify_rust::Notification::new();
+    notice.summary("Reminder from JARVIS").body(text);
+    // Windows accepts only the name of an installed app here.
+    #[cfg(windows)]
+    if !tauri::is_dev() {
+        notice.app_id(&app.config().identifier);
+    }
+    #[cfg(not(windows))]
+    let _ = app;
+    notice.show().map(drop).map_err(told)
+}
+
 fn watch_reminders(app: AppHandle, engine: Arc<Engine>) {
     thread::spawn(move || {
         loop {
@@ -263,9 +288,7 @@ fn watch_reminders(app: AppHandle, engine: Arc<Engine>) {
             match due {
                 Ok(due) => {
                     for reminder in &due {
-                        let notice = app.notification().builder();
-                        let notice = notice.title("Reminder from JARVIS").body(&reminder.text);
-                        if let Err(error) = notice.show() {
+                        if let Err(error) = announce(&app, &reminder.text) {
                             eprintln!("a reminder could not be announced: {error}");
                             if let Err(error) = engine.store().announce_again(reminder.id) {
                                 eprintln!("and it can't be tried again: {error}");
@@ -300,6 +323,7 @@ fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let models = app.path().app_local_data_dir().unwrap_or_default().join("speech");
     let voice = Arc::new(Voice::new(models));
     app.manage(voice);
+    app.manage(StopDownload::default());
     let Ok(engine) = engine else {
         if let Some(window) = app.get_webview_window("main") {
             window.set_title("JARVIS could not start")?;
@@ -366,7 +390,6 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
         .plugin(tauri_plugin_autostart::Builder::new().build())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .setup(set_up)
         // A reloaded window doesn't know that it was listening.
@@ -400,8 +423,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             snapshot, submit, stop_all, stop, approve, speech, set_speech_language, install_speech,
-            listen, finish_listening, set_owner, forget, delete_reminder, clear_history,
-            starts_with_computer, set_starts_with_computer, keeps_awake, set_keeps_awake
+            stop_download, listen, finish_listening, set_owner, forget, delete_reminder,
+            clear_history, starts_with_computer, set_starts_with_computer, keeps_awake,
+            set_keeps_awake
         ])
         .run(tauri::generate_context!());
     if let Err(error) = result {

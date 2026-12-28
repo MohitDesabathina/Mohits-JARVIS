@@ -258,6 +258,15 @@ fn app_words(name: &str) -> Vec<String> {
 /// with no parts, must be the app's whole name. So "Visual Studio Code" is not
 /// "Visual Studio", and a document that mentions an app is not a match.
 pub fn owns_window(wanted: &str, title: &str, program: &str) -> bool {
+    // Apps whose windows and programs go by another name.
+    let program_of = [("outlook (classic)", "outlook"), ("terminal", "windowsterminal")];
+    if program_of.iter().any(|(app, file)| wanted.eq_ignore_ascii_case(app) && program == *file) {
+        return true;
+    }
+    let folders = ["downloads", "documents", "desktop", "pictures", "music", "videos"];
+    if program == "explorer" && folders.contains(&wanted.to_lowercase().as_str()) {
+        return title.split(" - ").next().is_some_and(|name| name.eq_ignore_ascii_case(wanted));
+    }
     let wanted = app_words(wanted);
     if wanted.is_empty() {
         return false;
@@ -381,6 +390,11 @@ mod tests {
         assert!(owns_window("teams", "Chat | Microsoft Teams", "ms-teams"));
         assert!(owns_window("powershell", "Administrator: Windows PowerShell", "windowsterminal"));
         assert!(owns_window("calculator", "Calculator", "ApplicationFrameHost"));
+        assert!(owns_window("Outlook (classic)", "Inbox - Mohit - Outlook", "outlook"));
+        assert!(!owns_window("Outlook (classic)", "Mail - Mohit - Outlook", "olk"));
+        assert!(owns_window("Terminal", "C:\\Users", "windowsterminal"));
+        assert!(owns_window("Downloads", "Downloads - File Explorer", "explorer"));
+        assert!(!owns_window("Downloads", "Work - File Explorer", "explorer"));
         assert!(!owns_window("", "Anything", "any"));
     }
 

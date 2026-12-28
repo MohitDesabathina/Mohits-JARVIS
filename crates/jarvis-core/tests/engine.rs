@@ -255,3 +255,19 @@ fn a_yes_answers_only_a_question_just_asked() {
     world.say("yes");
     world.until("closed", || world.engine.store().task(new).expect("a task").state == "succeeded");
 }
+
+#[test]
+fn a_doubtful_reminder_is_set_only_after_a_yes() {
+    let world = World::new();
+    let asked = world.say("remind me before my flight at 11:59 pm");
+    assert_eq!(asked.state, "awaiting_approval");
+    assert!(world.engine.store().reminders().expect("reminders").is_empty());
+    world.say("no");
+    assert!(world.engine.store().reminders().expect("reminders").is_empty());
+    world.say("remind me before my flight at 11:59 pm");
+    world.say("yes");
+    let reminders = world.engine.store().reminders().expect("reminders");
+    assert_eq!(reminders.len(), 1);
+    assert_eq!(reminders[0].text, "before my flight");
+    assert!(world.actions().is_empty(), "the computer isn't asked to do it");
+}

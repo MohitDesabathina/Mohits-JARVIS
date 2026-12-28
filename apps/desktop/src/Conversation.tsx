@@ -44,7 +44,8 @@ function Status({ task, act }: { task: Task; act: Act }) {
       return (
         <div className="approval" role="alert">
           <p>
-            <strong>{task.effect}?</strong> Unsaved work in it could be lost.
+            <strong>{task.effect}?</strong>
+            {task.effect?.startsWith("Close ") && " Unsaved work in it could be lost."}
           </p>
           <button className="primary" onClick={() => act(api.approve(task.id))}>
             Yes, go ahead

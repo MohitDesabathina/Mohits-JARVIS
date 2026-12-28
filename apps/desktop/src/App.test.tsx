@@ -247,3 +247,25 @@ test("the stop shortcut silences JARVIS and leaves no complaint", async () => {
   expect(vi.mocked(speechSynthesis.cancel).mock.calls.length).toBeGreaterThan(before);
   expect(screen.queryByRole("alert")).toBeNull();
 });
+
+test("a download can be stopped", async () => {
+  downloadMb = 500;
+  render(<App />);
+  await press("Talk");
+  const answer = bridge.invoke.getMockImplementation();
+  bridge.invoke.mockImplementation((command: string) =>
+    command === "install_speech" ? new Promise(() => undefined) : answer?.(command),
+  );
+  await press("Download");
+  await press("Stop");
+  expect(bridge.invoke).toHaveBeenCalledWith("stop_download");
+});
+
+test("only closing warns about unsaved work", async () => {
+  data.tasks = [
+    task({ kind: "action", state: "awaiting_approval", answer: null, effect: "Remind you today at 6:00 PM: call" }),
+  ];
+  render(<App />);
+  expect(await screen.findByText("Remind you today at 6:00 PM: call?")).toBeTruthy();
+  expect(screen.queryByText(/Unsaved work/)).toBeNull();
+});

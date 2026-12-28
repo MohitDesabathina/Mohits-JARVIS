@@ -49,6 +49,7 @@ export const api = {
   speech: () => invoke<Speech>("speech"),
   setSpeechLanguage: (language: Language) => invoke<void>("set_speech_language", { language }),
   installSpeech: () => invoke<void>("install_speech"),
+  stopDownload: () => invoke<void>("stop_download"),
   /** Hears and submits one request. False if nobody spoke or it was stopped. */
   listen: () => invoke<boolean>("listen"),
   finishListening: () => invoke<void>("finish_listening"),

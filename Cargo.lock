@@ -922,9 +922,6 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
-dependencies = [
- "serde_core",
-]
 
 [[package]]
 name = "derive_more"
@@ -2058,6 +2055,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jarvis-download"
+version = "0.2.0"
+dependencies = [
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "ureq 3.6.1",
+]
+
+[[package]]
 name = "jarvis-platform"
 version = "0.2.0"
 dependencies = [
@@ -2074,12 +2081,11 @@ dependencies = [
  "bzip2 0.6.1",
  "cpal",
  "jarvis-core",
+ "jarvis-download",
  "jiff",
- "sha2 0.10.9",
  "sherpa-onnx",
  "tar",
  "tempfile",
- "ureq 3.6.1",
 ]
 
 [[package]]
@@ -2499,12 +2505,12 @@ dependencies = [
  "jarvis-core",
  "jarvis-platform",
  "jarvis-voice",
+ "notify-rust",
  "serde",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
  "tauri-plugin-global-shortcut",
- "tauri-plugin-notification",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
 ]
@@ -3274,7 +3280,6 @@ version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
- "chacha20",
  "getrandom 0.4.4",
  "rand_core",
 ]
@@ -4295,26 +4300,6 @@ dependencies = [
  "tauri",
  "tauri-plugin",
  "thiserror 2.0.24",
-]
-
-[[package]]
-name = "tauri-plugin-notification"
-version = "2.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14a226bfb8189ec4ab2c1936e66330ad06c44d9f6c54a674338208491dee177f"
-dependencies = [
- "log",
- "notify-rust",
- "rand",
- "serde",
- "serde_json",
- "serde_repr",
- "tauri",
- "tauri-plugin",
- "thiserror 2.0.24",
- "time",
- "url",
- "zbus 5.19.0",
 ]
 
 [[package]]
