@@ -41,7 +41,7 @@ use super::fonts::Sheet;
 use super::told;
 use crate::follow::{Differences, Follower, Goal};
 use crate::letters::Letters;
-use crate::picture::{self, End, Picture, Strip, View, Word, Writer};
+use crate::picture::{self, End, NO_PLACE, Picture, Strip, View, Word, Writer};
 use crate::retype::{self, Page, Typist};
 
 /// Longer than recognising one page can take.
@@ -610,6 +610,14 @@ impl<P: Page> Use<'_, P> {
         }
     }
 
+    /// What was typed, if that is still all there is.
+    fn held(&self) -> Result<Vec<u16>, String> {
+        match self {
+            Self::Type(typist) | Self::GoOn(_, typist) => typist.held(),
+            Self::Check(_) => Err("Nothing was to be typed.".into()),
+        }
+    }
+
     fn so_far(&self) -> Option<String> {
         match self {
             Self::Type(typist) | Self::GoOn(_, typist) => Some(typist.so_far()),
@@ -632,9 +640,6 @@ fn type_rest<P: Page>(
     }
     typist.add(rest)
 }
-
-const NO_PLACE: &str =
-    "I can't tell where the text that was typed already ends in the other window";
 
 fn no_place(why: String) -> String {
     let why = if why.is_empty() { why } else { format!("{why} ") };
@@ -772,6 +777,7 @@ pub fn type_what_shows<P: Page>(
     // It also serves for the check, so the mouse is taken only once.
     let mut view = Watched::new(window, is_browser, stop)?;
     let mut from_start = false;
+    let mut searches = 0;
     let (desk, end) = loop {
         let text = if goes_on {
             let (goal, above) = if from_start {
@@ -785,7 +791,18 @@ pub fn type_what_shows<P: Page>(
             Use::Type(Typist::new(target, to, stop)?)
         };
         let mut desk = Desk::new(text, LARGER, stop)?;
-        let end = read_all(&mut view, &mut desk);
+        let go = |view: &mut Watched<'_>, again: bool| {
+            if again {
+                let typed = desk.text.held()?;
+                let known = String::from_utf16_lossy(&typed);
+                let follower = Box::new(Follower::new(&known, Goal::GoOn, ABOVE_TO_GO_ON));
+                let typist = Typist::after(typed, target, to, stop)?;
+                desk = Desk::new(Use::GoOn(follower, typist), LARGER, stop)?;
+                searches += 1;
+            }
+            read_all(view, &mut desk)
+        };
+        let end = picture::read_on(&mut view, go, || target.length());
         // The place may be out of view: a stop leaves what was seen but not typed yet. If
         // nothing was typed, the text can be followed from its beginning.
         let lost = end.as_ref().is_err_and(|why| why.contains(NO_PLACE));
@@ -825,8 +842,13 @@ pub fn type_what_shows<P: Page>(
              {target_name} one.{how}"
         )
     };
+    let done = match searches {
+        0 => done,
+        1 => format!("{done} On the way I lost my place once and found it again."),
+        _ => format!("{done} On the way I lost my place and found it again."),
+    };
     let typed = target.read();
-    let went_on = goes_on && target.length()? > before;
+    let went_on = searches > 0 || goes_on && target.length()? > before;
     let found = typed.and_then(|text| check(&mut view, &text, end == End::Scrolled, stop));
     retype::checked(&done, went_on, from, found)
 }
