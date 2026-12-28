@@ -60,6 +60,8 @@ strong hardware, or an online service that gets the screen, which Mohit doesn't 
 - "I lost my place in that window" stopped Mohit's run at 1,048 lines (2026-12-28, 657deb8).
   Which app it was isn't known. Late images and pages drawn in parts cause it in tests, and
   JARVIS gets over those now. An image that fills the window can still end a run.
+  A window that pauses for more than 2 seconds in the middle of drawing a page can still
+  give wrong lines, and the check after typing is what may find them.
 - From a picture, the right end of a line that is longer than all before it can be missed if
   it first shows on the last turn of the wheel: once in about 1,500 random test pages.
 - Going on after a stop, from a picture, can still mix two records of the same form where

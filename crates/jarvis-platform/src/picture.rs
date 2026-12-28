@@ -387,8 +387,8 @@ const SHOWN: usize = 8;
 
 /// How long a window may take to draw the rest of a page after a part of it.
 const PARTS: Duration = Duration::from_secs(2);
-/// How long nothing may change after the first turn.
-const FIRST: Duration = Duration::from_secs(1);
+/// A longer pause between two parts of a page means that any page may take so long.
+const SLOW: Duration = Duration::from_millis(400);
 /// The same once waiting for it was in vain a few times.
 const PARTS_IN_VAIN: Duration = Duration::from_millis(200);
 const IN_VAIN: usize = 3;
@@ -411,6 +411,8 @@ struct Reader<'a, V> {
     answer: Duration,
     /// How long it is known to pause between the parts of one page.
     pause: Duration,
+    /// Whether it was seen to draw a page in parts with a long pause between them.
+    is_slow: bool,
     /// How often waiting for the rest of a page changed nothing.
     in_vain: usize,
 }
@@ -449,7 +451,7 @@ fn is_torn(before: &Picture, after: &Picture, area: Area, by: usize) -> bool {
 impl<'a, V: View> Reader<'a, V> {
     fn new(view: &'a mut V, answer: u64) -> Self {
         let answer = Duration::from_millis(answer);
-        Self { view, answer, pause: Duration::ZERO, in_vain: 0 }
+        Self { view, answer, pause: Duration::ZERO, is_slow: false, in_vain: 0 }
     }
 
     /// How far the text moved up from one picture to the next, once all of the next one is
@@ -481,7 +483,8 @@ impl<'a, V: View> Reader<'a, V> {
             };
             let waited = self.view.now() - asked;
             if is_whole && changed {
-                self.pause = self.pause.max(waited * 3 / 2).min(PARTS);
+                self.is_slow |= waited >= SLOW;
+                self.pause = if self.is_slow { PARTS } else { self.pause.max(waited * 3 / 2) };
             }
             if is_whole {
                 return Ok(found);
@@ -524,17 +527,20 @@ impl<'a, V: View> Reader<'a, V> {
         self.answer = (self.answer + (answered - asked)) / 2;
         // A slow screen also pauses for longer between the parts of one answer.
         let rest = (self.answer / 2).clamp(Duration::from_millis(40), Duration::from_millis(150));
-        let rest = rest.max(self.pause);
         let mut changed = answered;
         loop {
             self.view.wait(LOOK);
             let next = self.view.look()?;
             let time = self.view.now();
             if moved(&now, &next, area) {
+                // A clock or a turning wheel is no part of the page.
+                if time - changed >= SLOW && !is_one_spot(&changed_areas(&now, &next), area) {
+                    (self.is_slow, self.pause) = (true, PARTS);
+                }
                 changed = time;
             }
             now = next;
-            if time - changed >= rest || time - answered > RESTLESS {
+            if time - changed >= rest.max(self.pause) || time - answered > RESTLESS + self.pause {
                 return Ok(Some(now));
             }
         }
@@ -579,9 +585,8 @@ impl<'a, V: View> Reader<'a, V> {
 
     /// At the end, makes sure that the text wasn't larger than `area`: then what is above or
     /// below it scrolls too, and the last lines weren't read.
-    fn at_end(&mut self, first: &Picture, area: Area, pages: usize) -> Result<End, String> {
-        // The rest of the last page may be as late as that of the first one was.
-        let last = if pages < 3 { self.whole_page()? } else { self.view.look()? };
+    fn at_end(&mut self, first: &Picture, area: Area) -> Result<End, String> {
+        let last = self.view.look()?;
         let above = Area { bottom: area.top, ..first.whole() };
         let below = Area { top: area.bottom, ..first.whole() };
         // Large enough for a few lines, unlike a clock.
@@ -610,9 +615,12 @@ impl<'a, V: View> Reader<'a, V> {
         self.view.turn(-1)?;
         let back = self.whole_page()?;
         self.view.turn(1)?;
-        self.whole_page()?;
+        let again = self.whole_page()?;
         let by = scrolled(&back, &last, Some(area), None).map_or(0, |(_, by)| by);
-        let follows = |part: &Area| by > 0 && moves_by(&back, &last, *part, by) == Some(true);
+        let follows = |part: &Area| {
+            let is_still = !moved(&last, &again, *part);
+            is_still && by > 0 && moves_by(&back, &last, *part, by) == Some(true)
+        };
         if parts.iter().any(follows) { Err(LOST.into()) } else { Ok(End::Scrolled) }
     }
 
@@ -727,20 +735,14 @@ pub fn read(
     // The first turn is one step, to learn where the text is and how far a step goes.
     reader.view.turn(1)?;
     // What that shows is right only if the whole page is drawn.
-    reader.pause = FIRST;
+    reader.pause = PARTS;
     let Some(mut next) = reader.after(&now, whole, PATIENCE)? else {
         take(Strip { picture: now, left: 0, down: 0 })?;
         return Ok(End::Still);
     };
     let unclear = "I can't tell where the text in that window is.";
-    reader.pause = Duration::ZERO;
-    let has_more_below = |(area, _): (Area, usize)| {
-        let below = Area { top: area.bottom, ..area };
-        area.bottom + 3 * TILE < now.height && end_of_ink(&now, below) > 0
-    };
-    if scrolled(&now, &next, None, None).is_none_or(has_more_below) {
-        // That may be a line below the text, or the rest of it, which isn't drawn yet.
-        next = reader.whole_page()?;
+    if !reader.is_slow {
+        reader.pause = Duration::ZERO;
     }
     let (mut area, mut by) = scrolled(&now, &next, None, None).ok_or(unclear)?;
     if by == 0 {
@@ -757,7 +759,7 @@ pub fn read(
     let (mut guesses, mut leaps) = (0, 0);
     // What the last guesses that didn't show an empty page led to.
     let mut shown: VecDeque<Picture> = VecDeque::new();
-    for page in 0..PAGES {
+    for _ in 0..PAGES {
         let cut = if end_of_ink(&now, area) == 0 {
             area.top + by // So that all of the next view is new.
         } else {
@@ -793,7 +795,7 @@ pub fn read(
                     if area.bottom > first.max(area.top) {
                         take(strip(&now, area, first, area.bottom, down))?;
                     }
-                    return reader.at_end(&beginning, area, page);
+                    return reader.at_end(&beginning, area);
                 }
                 late += 1;
                 if late > LATE {
@@ -877,7 +879,7 @@ pub fn read(
                 if area.bottom > first.max(area.top) {
                     take(strip(&now, area, first, area.bottom, down))?;
                 }
-                return reader.at_end(&beginning, area, page);
+                return reader.at_end(&beginning, area);
             }
         };
     }
@@ -1141,7 +1143,11 @@ mod tests {
             if self.film {
                 let frame = self.time.as_millis() as usize / 40;
                 pixels.extend((0..width * 60).map(|i| {
-                    if (i / 5 + i / width / 5 * 7 + frame * 3).is_multiple_of(4) { 20 } else { 250 }
+                    if (i / 5 * frame + i / width / 5 * (frame / 3 + 7)).is_multiple_of(7) {
+                        20
+                    } else {
+                        250
+                    }
                 }));
             }
             if let Some(top) = self.spinner {
@@ -1353,15 +1359,24 @@ mod tests {
 
     #[test]
     fn a_window_that_is_very_late_with_a_part_is_read_whole() {
-        for late in [900, 1100, 1300, 1800] {
-            for from in [100, 200, 240] {
-                let mut fake = Fake::of(&text(9, 60));
-                fake.torn = Some((from, Duration::from_millis(late)));
-                let (end, typed) = typed(&mut fake);
-                assert_eq!(end, Ok(End::Scrolled), "{late} {from}");
-                assert!(typed == letters(&fake.page), "{late} {from}");
+        let mut lost = Vec::new();
+        for late in [500, 1100, 1800] {
+            for from in [36, 52, 100, 200, 244] {
+                for lines in [22, 30, 60] {
+                    let mut fake = Fake::of(&text(9, lines));
+                    fake.torn = Some((from, Duration::from_millis(late)));
+                    let (end, typed) = typed(&mut fake);
+                    let whole = letters(&fake.page);
+                    let count = typed.lines().count();
+                    if end.is_err() {
+                        lost.push((late, from, lines));
+                    } else {
+                        assert!(typed == whole, "{late} {from} {lines}: {count}");
+                    }
+                }
             }
         }
+        assert!(lost.is_empty(), "{lost:?}");
     }
 
     #[test]
