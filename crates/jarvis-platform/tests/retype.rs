@@ -398,7 +398,7 @@ fn from_notepad_to_notepad_and_after_other_text() {
     type_by_hand(&left, "mine");
     let all = text.clone() + "mine";
     let again = retype("and more", 0, &left).expect("nothing to do");
-    assert!(again.contains("Your own text comes after them"), "{again}");
+    assert!(again.contains("has all of it already"), "{again}");
     assert!(typed(&left) == all);
     let differs = check("another line");
     assert!(differs.contains("Not everything matches."), "{differs}");

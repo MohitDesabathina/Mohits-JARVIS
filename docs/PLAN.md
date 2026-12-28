@@ -76,7 +76,8 @@ strong hardware, or an online service that gets the screen, which Mohit doesn't 
   of the text with "I lost my place", because a wrong place fits nearly as well.
 - If the text in the target can't be matched with a picture, as when many lines at its end were
   misread, everything is typed again at the cursor, so lines can be there twice. The answer says
-  where typing began. Typing at the cursor hasn't run on Windows yet.
+  so. The same happens after a restart if the target has text of one's own after the typed one,
+  or if typing began below the source's first 3,000 lines and the place is out of view. Typing at the cursor hasn't run on Windows yet.
 - From a picture, the right end of a line that is longer than all before it can be missed if
   it first shows on the last turn of the wheel: once in about 1,500 random test pages.
 - Going on after a stop, from a picture, can still mix two records of the same form where

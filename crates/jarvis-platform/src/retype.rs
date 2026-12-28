@@ -2,6 +2,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::hash::{DefaultHasher, Hasher};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use jarvis_core::retype::Side;
@@ -50,11 +51,66 @@ pub trait Page {
     fn read(&self) -> Result<Vec<u16>, String>;
     /// Adds text where this many places, as the text area counts them, come after it.
     fn insert(&self, text: &[u16], tail: usize) -> Result<(), String>;
-    /// Where the cursor is: how much of `there`, which is all of the text, comes before it,
-    /// and how many places after it. `None` if that can't be told.
-    fn cursor(&self, there: &[u16]) -> Result<Option<(usize, usize)>, String>;
+    /// The place of the cursor, or the end of what is selected.
+    fn cursor(&self) -> Result<usize, String>;
+    /// The place at the end of the text. The cursor stays where it is.
+    fn end(&self) -> Result<usize, String>;
+    fn counting(&self) -> Counting;
     fn remember(&self, mark: Mark);
     fn remembered(&self) -> Option<Mark>;
+}
+
+/// What a text area counts to say where in its text something is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Counting {
+    /// Bytes of UTF-8.
+    Bytes,
+    /// UTF-16 units.
+    Units,
+    /// The same, with each line ending as one. The end may count as one more.
+    Joined,
+}
+
+impl Counting {
+    fn places(self, text: &[u16]) -> usize {
+        match self {
+            Self::Bytes => char::decode_utf16(text.iter().copied())
+                .map(|letter| letter.map_or(3, char::len_utf8))
+                .sum(),
+            Self::Units => text.len(),
+            Self::Joined => plain(text).count(),
+        }
+    }
+
+    /// Whether `end` can be the place at the end of the text. If not, places in it can't be
+    /// told, as in a file with broken letters.
+    fn fits(self, text: &[u16], end: usize) -> bool {
+        let places = self.places(text);
+        end == places || self == Self::Joined && end == places + 1
+    }
+
+    /// How many units come before a place. `None` if that is inside a letter or line ending.
+    fn index(self, text: &[u16], place: usize) -> Option<usize> {
+        let at = match self {
+            Self::Bytes => {
+                let (mut bytes, mut units) = (0, 0);
+                for letter in char::decode_utf16(text.iter().copied()) {
+                    if bytes >= place {
+                        break;
+                    }
+                    let letter = letter.ok()?;
+                    (bytes, units) = (bytes + letter.len_utf8(), units + letter.len_utf16());
+                }
+                (bytes == place).then_some(units)?
+            }
+            Self::Units => place,
+            // Beyond the last letter there is only the end.
+            Self::Joined => cut(text, place).unwrap_or(text.len()),
+        };
+        let is = |at: usize, unit| text.get(at) == Some(&unit);
+        let splits = at > 0 && is(at - 1, RETURN) && is(at, NEWLINE);
+        (at <= text.len() && !splits).then_some(at)
+    }
 }
 
 /// Which part of a text area JARVIS typed, to go on there. It holds none of the text.
@@ -63,8 +119,7 @@ pub struct Mark {
     /// How much comes before it and how much it is, with each line ending as one.
     head: usize,
     typed: usize,
-    tail: usize,
-    /// Of the whole text. If that changed, the mark is worth nothing.
+    /// Of both. If they changed, the mark is worth nothing. What comes after may change.
     hash: u64,
 }
 
@@ -84,26 +139,6 @@ pub fn cut(text: &[u16], count: usize) -> Option<usize> {
     (at <= text.len()).then_some(at)
 }
 
-/// Which unit of a text is at a place, as its text area counts them, if all of it has
-/// `all` places. Those are bytes of UTF-8, units, or units with a line ending as one.
-pub fn index(text: &[u16], place: usize, all: usize, is_bytes: bool) -> Option<usize> {
-    if is_bytes {
-        let (mut bytes, mut units) = (0, 0);
-        for letter in char::decode_utf16(text.iter().copied()) {
-            if bytes >= place {
-                break;
-            }
-            let letter = letter.ok()?;
-            (bytes, units) = (bytes + letter.len_utf8(), units + letter.len_utf16());
-        }
-        return (bytes == place).then_some(units);
-    }
-    if all == text.len() && place <= all {
-        return Some(place);
-    }
-    (all == plain(text).count()).then(|| cut(text, place)).flatten()
-}
-
 /// A place to type in a text area.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Spot {
@@ -113,36 +148,46 @@ pub struct Spot {
     pub typed: Vec<u16>,
     after: Vec<u16>,
     tail: usize,
-    /// Whether JARVIS typed it and nobody changed anything since.
-    pub is_ours: bool,
 }
 
 impl Spot {
     /// Where typing may go on: after what JARVIS typed last, or else after all of the text.
     pub fn to_go_on(target: &impl Page) -> Result<Self, String> {
         let there = target.read()?;
-        if let Some(mark) = target.remembered()
-            && mark.hash == hash(&there)
-            && let Some(from) = cut(&there, mark.head)
-            && let Some(to) = cut(&there, mark.head + mark.typed)
+        let last = target.remembered().and_then(|mark| {
+            let to = cut(&there, mark.head + mark.typed)?;
+            (hash(&there[..to]) == mark.hash).then_some((cut(&there, mark.head)?, to))
+        });
+        if let Some((from, to)) = last
+            && let Some(tail) = Self::tail(target, &there, to)?
         {
-            return Ok(Self {
-                head: there[..from].into(),
-                typed: there[from..to].into(),
-                after: there[to..].into(),
-                tail: mark.tail,
-                is_ours: true,
-            });
+            let part = |range: Range<usize>| there[range].to_vec();
+            let (head, typed, after) = (part(0..from), part(from..to), part(to..there.len()));
+            return Ok(Self { head, typed, after, tail });
         }
         Ok(Self { typed: there, ..Self::default() })
+    }
+
+    /// How many places come after the first `at` units.
+    fn tail(target: &impl Page, there: &[u16], at: usize) -> Result<Option<usize>, String> {
+        if at == there.len() {
+            return Ok(Some(0));
+        }
+        let (counting, end) = (target.counting(), target.end()?);
+        let place = counting.places(&there[..at]);
+        Ok(counting.fits(there, end).then(|| end - place))
     }
 
     /// At the cursor. If that isn't known, at the end.
     pub fn at_cursor(target: &impl Page) -> Result<Self, String> {
         let mut there = target.read()?;
-        let (at, tail) = target.cursor(&there)?.unwrap_or((there.len(), 0));
-        let after = there.split_off(at.min(there.len()));
-        Ok(Self { head: there, after, tail, ..Self::default() })
+        let (cursor, end) = (target.cursor()?, target.end()?);
+        let counting = target.counting();
+        let known = counting.fits(&there, end).then(|| counting.index(&there, cursor)).flatten();
+        let at = known.unwrap_or(there.len());
+        let tail = if at == there.len() { 0 } else { end - cursor };
+        let after = there.split_off(at);
+        Ok(Self { head: there, typed: Vec::new(), after, tail })
     }
 
     fn all(&self) -> Vec<u16> {
@@ -342,9 +387,14 @@ fn in_blocks(
     let spot = Spot::to_go_on(target)?;
     let before = counted(lines(&spot.typed), "line");
     // All of it, and then text of one's own.
-    let has_more = rest_after(&spot.typed, text).is_some_and(|more| {
-        lines(text) > 1 || more.first().is_some_and(|next| [RETURN, NEWLINE].contains(next))
-    });
+    let ends = |unit: Option<&u16>| unit.is_some_and(|unit| [RETURN, NEWLINE].contains(unit));
+    let has_more =
+        rest_after(&spot.typed, text).is_some_and(|more| ends(text.last()) || ends(more.first()));
+    let begins_alike = !spot.typed.is_empty()
+        && plain(&spot.typed)
+            .zip(plain(text))
+            .take_while(|(a, b)| a == b)
+            .any(|(unit, _)| unit == NEWLINE);
     let (spot, rest, goes_on) = match rest_after(text, &spot.typed) {
         Some([]) => {
             return Ok(format!(
@@ -363,6 +413,12 @@ fn in_blocks(
         _ => (Spot::at_cursor(target)?, text, false),
     };
     let place = spot.said();
+    let twice = if begins_alike && !goes_on {
+        " The text that was there begins with the same lines, but then differs. So some are there \
+         twice now."
+    } else {
+        ""
+    };
     let mut typist = Typist::new(target, spot, to, stop)?;
     typist.block = block;
     typist.add(rest)?;
@@ -375,7 +431,7 @@ fn in_blocks(
     } else {
         format!(
             "I typed {count} into the {to_name} window{place} and checked that every character \
-             matches."
+             matches.{twice}"
         )
     })
 }
@@ -406,6 +462,29 @@ pub fn is_whole(text: &[u16], length: usize) -> bool {
     text.len() + finished_lines(text) - pairs >= length
 }
 
+/// Where typing from a picture begins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Begin {
+    /// After what was typed before. The place should be in view.
+    InView,
+    /// The same, reading from the beginning.
+    FromStart,
+    /// At the cursor, because the target is empty or has other text.
+    AtCursor,
+}
+
+impl Begin {
+    /// What to try next if the place wasn't found and nothing was typed. `had_trouble` is
+    /// whether the window itself was the reason. Then nothing says that the texts differ.
+    pub fn next(self, had_trouble: bool) -> Option<Self> {
+        match self {
+            Self::InView => Some(Self::FromStart),
+            Self::FromStart if !had_trouble => Some(Self::AtCursor),
+            _ => None,
+        }
+    }
+}
+
 /// Types into one place of a text area, as text becomes known.
 pub struct Typist<'a, P: Page> {
     target: &'a P,
@@ -423,8 +502,8 @@ impl<P: Page> Drop for Typist<'_, P> {
         if self.grew {
             let count = |text: &[u16]| plain(text).count();
             let (head, typed) = (count(&self.spot.head), count(&self.spot.typed));
-            let (tail, hash) = (self.spot.tail, hash(&self.spot.all()));
-            self.target.remember(Mark { head, typed, tail, hash });
+            let hash = hash(&[&self.spot.head[..], &self.spot.typed].concat());
+            self.target.remember(Mark { head, typed, hash });
         }
     }
 }
@@ -548,9 +627,14 @@ mod tests {
         fn read(&self) -> Result<Vec<u16>, String> {
             Ok(self.text.borrow().clone())
         }
-        fn cursor(&self, there: &[u16]) -> Result<Option<(usize, usize)>, String> {
-            let tail = self.after_cursor.get();
-            Ok(there.len().checked_sub(tail).map(|at| (at, tail)))
+        fn cursor(&self) -> Result<usize, String> {
+            Ok(self.end()? - self.after_cursor.get())
+        }
+        fn end(&self) -> Result<usize, String> {
+            self.length()
+        }
+        fn counting(&self) -> Counting {
+            Counting::Units
         }
         fn remember(&self, mark: Mark) {
             self.mark.set(Some(mark));
@@ -624,25 +708,111 @@ mod tests {
         // And once more there is nothing to do.
         let said = run(&source, &target).expect("done");
         assert!(said.contains("has all of it already: 4 lines"), "{said}");
-        // After a change by hand the mark counts no more, and nothing is overwritten.
+        // More text after it changes nothing.
         target.text.borrow_mut().push(b'!' as u16);
+        run(&source, &target).expect("done");
+        assert_eq!(target.text(), format!("mine\r\n{text}and mine!"));
+        // After a change in it the mark counts no more, and nothing is overwritten.
+        target.text.borrow_mut()[6] = b'O' as u16;
         run(&source, &target).expect("typed");
-        assert_eq!(target.text(), format!("mine\r\n{text}and mine{text}!"));
+        let changed = text.replacen('o', "O", 1);
+        assert_eq!(target.text(), format!("mine\r\n{changed}and mine{text}!"));
     }
 
     #[test]
     fn finds_the_cursor_however_a_text_area_counts() {
         let text: Vec<u16> = "a\r\n\u{ba4}🙂b".encode_utf16().collect();
-        assert_eq!(text.len(), 7);
-        for (units, joined, bytes) in [(0, 0, 0), (1, 1, 1), (3, 2, 3), (4, 3, 6), (7, 6, 11)] {
-            assert_eq!(index(&text, units, 7, false), Some(units));
-            assert_eq!(index(&text, joined, 6, false), Some(units));
-            assert_eq!(index(&text, bytes, 11, true), Some(units));
+        let counts = [Counting::Units, Counting::Joined, Counting::Bytes];
+        for (units, places) in [(0, [0, 0, 0]), (1, [1, 1, 1]), (3, [3, 2, 3]), (7, [7, 6, 11])] {
+            for (counting, place) in counts.into_iter().zip(places) {
+                assert_eq!(counting.index(&text, place), Some(units), "{counting:?}");
+                assert_eq!(counting.places(&text[..units]), place, "{counting:?}");
+            }
         }
-        // Inside a letter, past the end, or a way of counting that isn't known.
-        assert_eq!(index(&text, 4, 11, true), None);
-        assert_eq!(index(&text, 12, 11, true), None);
-        assert_eq!(index(&text, 3, 9, false), None);
+        // Rich text may count its end as one more place.
+        assert!(Counting::Joined.fits(&text, 6) && Counting::Joined.fits(&text, 7));
+        assert_eq!(Counting::Joined.index(&text, 7), Some(7));
+        assert!(!Counting::Units.fits(&text, 8) && !Counting::Bytes.fits(&text, 10));
+        // Inside a letter or a line ending.
+        assert_eq!(Counting::Bytes.index(&text, 4), None);
+        assert_eq!(Counting::Units.index(&text, 2), None);
+    }
+
+    /// Notepad's text area: a line ending is one place, and the end may be one more.
+    struct Rich(Paper, usize);
+    impl Page for Rich {
+        fn length(&self) -> Result<usize, String> {
+            self.0.length()
+        }
+        fn read(&self) -> Result<Vec<u16>, String> {
+            self.0.read()
+        }
+        fn cursor(&self) -> Result<usize, String> {
+            Ok(self.0.after_cursor.get())
+        }
+        fn end(&self) -> Result<usize, String> {
+            Ok(plain(&self.read()?).count() + self.1)
+        }
+        fn counting(&self) -> Counting {
+            Counting::Joined
+        }
+        fn remember(&self, mark: Mark) {
+            self.0.remember(mark);
+        }
+        fn remembered(&self) -> Option<Mark> {
+            self.0.remembered()
+        }
+        fn insert(&self, text: &[u16], tail: usize) -> Result<(), String> {
+            let place = self.end()? - tail;
+            let at = cut(&self.read()?, place).unwrap_or(self.length()?);
+            self.0.insert(text, self.length()? - at)
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn typing_and_going_on_never_change_other_text(
+            own in "(a|\r\n|\u{ba4}|🙂){0,9}", text in "[bc]{1,3}(\r\n[bc]{0,3}){1,5}",
+            cursor in 0usize..12, extra in 0usize..2, after in 0usize..4, more in "[xy]{0,3}",
+        ) {
+            let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+            let paper = Paper {
+                trouble: Some((after, |_| Err("The window closed.".into()))),
+                ..Paper::with(&own)
+            };
+            let cursor = cursor.min(plain(&units(&own)).count());
+            paper.after_cursor.set(cursor);
+            let at = Counting::Joined.index(&units(&own), cursor);
+            // Notepad never puts the cursor into a letter.
+            let whole = |at: &usize| String::from_utf16(&units(&own)[..*at]).is_ok();
+            prop_assume!(at.as_ref().is_some_and(whole));
+            let at = at.unwrap_or_default();
+            let rich = Rich(paper, extra);
+            let stop = AtomicBool::new(false);
+            let first = in_blocks(&units(&text), &rich, Side::Left, &stop, 3);
+            let rich = Rich(Paper { trouble: None, ..rich.0 }, extra);
+            if first.is_err() && after > 0 {
+                rich.0.text.borrow_mut().extend(units(&more));
+                in_blocks(&units(&text), &rich, Side::Left, &stop, 3).expect("goes on");
+            } else if first.is_err() {
+                in_blocks(&units(&text), &rich, Side::Left, &stop, 3).expect("types");
+            }
+            let own = units(&own);
+            let mut all = [&own[..at], &units(&text), &own[at..]].concat();
+            if first.is_err() && after > 0 {
+                all.extend(units(&more));
+            }
+            prop_assert_eq!(rich.0.text(), String::from_utf16(&all).expect("whole"));
+        }
+    }
+
+    #[test]
+    fn another_text_is_only_taken_for_one_if_the_window_worked() {
+        assert_eq!(Begin::InView.next(false), Some(Begin::FromStart));
+        assert_eq!(Begin::InView.next(true), Some(Begin::FromStart));
+        assert_eq!(Begin::FromStart.next(false), Some(Begin::AtCursor));
+        assert_eq!(Begin::FromStart.next(true), None);
+        assert_eq!(Begin::AtCursor.next(false), None);
     }
 
     #[test]
@@ -671,6 +841,13 @@ mod tests {
             enter(&units(text), &target, Side::Left, &stop).expect("typed");
             assert_eq!(target.text(), format!("{other}{text}"));
         }
+        let said = |there| enter(&units(text), &Paper::with(there), Side::Left, &stop);
+        assert!(said("one\r\nTwo").is_ok_and(|said| said.contains("twice")));
+        assert!(said("two").is_ok_and(|said| !said.contains("twice")));
+        // The last line is longer there, so it is another one.
+        let target = Paper::with("one\r\ntwofold");
+        enter(&units("one\r\ntwo"), &target, Side::Left, &stop).expect("typed");
+        assert_eq!(target.text(), "one\r\ntwofoldone\r\ntwo");
         let all = text.to_string() + "\r\nmore";
         let target = Paper::with(&all);
         let said = enter(&units(text), &target, Side::Left, &stop).expect("done");

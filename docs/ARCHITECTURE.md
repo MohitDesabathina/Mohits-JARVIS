@@ -89,20 +89,18 @@ JARVIS never asks for an empty window (Mohit, 2026-12-28) and never replaces tex
 this order:
 
 1. Go on after what it typed last. It remembers that place while it runs, as numbers and a hash
-   of the text, never the text, so it finds it even between other text. After a restart or a
-   change by hand, the whole text in the target counts as typed before.
-2. From a picture, if the target begins as the source does and then has lines of its own, go on
-   after those, again from the last line that was surely the same. A line may be there twice,
-   none is missing, and the answer says so.
-3. Type everything at the cursor, or after a selection. A picture is then read from the
-   beginning of its window, because the search for the place went there.
+   of the text, never the text, so it finds it even between other text. After a restart, or a
+   change by hand in what was typed, the whole text in the target counts as typed before.
+2. Type everything at the cursor, or after a selection. A picture is then read from the
+   beginning of its window, because the search for the place went there. If some of it may be
+   there twice now, the answer says so.
 
 After a stop, asking again goes on. An exact text goes on only if the target holds
 exactly its beginning. For a picture, `follow.rs` finds the lines in view among those
 that were typed, follows them to the end and types what comes after. If the place isn't
 certain, as when the same lines repeat or it is out of view, it reads once more from the
 beginning of the window. If that doesn't settle it, the text counts as another one and typing
-begins at the cursor. In a text that JARVIS doesn't remember typing, it looks for the place in the
+begins at the cursor. It looks for the beginning of the target's text in the
 first 3,000 lines only, so that this takes minutes and not hours. After going on,
 it reports success only if the check finds the same lines on both sides: none missing, extra
 or above, and none that differ by more than a misreading, as another record of the same form

@@ -25,10 +25,6 @@ const MOST_PLACES: usize = 200;
 /// How many of the last lines tell whether the end of the known text was really reached.
 const LAST: usize = 5;
 
-/// How many lines must be the same to go on although the known text ends with other ones.
-/// Two records of one form may share many.
-const SURE: usize = 20;
-
 /// What the comparison is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Goal {
@@ -162,12 +158,6 @@ pub struct Follower {
     last: VecDeque<Went>,
     /// Whether the very last known line was seen, even if with a mistake.
     end_seen: bool,
-    /// Lines that came since the last one that was the same, for `go_back`.
-    recent: Vec<Line>,
-    /// Whether another line had come before those.
-    other_before: bool,
-    /// Whether typing begins again after the last line that was the same.
-    pub went_back: bool,
     /// How many lines may come before the known text begins.
     most_above: usize,
     pub differences: Differences,
@@ -208,9 +198,6 @@ impl Follower {
             at: exact.then_some(0),
             last: VecDeque::new(),
             end_seen: false,
-            recent: Vec::new(),
-            other_before: false,
-            went_back: false,
             most_above,
             differences: Differences::default(),
         };
@@ -312,7 +299,6 @@ impl Follower {
             }
             return Ok(String::new());
         }
-        self.go_back();
         let mut rest = String::new();
         for line in self.lines.drain(..) {
             self.differences.missing += 1;
@@ -329,7 +315,6 @@ impl Follower {
         let is_last = |used: usize| at + used == self.known.len();
         if self.lines[0].key == self.known[at].key {
             self.end_seen = is_last(1);
-            self.recent.clear();
             self.lines.pop_front();
             self.differences.same += 1;
             self.remember(Went::Same, 1);
@@ -340,13 +325,10 @@ impl Follower {
             && is_last(known)
             && is_misread(&self.known[at + known - 1].key, &self.lines[came - 1].key);
         let changed = came.min(known);
-        if self.recent.is_empty() {
-            self.other_before = self.differences.other;
-        }
         self.differences.other |= self.goal != Goal::Exact
             && !self.differences.other
             && self.has_other(came, &self.known[at..at + known]);
-        self.recent.extend(self.lines.drain(..came));
+        self.lines.drain(..came);
         for number in &self.numbers[at..at + changed] {
             note(&mut self.differences.changed_at, *number);
         }
@@ -392,9 +374,6 @@ impl Follower {
     /// belongs right after it. A line that is another one, not a misread one, means that
     /// this is another text, such as the next record of the same form.
     pub fn reached_end(&self) -> bool {
-        if self.went_back {
-            return true;
-        }
         let same = self.last.iter().filter(|went| **went == Went::Same).count();
         self.at == Some(self.known.len())
             && self.end_seen
@@ -402,33 +381,6 @@ impl Follower {
             && self.differences.changed < MOST_DIFFERENT
             && !self.last.contains(&Went::Gap)
             && same * 2 >= self.last.len()
-    }
-
-    /// Whether the known text begins as the other one does, but then has text of its own.
-    fn has_own_end(&self) -> bool {
-        self.goal == Goal::GoOnFromStart
-            && self.at == Some(self.known.len())
-            && !self.reached_end()
-            && !self.other_before
-            && self.differences.above == 0
-            && self.differences.same >= SURE
-            && self.differences.changed < MOST_DIFFERENT
-    }
-
-    /// After such an own end, the lines that came since the last sure one come again. So one
-    /// may be there twice, but none is missing.
-    fn go_back(&mut self) {
-        if !self.lines.is_empty() && self.has_own_end() {
-            self.went_back = true;
-            for line in self.recent.drain(..).rev() {
-                self.lines.push_front(line);
-            }
-        }
-    }
-
-    /// Whether all that came is in the known text, before an end of its own.
-    pub fn has_all(&self) -> bool {
-        self.has_own_end() && self.recent.is_empty() && self.lines.is_empty()
     }
 
     /// How many lines to leave out on both sides until two lines in a row are the same
@@ -899,37 +851,6 @@ mod tests {
         let mut known = text[..200].to_vec();
         known[199] = known[199].replace("words", "w0rds");
         assert!(typed_after(&known, &text).is_some_and(|rest| rest.starts_with("\r\n201 ")));
-    }
-
-    #[test]
-    fn from_the_start_an_own_end_is_kept_and_no_line_is_lost() {
-        let text = numbered(1, 400);
-        let right = |from: usize| Some("\r\n".to_string() + &text[from..].join("\r\n"));
-        let typed = |known: &[String]| typed_after_for(Goal::GoOnFromStart, known, &text);
-        for own in [&["mine"][..], &["mine", "and mine"], &["mine", ""], &["}"]] {
-            let mut known = text[..200].to_vec();
-            known.extend(own.iter().map(|line| line.to_string()));
-            let rest = typed(&known).expect("goes on");
-            assert_eq!(rest.trim_start(), right(200).unwrap_or_default().trim_start(), "{own:?}");
-        }
-        // The last line was cut short, so it comes again.
-        let mut known = text[..200].to_vec();
-        known[199].truncate(12);
-        assert_eq!(typed(&known), right(199));
-        // Too little is the same, or another line came earlier.
-        let mut known = text[..10].to_vec();
-        known.push("mine".into());
-        assert_eq!(typed(&known), None);
-        let mut known = text[..200].to_vec();
-        known[50] = "Somebody else".into();
-        known.push("mine".into());
-        assert_eq!(typed(&known), None);
-        // All of it is there, and more.
-        let mut known = text.clone();
-        known.push("mine".into());
-        let mut follower = Follower::new(&known.join("\r\n"), Goal::GoOnFromStart, 300);
-        assert_eq!(follow(&mut follower, &text.join("\r\n"), 29), Ok(String::new()));
-        assert!(follower.has_all() && !follower.reached_end());
     }
 
     #[test]

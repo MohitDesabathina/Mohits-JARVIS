@@ -877,7 +877,7 @@ pub fn to_beginning(view: &mut impl View) -> Result<bool, String> {
 }
 
 /// Whether going back a little and reading on from there may help.
-fn may_go_on(why: &str) -> bool {
+pub fn may_go_on(why: &str) -> bool {
     [LOST, NOT_ANSWERING].iter().any(|one| why.contains(one))
 }
 

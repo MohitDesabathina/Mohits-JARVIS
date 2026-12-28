@@ -42,7 +42,7 @@ use super::told;
 use crate::follow::{Differences, Follower, Goal};
 use crate::letters::Letters;
 use crate::picture::{self, End, NO_PLACE, Picture, Strip, View, Word, Writer};
-use crate::retype::{self, Mark, Page, Spot, Typist};
+use crate::retype::{self, Begin, Counting, Mark, Page, Spot, Typist};
 
 /// Longer than recognising one page can take.
 const READING: Duration = Duration::from_secs(30);
@@ -86,8 +86,8 @@ const SETTLE_AFTER_AWAY: Duration = Duration::from_secs(60);
 const DRIFT: i32 = 3;
 /// How many lines may come before the ones that were typed.
 const ABOVE: usize = 1_000_000;
-/// The same for a text that JARVIS may not have typed, so that this ends soon.
-const ABOVE_OTHER: usize = 3_000;
+/// The same to go on from the beginning. The target may have another text, so this ends soon.
+const ABOVE_FROM_START: usize = 3_000;
 /// The same to go on typing, where the place should be in view.
 const ABOVE_TO_GO_ON: usize = 300;
 
@@ -680,11 +680,7 @@ impl<P: Page> Use<'_, P> {
             Self::GoOn(follower, typist) => {
                 let rest = follower.finish().map_err(no_place)?;
                 type_rest(follower, typist, &rest.encode_utf16().collect::<Vec<_>>())?;
-                if follower.reached_end() || follower.has_all() {
-                    Ok(())
-                } else {
-                    Err(no_place(String::new()))
-                }
+                if follower.reached_end() { Ok(()) } else { Err(no_place(String::new())) }
             }
             Self::Check(follower) => follower.finish().map(drop),
         }
@@ -840,17 +836,6 @@ fn read_all<P: Page>(
     }
 }
 
-/// Where typing begins.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Begin {
-    /// After what was typed before. The place should be in view.
-    InView,
-    /// The same, reading from the beginning.
-    FromStart,
-    /// At the cursor, because the target is empty or has other text.
-    AtCursor,
-}
-
 /// Types what the window shows, after what an earlier run typed or else at the cursor.
 pub fn type_what_shows<P: Page>(
     window: HWND,
@@ -873,10 +858,7 @@ pub fn type_what_shows<P: Page>(
         let go_on = || Typist::new(target, earlier.clone(), to, stop);
         let text = match begin {
             Begin::InView => Use::GoOn(follow(Goal::GoOn, ABOVE_TO_GO_ON), go_on()?),
-            Begin::FromStart => {
-                let above = if earlier.is_ours { ABOVE } else { ABOVE_OTHER };
-                Use::GoOn(follow(Goal::GoOnFromStart, above), go_on()?)
-            }
+            Begin::FromStart => Use::GoOn(follow(Goal::GoOnFromStart, ABOVE_FROM_START), go_on()?),
             Begin::AtCursor => Use::Type(Typist::new(target, Spot::at_cursor(target)?, to, stop)?),
         };
         let mut desk = Desk::new(text, LARGER, stop)?;
@@ -899,15 +881,14 @@ pub fn type_what_shows<P: Page>(
         // nothing was typed, the text can be followed from its beginning. And if it isn't
         // there either, the target has other text.
         let lost = end.as_ref().is_err_and(|why| why.contains(NO_PLACE));
-        if !lost || begin == Begin::AtCursor || target.length()? != before {
-            break (desk, end);
-        }
+        let had_trouble = end.as_ref().is_err_and(|why| picture::may_go_on(why));
+        let next = begin.next(had_trouble).filter(|_| lost);
+        let Some(next) = next.filter(|_| target.length() == Ok(before)) else { break (desk, end) };
         // If nothing moves up, there is no more to see than before.
-        begin = match view.go_to_beginning(desk.taken > 1) {
-            Ok(true) if begin == Begin::InView => Begin::FromStart,
-            Ok(_) => Begin::AtCursor,
-            Err(also) => break (desk, end.map_err(|why| format!("{why} {also}"))),
-        };
+        if let Err(also) = view.go_to_beginning(desk.taken > 1) {
+            break (desk, end.map_err(|why| format!("{why} {also}")));
+        }
+        begin = next;
     };
     let goes_on = begin != Begin::AtCursor;
     let (source, target_name) = (from.name(), to.name());
@@ -919,7 +900,6 @@ pub fn type_what_shows<P: Page>(
         }
         retype::stopped(&format!("{why} The {target_name} window has {so_far}."), grew)
     })?;
-    let went_back = matches!(&desk.text, Use::GoOn(follower, _) if follower.went_back);
     let (Use::Type(typist) | Use::GoOn(_, typist)) = desk.text else {
         return Err("Nothing was to be typed.".into());
     };
@@ -935,19 +915,18 @@ pub fn type_what_shows<P: Page>(
     };
     let done = if goes_on && !grew {
         format!("The {target_name} window has all of it already.")
-    } else if went_back {
-        format!(
-            "The {target_name} window's text ended with other lines than the {source} window's, \
-             so I went on after those, and a line may be there twice. The {target_name} window \
-             now has {count}."
-        )
     } else if goes_on {
         format!("I went on where the text ended. The {target_name} window now has {count}.")
     } else {
         format!(
             "I read {count} from the picture of the {source} window and typed them into the \
-             {target_name} one{place}.{how}",
-            place = spot.said()
+             {target_name} one{place}.{how}{twice}",
+            place = spot.said(),
+            twice = if has_lines {
+                " If some of it was there already, it is there twice now."
+            } else {
+                ""
+            }
         )
     };
     let done = match searches {
@@ -1005,7 +984,13 @@ impl Page for NoPage {
     fn insert(&self, _: &[u16], _: usize) -> Result<(), String> {
         match *self {}
     }
-    fn cursor(&self, _: &[u16]) -> Result<Option<(usize, usize)>, String> {
+    fn cursor(&self) -> Result<usize, String> {
+        match *self {}
+    }
+    fn end(&self) -> Result<usize, String> {
+        match *self {}
+    }
+    fn counting(&self) -> Counting {
         match *self {}
     }
     fn remember(&self, _: Mark) {

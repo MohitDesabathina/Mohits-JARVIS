@@ -22,7 +22,7 @@ use windows::core::BOOL;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 
 use super::{Done, document, screen, windows};
-use crate::retype::{self, Mark, Page, Place};
+use crate::retype::{self, Counting, Mark, Page, Place};
 
 /// For one message. Windows waits inside it while the app takes in a whole block.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -43,6 +43,7 @@ struct Pane {
     place: RECT,
     /// Whether it is Scintilla rather than one of Windows' own.
     scintilla: bool,
+    counting: Counting,
 }
 
 impl Pane {
@@ -72,23 +73,17 @@ impl Pane {
         self.send(EM_SETSEL, place, place as isize).map(drop)
     }
 
+    fn go_to_end(&self) -> Result<usize, String> {
+        self.select(i32::MAX as usize)?; // Past the end means at the end.
+        self.selection().map(|(_, end)| end)
+    }
+
     /// Where the selection begins and ends, as the text area counts.
     fn selection(&self) -> Result<(usize, usize), String> {
         let (mut from, mut to) = (0u32, 0u32);
         // Windows carries the two numbers between the programs.
         self.send(EM_GETSEL, &raw mut from as usize, &raw mut to as isize)?;
         Ok((from as usize, to as usize))
-    }
-
-    /// Goes to the end and tells where that is.
-    fn end(&self) -> Result<usize, String> {
-        self.select(i32::MAX as usize)?; // Past the end means at the end.
-        self.selection().map(|(_, end)| end)
-    }
-
-    /// Which unit of `there` is at a place, if all of it has `all` places.
-    fn index(&self, there: &[u16], place: usize, all: usize) -> Option<usize> {
-        retype::index(there, place, all, self.scintilla)
     }
 
     fn has_style(&self, style: i32) -> bool {
@@ -115,11 +110,20 @@ impl Page for Pane {
         Ok(text)
     }
 
-    fn cursor(&self, there: &[u16]) -> Result<Option<(usize, usize)>, String> {
-        let ((_, cursor), all) = (self.selection()?, self.end()?);
-        // Some selected text stays, and typing begins after it.
-        self.select(cursor)?;
-        Ok(self.index(there, cursor, all).map(|at| (at, all - cursor)))
+    fn cursor(&self) -> Result<usize, String> {
+        self.selection().map(|(_, end)| end)
+    }
+
+    fn end(&self) -> Result<usize, String> {
+        // The person's cursor stays where it is.
+        let (from, to) = self.selection()?;
+        let end = self.go_to_end()?;
+        self.send(EM_SETSEL, from, to as isize)?;
+        Ok(end)
+    }
+
+    fn counting(&self) -> Counting {
+        self.counting
     }
 
     fn remember(&self, mark: Mark) {
@@ -142,7 +146,7 @@ impl Page for Pane {
         } else {
             text.iter().copied().chain([0]).collect()
         };
-        let end = self.end()?;
+        let end = self.go_to_end()?;
         if tail > 0 {
             let place = end.checked_sub(tail).ok_or("The text there became shorter.")?;
             self.select(place)?;
@@ -178,7 +182,13 @@ fn text_area(window: &Seen) -> Option<Pane> {
             let length = usize::try_from(GetClassNameW(handle, &mut class)).unwrap_or(0);
             String::from_utf16_lossy(&class[..length]).to_lowercase()
         };
-        let pane = Pane { handle, place, scintilla: class == "scintilla" };
+        let counting = match class.as_str() {
+            "scintilla" => Counting::Bytes,
+            // The oldest rich text area counts as a plain one does.
+            "edit" | "richedit" => Counting::Units,
+            _ => Counting::Joined,
+        };
+        let pane = Pane { handle, place, scintilla: class == "scintilla", counting };
         let plain =
             (class == "edit" || class.starts_with("richedit")) && pane.has_style(ES_MULTILINE);
         (pane.scintilla || plain).then_some(pane)
