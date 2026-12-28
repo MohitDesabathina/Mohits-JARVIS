@@ -79,6 +79,9 @@ in the same run (`picture::read_on`). It does the same when the window shows not
 for 10 seconds, as when a remote desktop stalls. It gives up after 6 tries in a row that lead
 to nothing new, with growing waits between them that add up to about 3 minutes. Such a run is checked as strictly as one that goes on after a stop.
 
+A remote desktop can lose a turn of the wheel or answer late. So the end of the text counts only
+if the window still scrolls back and the same turn down again shows nothing new.
+
 After a stop, asking again goes on. An exact text goes on only if the target holds
 exactly its beginning. For a picture, `follow.rs` finds the lines in view among those
 that were typed, follows them to the end and types what comes after. If the place isn't

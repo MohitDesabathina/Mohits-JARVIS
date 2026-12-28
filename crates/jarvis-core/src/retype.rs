@@ -220,16 +220,14 @@ const GO_ON: &[&str] = &[
     "go on typing", "finish typing", "continue typing from where you stopped",
     "continue from where you stopped", "continue where you stopped", "continue where you left off",
     "continue from where you left off", "start typing from where you stopped",
-    "continue from there", "go on from there", "go on from where you stopped",
-    "go on where you stopped", "resume where you stopped", "resume from where you stopped",
-    "continue it from where you stopped", "start from where you stopped",
-    "जहां रुके थे वहां से जारी रखो", "वहीं से जारी रखो", "jahan ruke the wahan se jaari rakho",
-    "wahin se jaari rakho", "ఆపిన చోటు నుండి కొనసాగించు", "అక్కడి నుండి కొనసాగించు",
-    "aapina chotu nundi konasaginchu", "akkadi nundi konasaginchu", "टाइप करना जारी रखो",
-    "टाइपिंग जारी रखो", "आगे टाइप करो", "जहां रुके थे वहां से टाइप करो", "type karna jaari rakho",
-    "typing jaari rakho", "aage type karo", "jahan ruke the wahan se type karo", "టైప్ చేయడం కొనసాగించు",
-    "టైపింగ్ కొనసాగించు", "ఆపిన చోటు నుండి టైప్ చేయి", "type cheyadam konasaginchu", "typing konasaginchu",
-    "aapina chotu nundi type cheyyi",
+    "go on from where you stopped", "go on where you stopped", "resume where you stopped",
+    "resume from where you stopped", "continue it from where you stopped",
+    "start from where you stopped", "जहां रुके थे वहां से जारी रखो",
+    "jahan ruke the wahan se jaari rakho", "ఆపిన చోటు నుండి కొనసాగించు",
+    "aapina chotu nundi konasaginchu", "टाइप करना जारी रखो", "टाइपिंग जारी रखो", "आगे टाइप करो",
+    "जहां रुके थे वहां से टाइप करो", "type karna jaari rakho", "typing jaari rakho", "aage type karo",
+    "jahan ruke the wahan se type karo", "టైప్ చేయడం కొనసాగించు", "టైపింగ్ కొనసాగించు", "ఆపిన చోటు నుండి టైప్ చేయి",
+    "type cheyadam konasaginchu", "typing konasaginchu", "aapina chotu nundi type cheyyi",
 ];
 
 /// These don't say what to check, but nothing else that JARVIS does can be meant.
@@ -465,13 +463,15 @@ mod tests {
         for text in [
             "Continue typing", "continue the typing", "continue from where you stopped",
             "टाइप करना जारी रखो", "aage type karo", "టైప్ చేయడం కొనసాగించు", "typing konasaginchu",
-            "Continue where u stopped", "continue from where u left off", "Go on from there.",
-            "जहां रुके थे वहां से जारी रखो", "wahin se jaari rakho", "ఆపిన చోటు నుండి కొనసాగించు",
-            "akkadi nundi konasaginchu", "type what u see on the right side into the left side",
+            "Continue where u stopped", "continue from where u left off",
+            "go on where you stopped", "जहां रुके थे वहां से जारी रखो", "ఆపిన చోటు నుండి కొనసాగించు",
+            "type what u see on the right side into the left side",
         ] {
             assert_eq!(parse(text), Some(Side::Right), "{text}");
         }
-        for text in ["continue", "keep going", "continue typing my essay", "resume"] {
+        for text in
+            ["continue", "keep going", "continue typing my essay", "resume", "go on from there"]
+        {
             assert_eq!(parse(text), None, "{text}");
         }
     }

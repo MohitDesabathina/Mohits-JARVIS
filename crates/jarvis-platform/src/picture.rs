@@ -219,6 +219,13 @@ pub fn scrolled(
     Some((areas.iter().filter(with).fold(whole, |all, area| all.and(*area)), by))
 }
 
+/// Whether both show the same part of the text. A remote desktop doesn't draw a page twice in
+/// quite the same way.
+fn is_same(before: &Picture, after: &Picture, area: Option<Area>) -> bool {
+    !moved(before, after, area.unwrap_or(before.whole()))
+        || scrolled(before, after, area, Some(0)).is_some_and(|(_, by)| by == 0)
+}
+
 /// How much ink each row has, in each of [`COLUMNS`] parts. A line down the whole area,
 /// such as a border, isn't part of the text.
 fn rows(picture: &Picture, area: Area) -> Vec<[u16; COLUMNS]> {
@@ -562,31 +569,37 @@ impl<'a, V: View> Reader<'a, V> {
     }
 
     /// Like `is_at_end`, where something in the text keeps changing by itself.
-    fn scrolls_back(&mut self, now: &Picture, area: Area) -> Result<bool, String> {
+    fn scrolls_back(&mut self, now: &Picture, area: Area, turned: i32) -> Result<bool, String> {
         self.view.turn(-1)?;
         let asked = self.view.now();
         while self.view.now() - asked <= FROZEN {
             self.view.wait(LOOK);
             let back = self.view.look()?;
             if scrolled(&back, now, Some(area), None).is_some_and(|(_, by)| by > 0) {
-                return self.stays_after_return(now, area);
+                return Ok(self.stays_after(1, now, area)? && self.stays_after(turned, now, area)?);
             }
         }
         Err(NOT_ANSWERING.into())
     }
 
-    /// Turns down again. `false` if that goes further than `now`, because then the window
-    /// had only been slow.
-    fn stays_after_return(&mut self, now: &Picture, area: Area) -> Result<bool, String> {
-        self.view.turn(1)?;
+    /// Turns down. `false` if that goes further than `now`, because then the window had only
+    /// been slow, or a turn was lost.
+    fn stays_after(&mut self, steps: i32, now: &Picture, area: Area) -> Result<bool, String> {
+        self.view.turn(steps)?;
         let asked = self.view.now();
-        // On its way back the text may look like some other part, so only the last look counts.
-        let mut last = None;
+        // On its way back the text may look like some other part, so only the last looks count.
+        // What keeps changing can hide in one of them that nothing moved.
+        const LAST: usize = 5;
+        let mut last = VecDeque::new();
         while self.view.now() - asked <= PATIENCE.max(self.answer * 3) {
             self.view.wait(LOOK);
-            last = scrolled(now, &self.view.look()?, Some(area), Some(0));
+            last.truncate(LAST - 1);
+            last.push_front(scrolled(now, &self.view.look()?, Some(area), Some(0)));
         }
-        last.map(|(_, by)| by == 0).ok_or_else(|| NOT_ANSWERING.into())
+        if last.iter().all(Option::is_none) {
+            return Err(NOT_ANSWERING.into());
+        }
+        Ok(last.iter().flatten().any(|(_, by)| *by == 0))
     }
 
     /// The window once even a slow one has drawn all of it.
@@ -644,25 +657,102 @@ impl<'a, V: View> Reader<'a, V> {
     }
 
     /// Tells the end of the text from a window that stopped answering: at the end, it
-    /// still scrolls back.
-    fn is_at_end(&mut self, now: &Picture, area: Area) -> Result<bool, String> {
+    /// still scrolls back. A remote desktop can also lose a turn, so it is the end only if
+    /// `turned`, the steps that showed nothing new, do so again.
+    fn is_at_end(&mut self, now: &Picture, area: Area, turned: i32) -> Result<bool, String> {
         self.view.turn(-1)?;
-        let Some(back) = self.after(now, area, FROZEN)? else {
-            return Err(NOT_ANSWERING.into());
-        };
+        let patience = PATIENCE.max(self.answer * 3);
+        let (mut back, mut steps) = (self.after(now, area, patience)?, 1);
+        if back.is_none() {
+            // This turn may be lost too.
+            self.view.turn(-1)?;
+            (back, steps) = (self.after(now, area, FROZEN)?, 2);
+        }
+        let Some(back) = back else { return Err(NOT_ANSWERING.into()) };
+        self.view.turn(steps)?;
+        let patience = PATIENCE.max(self.answer * 3);
+        let mut again = self.after(&back, area, patience)?;
+        if again.is_none() {
+            self.view.turn(steps)?;
+            again = self.after(&back, area, patience)?;
+        }
+        if !again.is_some_and(|again| is_same(now, &again, Some(area))) {
+            return Ok(false);
+        }
+        self.view.turn(turned)?;
+        let more = self.after(now, area, PATIENCE.max(self.answer * 3))?;
+        Ok(more.is_none_or(|more| is_same(now, &more, Some(area))))
+    }
+
+    /// Waits until nothing has changed for so long.
+    fn settle(&mut self, quiet: Duration) -> Result<Picture, String> {
+        let started = self.view.now();
+        let (mut last, mut since) = (self.view.look()?, started);
+        while self.view.now() - since < quiet && self.view.now() - started < quiet * 5 {
+            self.view.wait(LOOK * 4);
+            let next = self.view.look()?;
+            if moved(&last, &next, last.whole()) {
+                (last, since) = (next, self.view.now());
+            }
+        }
+        self.view.look()
+    }
+
+    /// Turns one step, to learn where the text is and how far a step goes. The result is the
+    /// page before and after it, and whether that is the last page, so that the one before
+    /// comes from going back. `None` if the window doesn't scroll.
+    fn first_turn(&mut self, now: Picture) -> Result<Option<(Picture, Picture, bool)>, String> {
+        let whole = now.whole();
+        let mut patience = FIRST_PATIENCE;
+        for _ in 0..3 {
+            let asked = self.view.now();
+            self.view.turn(1)?;
+            if let Some(next) = self.after(&now, whole, patience)? {
+                return Ok(Some((now, next, false)));
+            }
+            // The turn was lost, or the answer takes longer. More turns tell.
+            self.view.turn(1)?;
+            if self.after(&now, whole, patience)?.is_none() {
+                self.view.turn(1)?;
+                if self.after(&now, whole, FROZEN)?.is_none() {
+                    break;
+                }
+            }
+            // Which of them it was isn't known, so begin again from the same page.
+            let late = (self.view.now() - asked).max(PARTS);
+            patience = late * 2;
+            let mut seen = self.settle(late)?;
+            for _ in 0..4 {
+                if is_same(&now, &seen, None) {
+                    break;
+                }
+                self.view.turn(-1)?;
+                self.after(&seen, whole, patience)?;
+                seen = self.settle(late)?;
+            }
+            if !is_same(&now, &seen, None) {
+                return Err(NOT_ANSWERING.into());
+            }
+        }
+        // Either it doesn't scroll, or this is the last page and only going back does.
+        self.view.turn(-1)?;
+        if self.after(&now, whole, patience)?.is_none() {
+            return Ok(None);
+        }
+        let above = self.settle(PARTS)?;
         self.view.turn(1)?;
-        let again = self.after(&back, area, PATIENCE.max(self.answer * 3))?;
-        // A remote desktop doesn't draw the same page twice in quite the same way.
-        let is_same = |again: &Picture| {
-            !moved(now, again, area)
-                || scrolled(now, again, Some(area), Some(0)).is_some_and(|(_, by)| by == 0)
-        };
-        Ok(again.as_ref().is_some_and(is_same))
+        self.after(&above, whole, FROZEN)?;
+        let again = self.settle(PARTS)?;
+        let goes_back = scrolled(&above, &again, None, None).is_some_and(|(_, by)| by > 0);
+        if goes_back && is_same(&now, &again, None) {
+            return Ok(Some((above, again, true)));
+        }
+        Err(NOT_ANSWERING.into())
     }
 }
 
 /// Going to the beginning takes no longer than this.
-const CLIMB: Duration = Duration::from_secs(600);
+const CLIMB: Duration = Duration::from_secs(3600);
 /// How often in a row nothing may move there. Empty pages look alike too.
 const AT_TOP: usize = 3;
 
@@ -764,26 +854,11 @@ pub fn read(
     scrolls: bool,
     mut take: impl FnMut(Strip) -> Result<(), String>,
 ) -> Result<End, String> {
-    let mut now = view.look()?;
+    let now = view.look()?;
     let mut reader = Reader::new(view, 50);
-    let whole = now.whole();
-    // The first turn is one step, to learn where the text is and how far a step goes.
-    reader.view.turn(1)?;
-    // What that shows is right only if the whole page is drawn.
+    // What the first turn shows is right only if the whole page is drawn.
     reader.pause = PARTS;
-    let mut next = reader.after(&now, whole, FIRST_PATIENCE)?;
-    let is_last = next.is_none();
-    if is_last {
-        // Either it doesn't scroll, or this is the last page and only going back does.
-        reader.view.turn(-1)?;
-        let patience = if scrolls { FROZEN } else { FIRST_PATIENCE };
-        if let Some(above) = reader.after(&now, whole, patience)? {
-            reader.view.turn(1)?;
-            next = reader.after(&above, whole, FROZEN)?;
-            now = above;
-        }
-    }
-    let Some(mut next) = next else {
+    let Some((mut now, mut next, is_last)) = reader.first_turn(now.clone())? else {
         if scrolls {
             return Err(NOT_ANSWERING.into());
         }
@@ -848,7 +923,7 @@ pub fn read(
                     asked = reader.view.now();
                     continue;
                 }
-                if is_blank || reader.is_at_end(&now, area)? {
+                if is_blank || reader.is_at_end(&now, area, turned)? {
                     if area.bottom > first.max(area.top) {
                         take(strip(&now, area, first, area.bottom, down))?;
                     }
@@ -926,7 +1001,7 @@ pub fn read(
                 continue;
             }
             if reader.view.now() - asked > PATIENCE {
-                if !reader.scrolls_back(&now, area)? {
+                if !reader.scrolls_back(&now, area, turned)? {
                     late += 1;
                     if late > LATE {
                         return Err(NOT_ANSWERING.into());
@@ -1105,6 +1180,8 @@ mod tests {
         time: Duration,
         turns: usize,
         frozen_after: usize,
+        /// A turn that never arrives.
+        loses: Option<usize>,
         /// Whether it takes several steps at once as one, unless they come one by one.
         lazy: bool,
         step_by_step: bool,
@@ -1146,6 +1223,7 @@ mod tests {
                 time,
                 turns: 0,
                 frozen_after: usize::MAX,
+                loses: None,
                 lazy: false,
                 step_by_step: false,
                 spinner: None,
@@ -1295,7 +1373,7 @@ mod tests {
             let is_lost =
                 |(times, _): &(std::ops::Range<Duration>, bool)| times.contains(&self.time);
             let is_lost = self.stall.as_ref().is_some_and(|stall| !stall.1 && is_lost(stall));
-            if self.turns <= self.frozen_after && !is_lost {
+            if self.turns <= self.frozen_after && self.loses != Some(self.turns) && !is_lost {
                 // It arrives in two parts, as smooth scrolling does.
                 let half = steps / 2;
                 self.coming.push((self.time + self.delay, half));
@@ -1476,7 +1554,10 @@ mod tests {
     fn assert_whole(fake: &mut Fake, about: &str) {
         let (end, typed) = typed(fake);
         assert_eq!(end, Ok(End::Scrolled), "{about}");
-        assert!(typed.lines().eq(letters(&fake.page).lines()), "{about}");
+        let whole = letters(&fake.page);
+        let first = typed.lines().zip(whole.lines()).position(|(one, two)| one != two);
+        let counts = (typed.lines().count(), whole.lines().count());
+        assert!(typed.lines().eq(whole.lines()), "{about}: {counts:?}, from {first:?}");
     }
 
     #[test]
@@ -1489,6 +1570,42 @@ mod tests {
                     fake.stall = Some((times, keeps_turns));
                     assert_whole(&mut fake, &format!("{from} {long} {keeps_turns}"));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_turn_that_is_lost_is_not_the_end() {
+        for (kind, lines) in [text(9, 80), numbered(80)].iter().enumerate() {
+            for lost in 1..=12 {
+                let mut fake = Fake::of(lines);
+                fake.loses = Some(lost);
+                assert_whole(&mut fake, &format!("{kind} {lost}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_stall_that_loses_turns_is_not_the_end() {
+        for lines in [text(9, 80), numbered(80)] {
+            for from in (0..6000).step_by(1500) {
+                for long in [700, 3500] {
+                    let mut fake = Fake::of(&lines);
+                    let times = Duration::from_millis(from)..Duration::from_millis(from + long);
+                    fake.stall = Some((times, false));
+                    assert_whole(&mut fake, &format!("{from} {long}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_first_answer_that_is_late_mixes_nothing_up() {
+        for lines in [text(9, 60), numbered(60)] {
+            for answer in [2900, 3300, 4500, 6200] {
+                let mut fake = Fake::of(&lines);
+                fake.delay = Duration::from_millis(answer);
+                assert_whole(&mut fake, &format!("{answer}"));
             }
         }
     }

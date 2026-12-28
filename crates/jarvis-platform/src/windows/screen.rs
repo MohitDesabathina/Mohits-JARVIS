@@ -434,6 +434,21 @@ impl<'a> Watched<'a> {
         if scrolls && !moved { Err(picture::NOT_ANSWERING.into()) } else { Ok(moved) }
     }
 
+    /// A window that is busy may not draw itself, so this tries for a moment.
+    fn shoot(&self) -> Result<Picture, String> {
+        let asked = Instant::now();
+        loop {
+            let picture = self.camera.shoot();
+            let again = picture.as_ref().is_err_and(|why| why == NO_PICTURE)
+                && asked.elapsed() < SETTLE
+                && !self.stop.load(Ordering::Relaxed);
+            if !again {
+                return picture;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// Lets the person use the computer, then goes on if the window still shows the same.
     fn pause(&mut self) -> Result<(), String> {
         let away = self.wheel.away;
@@ -444,7 +459,7 @@ impl<'a> Watched<'a> {
             if self.stop.load(Ordering::Relaxed) {
                 return Err(STOPPED.into());
             }
-            match self.camera.shoot() {
+            match self.shoot() {
                 Err(why) if why == COVERED || is_away() => {
                     self.wheel.wait_for_hands_off(self.stop)?;
                     back = Instant::now();
@@ -457,7 +472,12 @@ impl<'a> Watched<'a> {
             }
             thread::sleep(Duration::from_millis(50));
         }
-        Err(format!("{}: it changed while you used the computer.", picture::LOST))
+        if self.wheel.away > away {
+            return Err(format!("{}: it changed while Windows was locked.", picture::LOST));
+        }
+        // It may show something else now, where turning the wheel could change things.
+        Err("The window that I was reading changed while you used the computer, so I stopped."
+            .into())
     }
 }
 
@@ -472,25 +492,15 @@ impl View for Watched<'_> {
             }
             asked.set(Instant::now());
         }
-        let asked = Instant::now();
-        let mut picture = self.camera.shoot();
-        // A window that is busy may not draw itself.
-        while picture.as_ref().is_err_and(|why| why == NO_PICTURE)
-            && asked.elapsed() < SETTLE
-            && !self.stop.load(Ordering::Relaxed)
-        {
-            thread::sleep(Duration::from_millis(100));
-            picture = self.camera.shoot();
-        }
-        let picture = match picture {
+        let picture = match self.shoot() {
             Err(why) if why == COVERED => {
                 self.pause()?;
-                self.camera.shoot()?
+                self.shoot()?
             }
             // What a window draws behind the lock screen may be old or empty.
             _ if is_away() => {
                 self.pause()?;
-                self.camera.shoot()?
+                self.shoot()?
             }
             picture => picture?,
         };
@@ -895,7 +905,10 @@ pub fn type_what_shows<P: Page>(
     };
     let count = typist.finish()?;
     let how = match end {
-        End::Still => " It didn't scroll, so its title and menus may be there too.",
+        End::Still => {
+            " It didn't scroll, so this is only what was in view, and its title and menus may be \
+             there too."
+        }
         End::Scrolled => "",
     };
     let done = if goes_on {
