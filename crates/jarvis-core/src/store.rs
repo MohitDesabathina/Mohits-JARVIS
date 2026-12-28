@@ -205,14 +205,19 @@ fn match_any(text: &str) -> String {
     words.take(30).map(|word| format!("\"{word}\"")).collect::<Vec<_>>().join(" OR ")
 }
 
+/// A key by its usual beginning, for a word long enough to be one.
+fn is_key(word: &str) -> bool {
+    let word = word.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let starts = ["nvapi-", "sk-", "ghp_", "github_pat_", "AKIA", "xoxb-", "gsk_", "AIza"];
+    word.len() >= 16 && starts.iter().any(|start| word.starts_with(start))
+}
+
 fn looks_secret(text: &str) -> bool {
     let lower = text.to_lowercase();
     ["password", "passcode", "passphrase", "api key", "secret key", "private key", "pin is", "cvv"]
         .iter()
         .any(|word| lower.contains(word))
-        || text.split_whitespace().any(|word| {
-            ["sk-", "ghp_", "github_pat_", "AKIA", "xoxb-"].iter().any(|p| word.starts_with(p))
-        })
+        || text.split_whitespace().any(is_key)
 }
 
 impl Store {
@@ -551,6 +556,13 @@ pub fn check_prompt(prompt: &str) -> Result<()> {
     if prompt.chars().count() > MAX_PROMPT_CHARS {
         return refuse(format!("A request can be up to {MAX_PROMPT_CHARS} characters."));
     }
+    // Before it reaches the history, a web search or a language model.
+    if prompt.split(|c: char| c.is_whitespace() || "=:,;".contains(c)).any(is_key) {
+        return refuse(
+            "That holds a secret key, so I didn't use or save it. An NVIDIA key belongs in \
+             Settings.",
+        );
+    }
     Ok(())
 }
 
@@ -686,6 +698,12 @@ mod tests {
         store.forget(found[0].id).expect("forgotten");
         assert!(store.recall("java", 5).expect("found").is_empty());
         assert_eq!(store.recall("", 5).expect("found").len(), 1);
+        for text in [
+            "use this API key nvapi-abcDEF123456", "\"nvapi-abcDEF123456\"", "key=sk-abcDEF1234567",
+        ] {
+            assert!(check_prompt(text).is_err(), "{text}");
+        }
+        assert!(check_prompt("what is an nvapi- key").is_ok());
         assert!(store.remember("my password is hunter2").is_err());
     }
 

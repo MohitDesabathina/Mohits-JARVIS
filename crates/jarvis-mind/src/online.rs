@@ -21,6 +21,8 @@ const PATIENCE: Duration = Duration::from_secs(5);
 const PAUSE: Duration = Duration::from_secs(60);
 const LONGEST_REPLY: u64 = 100_000;
 /// In characters. A command is one short line.
+/// In characters. A longer text is more likely a letter or a note than a request.
+const LONGEST_REQUEST: usize = 300;
 const LONGEST_COMMAND: usize = 300;
 
 /// How the last request went.
@@ -86,7 +88,7 @@ impl Online {
     /// One line for `jarvis_core::intent::from_command`, or `None` if it can't help now, for
     /// whatever reason: the model on the computer is asked instead.
     pub fn command(&self, text: &str, stopped: &dyn Fn() -> bool) -> Option<String> {
-        if self.state() != State::Ready || is_private(text) {
+        if self.state() != State::Ready || stopped() || is_private(text) {
             return None;
         }
         let key = self.inner().key.clone()?;
@@ -122,16 +124,20 @@ impl Online {
 /// Secrets, and what a person wants remembered, which is often about them or their family.
 /// NVIDIA's terms allow no personal information either. This catches common words, not all.
 fn is_private(text: &str) -> bool {
-    const PARTS: [&str; 20] = [
-        "password", "passcode", "passphrase", "aadhaar", "nvapi-", "remind", "remember", "yaad",
-        "gurthu", "gurtu", "पासवर्ड", "पिन", "ओटीपी", "याद", "रिमाइंड", "పాస్వర్డ్", "పిన్", "ఓటీపీ",
-        "గుర్తు", "రిమైండ్",
+    const PARTS: [&str; 49] = [
+        "password", "passwd", "passcode", "passphrase", "aadhaar", "api key", "account number",
+        "nvapi-", "remind", "remember", "forget", "wake me", "alarm", "appointment", "doctor",
+        "medicine", "hospital", "salary", "yaad", "bhool", "bhul", "utha dena", "dawai", "gurthu",
+        "gurtu", "marchi", "mandulu", "पासवर्ड", "पिन", "ओटीपी", "याद", "रिमाइंड", "भूल", "उठा देना",
+        "दवा", "डॉक्टर", "अलार्म", "वेतन", "పాస్వర్డ్", "పిన్", "ఓటీపీ", "గుర్తు", "రిమైండ్", "మర్చి", "మరచి",
+        "మందులు", "డాక్టర్", "అలారం", "జీతం",
     ];
     const WORDS: [&str; 6] = ["pin", "otp", "cvv", "ssn", "token", "secret"];
     // Without the joiner that some keyboards put into the Telugu word.
     let text = text.to_lowercase().replace('\u{200c}', "");
-    let digits = text.chars().filter(char::is_ascii_digit).count();
-    digits >= 9
+    let digits = text.chars().filter(|c| c.is_numeric()).count();
+    digits >= 8
+        || text.chars().count() > LONGEST_REQUEST
         || PARTS.iter().any(|part| text.contains(part))
         || text
             .split(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
@@ -186,8 +192,11 @@ fn ask(address: &str, key: &str, body: &str, patience: Duration) -> Result<Strin
 fn line(reply: &str) -> Option<String> {
     let reply: Value = serde_json::from_str(reply).ok()?;
     let text = reply.pointer("/choices/0/message/content")?.as_str()?;
-    let line = text.trim().lines().next()?.trim();
-    (is_command(line) && line.chars().count() <= LONGEST_COMMAND).then(|| line.into())
+    let line = text.trim().lines().next()?.trim_matches(['`', '"', '\'', ' ']);
+    // "Open Chrome" is as good as "open Chrome".
+    let mut rest = line.chars();
+    let line = rest.next()?.to_lowercase().chain(rest).collect::<String>();
+    (is_command(&line) && line.chars().count() <= LONGEST_COMMAND).then_some(line)
 }
 
 /// Whether it has the shape of a command. `grammar.gbnf` holds the model on the computer to
@@ -195,11 +204,14 @@ fn line(reply: &str) -> Option<String> {
 fn is_command(line: &str) -> bool {
     const WHOLE: [&str; 8] =
         ["list windows", "volume up", "volume down", "mute", "unmute", "time", "date", "none"];
-    const STARTS: [&str; 10] = [
-        "open ", "close ", "switch to ", "check ", "volume ", "search ", "chatgpt: ", "claude: ",
-        "remember: ", "remind ",
+    const STARTS: [&str; 11] = [
+        "open ", "close ", "switch to ", "check ", "search ", "chatgpt: ", "claude: ",
+        "remember: ", "remind in ", "remind today ", "remind tomorrow ",
     ];
-    WHOLE.contains(&line) || STARTS.iter().any(|start| line.starts_with(start))
+    let level = line.strip_prefix("volume ").and_then(|level| level.parse::<u8>().ok());
+    level.is_some_and(|level| level <= 100)
+        || WHOLE.contains(&line)
+        || STARTS.iter().any(|start| line.starts_with(start))
 }
 
 #[cfg(test)]
@@ -255,7 +267,7 @@ mod tests {
 
     #[test]
     fn it_sends_only_the_request_and_reads_one_line() {
-        let (address, seen) = server(vec![(200, says("open Chrome\nand more"))]);
+        let (address, seen) = server(vec![(200, says("`Open Chrome`\nand more"))]);
         let online = at(address);
         let words = "chrome konchem open chesi pettu";
         assert_eq!(online.command(words, GO).as_deref(), Some("open Chrome"));
@@ -276,6 +288,8 @@ mod tests {
             (302, String::new(), State::Resting),
             (200, says("  "), State::Resting),
             (200, says("Sure! I can help."), State::Resting),
+            (200, says("volume louder"), State::Resting),
+            (200, says("remind friday 7:00 pm: tea"), State::Resting),
             (200, says(&format!("search {}", "x".repeat(400))), State::Resting),
             (200, "not JSON".into(), State::Resting),
             (401, String::new(), State::Refused),
@@ -296,11 +310,13 @@ mod tests {
     #[test]
     fn a_silent_server_and_a_stop_end_in_time() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        listener.set_nonblocking(true).expect("no waiting");
         let address = format!("http://{}/", listener.local_addr().expect("its address"));
         let online = at(address);
         let start = Instant::now();
         assert_eq!(online.command("hello there", &|| true), None);
         assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(listener.accept().is_err(), "nothing is sent after a stop");
         assert_eq!(online.state(), State::Ready, "a stop is no failure");
         assert_eq!(online.command("hello there", GO), None);
         assert!(start.elapsed() < Duration::from_secs(4));
@@ -316,7 +332,11 @@ mod tests {
             "मेरा पासवर्ड याद रखो",
             "నా పాస్\u{200c}వర్డ్ గుర్తుపెట్టుకో",
             "use nvapi-abc",
-            "don't let me forget, remind me to call Mom",
+            "don't let me forget to call Mom at 7",
+            "my passwd is hunter2",
+            "मेरा कार्ड ४१११ ११११",
+            "mujhe kal doctor ke paas jaana hai, bhoolna mat",
+            "అమ్మకి ఫోన్ చేయాలి మర్చిపోకు",
             "मुझे दवा याद दिलाना",
             "అమ్మ పుట్టినరోజు గుర్తుపెట్టుకో",
         ] {

@@ -1129,7 +1129,13 @@ fn is_telugu_refusal(word: &str) -> bool {
     let search = ["vetak", "vethak", "వెతక"].iter().any(|start| word.starts_with(start));
     let press = ["nokku", "nokkandi", "నొక్కు", "వెతుకు", "vetuku", "vethuku"].contains(&word);
     let ends = ["aku", "akandi", "akura", "\u{0c15}\u{0c41}", "\u{0c15}\u{0c02}\u{0c21}\u{0c3f}"];
-    !search && !press && !to_someone.contains(&word) && ends.iter().any(|end| word.ends_with(end))
+    // "20కు" is "to 20".
+    let number = word.starts_with(|c: char| c.is_numeric());
+    !number
+        && !search
+        && !press
+        && !to_someone.contains(&word)
+        && ends.iter().any(|end| word.ends_with(end))
 }
 
 fn suggested(action: Action) -> Option<Intent> {
@@ -1643,5 +1649,14 @@ mod tests {
         ) {
             let _ = parse(&format!("{head}{tail}"), &now());
         }
+    }
+
+    #[test]
+    fn a_telugu_number_is_no_refusal() {
+        let now = Zoned::now();
+        let quieter = "వాల్యూమ్ 20కు తగ్గించు";
+        let found = from_command("volume 20", quieter, &now);
+        assert_eq!(found, Some(Intent::Act(Action::Volume(Volume::Set(20)))));
+        assert_eq!(from_command("open Chrome", "chrome teravaku", &now), None);
     }
 }
