@@ -57,6 +57,10 @@ strong hardware, or an online service that gets the screen, which Mohit doesn't 
 - Text read from a picture can have wrong letters: on Windows, none to 0.8% in most tests,
   1.2% in a serif font with bold headings. It says so each time. Colours, bold and
   compressed pictures aren't corrected.
+- Going on after a stop, from a picture, can still mix two records of the same form where
+  their values differ by one letter in a word ("Jun" and "Jul", "5 mg" and "5 kg"), or in a
+  sign or code ("(A+)" and "(A-)", "SW1A 1AA" and "SW1A 1AB"). Those can't be told from
+  misreadings, so the answer names the lines and says that they may be from another record.
 - From a picture, a lone line is missed if the same line comes a whole turn of the wheel
   later with only blank lines between, or if it is only one narrow letter such as "l". Long blank stretches can end reading with an error.
 - A download that was cut off starts again from zero.

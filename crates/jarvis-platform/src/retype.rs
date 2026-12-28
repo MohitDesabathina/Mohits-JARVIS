@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use jarvis_core::retype::Side;
 
+use crate::follow::{Differences, Follower, Goal};
+
 /// UTF-16 units in one block. Larger ones are faster, but a stop waits for the
 /// block under way.
 const BLOCK: usize = 4 << 20;
@@ -76,7 +78,7 @@ fn lines(text: &[u16]) -> usize {
         + usize::from(text.last().is_some_and(|last| ![RETURN, NEWLINE].contains(last)))
 }
 
-fn counted(count: usize, what: &str) -> String {
+pub fn counted(count: usize, what: &str) -> String {
     let digits = count.to_string();
     let mut text = String::new();
     for (index, digit) in digits.chars().enumerate() {
@@ -102,6 +104,155 @@ pub fn is_assistant_page(address: &str) -> bool {
     ["chatgpt.com", "chat.openai.com", "claude.ai"]
         .iter()
         .any(|site| host.strip_suffix(site).is_some_and(|sub| sub.is_empty() || sub.ends_with('.')))
+}
+
+/// What of the text is still to be typed after what is there already. `None` if that
+/// isn't the beginning of the text.
+pub fn rest_after<'a>(text: &'a [u16], there: &[u16]) -> Option<&'a [u16]> {
+    let mut at = 0;
+    for unit in plain(there) {
+        let next = *text.get(at)?;
+        let size = if next == RETURN && text.get(at + 1) == Some(&NEWLINE) { 2 } else { 1 };
+        if (if next == RETURN { NEWLINE } else { next }) != unit {
+            return None;
+        }
+        at += size;
+    }
+    Some(&text[at..])
+}
+
+/// What to say when typing stopped. `grew` is whether some of the text is there now.
+pub fn stopped(why: &str, grew: bool) -> String {
+    if grew { format!("{why} Ask again, and I'll go on from there.") } else { why.into() }
+}
+
+/// The result of typing from a picture and then checking it. `done` says what was typed.
+/// Going on at a wrong place would leave a hole or type lines twice, so then every line must
+/// be there once.
+pub fn checked(
+    done: &str,
+    went_on: bool,
+    from: Side,
+    found: Result<Differences, String>,
+) -> Result<String, String> {
+    let source = from.name();
+    match found {
+        Ok(found) if went_on && !found.same_lines() => {
+            let target = from.other().name();
+            let only_above = found.above > 0
+                && found.missing + found.extra == 0
+                && !found.other
+                && found.same > 0;
+            let why = if only_above {
+                format!(
+                    "But the {target} window's text begins further down than the {source} \
+                     window's, so I can't be sure that I went on at the right place. If you \
+                     began there yourself, it may be right."
+                )
+            } else {
+                "But I'm not sure that I went on at the right place. Some lines may be missing, \
+                 there twice or from another text."
+                    .into()
+            };
+            Err(format!(
+                "{done} {why} {} Look at that, or empty the {target} window and ask again.",
+                compared(&found, from)
+            ))
+        }
+        Ok(found) => {
+            let more = if went_on && found.changed > 0 {
+                " If I went on after a similar text, such as another record of the same form, \
+                 the lines that differ may be from that one."
+            } else {
+                ""
+            };
+            Ok(format!(
+                "{done} Then I read the {source} window again to check. {}{more}",
+                compared(&found, from)
+            ))
+        }
+        Err(why) if went_on => Err(format!(
+            "{done} But I couldn't finish checking it, so look at the place where I went on. {why}"
+        )),
+        Err(why) => Ok(format!("{done} But I couldn't finish checking them. {why}")),
+    }
+}
+
+/// What a comparison with a picture found.
+pub fn compared(found: &Differences, from: Side) -> String {
+    const NOT_SEEN: &str = "I can't check spaces at the start of a line and empty lines this way";
+    let (source, target) = (from.name(), from.other().name());
+    let mut said = if found.none() {
+        format!(
+            "Both readings have the same words in all {}. {NOT_SEEN}, or find a mistake that I \
+             make both times, so look at what matters yourself.",
+            counted(found.same, "line")
+        )
+    } else {
+        format!(
+            "Not everything matches: {} I may have misread either time, so look at those lines. \
+             {NOT_SEEN}.",
+            found.said(target, source)
+        )
+    };
+    if found.above > 0 {
+        let above = counted(found.above, "line");
+        said += &format!(
+            " The {source} window also has {above} above the place where the typed text begins."
+        );
+    }
+    said
+}
+
+/// Types what is still missing after what is there already.
+pub fn go_on(
+    text: &[u16],
+    there: Vec<u16>,
+    target: &impl Page,
+    to: Side,
+    stop: &AtomicBool,
+) -> Result<String, String> {
+    let Some(rest) = rest_after(text, &there) else {
+        return Err(format!(
+            "The {to} window already has text, and it isn't the beginning of the {from} \
+             window's. Empty it first, then ask again. Or ask me to check it, and I'll say what \
+             differs.",
+            to = to.name(),
+            from = to.other().name()
+        ));
+    };
+    let (to_name, before) = (to.name(), counted(lines(&there), "line"));
+    if rest.is_empty() {
+        return Ok(format!(
+            "The {to_name} window has all of it already: {before}, and every character matches."
+        ));
+    }
+    let mut typist = Typist::after(there, target, to, stop)?;
+    typist.add(rest)?;
+    let count = typist.finish()?;
+    Ok(format!(
+        "I went on after the {before} that were there. The {to_name} window now has {count}, and \
+         I checked that every character matches."
+    ))
+}
+
+/// Compares two whole texts.
+pub fn compare(copy: &[u16], source: &[u16], copy_is: Side) -> Result<String, String> {
+    let (known, other) = (copy_is.name(), copy_is.other().name());
+    if plain(copy).eq(plain(source)) {
+        let count = counted(lines(copy), "line");
+        return Ok(format!(
+            "Everything is correct. Both windows have the same {count}, and every character \
+             matches."
+        ));
+    }
+    let mut follower = Follower::new(&String::from_utf16_lossy(copy), Goal::Exact, 0);
+    follower.add(&String::from_utf16_lossy(source))?;
+    follower.finish()?;
+    if follower.differences.none() {
+        return Ok("The two windows differ only in how a broken character is written.".into());
+    }
+    Ok(format!("Not everything matches. {}", follower.differences.said(known, other)))
 }
 
 /// Whether a control handed over all the text it said it has.
@@ -133,6 +284,16 @@ impl<'a, P: Page> Typist<'a, P> {
     pub fn new(target: &'a P, to: Side, stop: &'a AtomicBool) -> Result<Self, String> {
         check_empty(target, to)?;
         Ok(Self { target, to, stop, block: BLOCK, typed: Vec::new(), length: 0 })
+    }
+
+    /// To type after what is there already.
+    pub fn after(
+        there: Vec<u16>,
+        target: &'a P,
+        to: Side,
+        stop: &'a AtomicBool,
+    ) -> Result<Self, String> {
+        Ok(Self { target, to, stop, block: BLOCK, typed: there, length: target.length()? })
     }
 
     pub fn stopped(&self) -> bool {
@@ -298,6 +459,80 @@ mod tests {
     }
 
     #[test]
+    fn goes_on_after_a_stop() {
+        let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        let stop = AtomicBool::new(false);
+        let text = "one\r\ntwo 🙂\r\n\r\nத\r\nend";
+        for there in ["one", "one\r\n", "one\r\ntwo 🙂", "o"] {
+            let target = Paper::with(there);
+            go_on(&units(text), units(there), &target, Side::Left, &stop).expect("typed");
+            assert_eq!(target.text(), text);
+        }
+        let target = Paper::with(text);
+        let said = go_on(&units(text), units(text), &target, Side::Left, &stop).expect("done");
+        assert!(said.contains("has all of it already: 5 lines"), "{said}");
+        for other in ["two", "one\r\n\r\n", &(text.to_string() + "\r\nmore")] {
+            let target = Paper::with(other);
+            let said = go_on(&units(text), units(other), &target, Side::Left, &stop);
+            assert!(said.expect_err("refused").contains("already has text"));
+            assert_eq!(target.text(), other);
+        }
+    }
+
+    #[test]
+    fn a_check_that_failed_does_not_say_to_go_on() {
+        let found = || {
+            let mut follower = Follower::new("one line\ntwo lines\nthree", Goal::Check, 0);
+            follower.add("one line\ntwo lines\nthree").expect("compared");
+            follower.finish().expect("compared");
+            follower.differences
+        };
+        let said = checked("Typed.", true, Side::Right, Ok(found())).expect("right");
+        assert!(said.contains("the same words in all 3 lines"), "{said}");
+        // Nothing was seen again, so it isn't called done.
+        let unsure = checked("Typed.", true, Side::Right, Ok(Differences::default()));
+        assert!(unsure.is_err_and(|why| why.contains("not sure") && !why.contains("go on from")));
+        assert!(checked("Typed.", false, Side::Right, Ok(Differences::default())).is_ok());
+        // One wrong letter may also be another name.
+        let one = || Differences { same: 9, changed: 1, changed_at: vec![2], ..Default::default() };
+        let said = checked("Typed.", true, Side::Right, Ok(one())).expect("typed");
+        assert!(said.contains("line 2") && said.contains("another record"), "{said}");
+        let said = checked("Typed.", false, Side::Right, Ok(one())).expect("typed");
+        assert!(!said.contains("another record"), "{said}");
+        // Typing began further down, or the check missed a line.
+        let below = Differences { same: 400, above: 50, ..Differences::default() };
+        let why = checked("Typed.", true, Side::Right, Ok(below)).expect_err("not sure");
+        assert!(why.contains("50 lines above") && why.contains("began there yourself"), "{why}");
+        let extra =
+            Differences { same: 1_999, extra: 1, extra_at: vec![700], ..Differences::default() };
+        let why = checked("Typed.", true, Side::Right, Ok(extra)).expect_err("not sure");
+        assert!(why.contains("from line 700") && why.contains("Look at that"), "{why}");
+        assert!(checked("Typed.", false, Side::Right, Err("Why.".into())).is_ok());
+        let failed = checked("Typed.", true, Side::Right, Err("Why.".into()));
+        assert!(failed.is_err_and(|why| !why.contains("go on from")));
+        assert_eq!(stopped("Why.", true), "Why. Ask again, and I'll go on from there.");
+        assert_eq!(stopped("Why.", false), "Why.");
+    }
+
+    #[test]
+    fn says_whether_two_texts_match() {
+        let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        let compare = |copy, source| compare(&units(copy), &units(source), Side::Left);
+        assert_eq!(
+            compare("a\nb", "a\r\nb"),
+            Ok("Everything is correct. Both windows have the same 2 lines, and every character \
+                matches."
+                .into())
+        );
+        assert_eq!(
+            compare("a\r\nB\r\nc", "a\r\nb\r\nc\r\nd"),
+            Ok("Not everything matches. 1 line differs (line 2 of the left window), and 1 line of \
+                the right window is missing (the first after line 3)."
+                .into())
+        );
+    }
+
+    #[test]
     fn trouble_halfway_is_reported_and_ends_it() {
         for (how, expected) in [
             (
@@ -373,6 +608,13 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn a_beginning_and_its_rest_make_the_text(text in "([a-c🙂]|\r\n|\n|\r){0,20}", cut in 0usize..20) {
+            let units: Vec<_> = text.encode_utf16().collect();
+            let there = block(&units, cut.clamp(1, units.len().max(1)));
+            let rest = rest_after(&units, there).expect("a beginning");
+            prop_assert_eq!([there, rest].concat(), units);
+        }
         #[test]
         fn any_text_arrives_whole(text in "([a-c🙂త]|\r\n|\n|\r){1,40}", size in 2usize..9) {
             let (source, target) = (Paper::with(&text), Paper::default());

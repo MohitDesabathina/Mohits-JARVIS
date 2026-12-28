@@ -5,7 +5,7 @@
 //! window is read from its picture.
 
 use std::sync::atomic::AtomicBool;
-use std::sync::{Mutex, TryLockError};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 use jarvis_core::retype::Side;
@@ -22,7 +22,7 @@ use windows::core::BOOL;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 
 use super::{Done, document, screen, windows};
-use crate::retype::{self, Page, Place, Typist};
+use crate::retype::{self, Page, Place};
 
 /// For one message. Windows waits inside it while the app takes in a whole block.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -225,23 +225,41 @@ fn text_of(window: &Seen) -> Result<Option<Vec<u16>>, String> {
     document::text_of(window.handle, is_browser)
 }
 
+/// The two windows in view, side by side.
+struct Pair {
+    source: Seen,
+    target: Seen,
+    /// Where the source is.
+    from: Side,
+}
+
+impl Pair {
+    fn find(from: Side) -> Result<Self, String> {
+        let mut windows = in_view();
+        let place = |window: &Seen| Place { left: window.place.left, right: window.place.right };
+        let places: Vec<_> = windows.iter().map(place).collect();
+        let names: Vec<_> = windows.iter().map(|window| window.program.clone()).collect();
+        let (left, _) = retype::side_by_side(&places, &names)?;
+        // There are exactly two.
+        let first = windows.swap_remove(0);
+        let second = windows.swap_remove(0);
+        let (left, right) = if left == 0 { (first, second) } else { (second, first) };
+        Ok(match from {
+            Side::Left => Self { source: left, target: right, from },
+            Side::Right => Self { source: right, target: left, from },
+        })
+    }
+
+    fn swapped(self) -> Self {
+        Self { source: self.target, target: self.source, from: self.from.other() }
+    }
+}
+
 pub fn retype(from: Side, stop: &AtomicBool) -> Done {
-    let _busy = match BUSY.try_lock() {
-        Ok(guard) => guard,
-        Err(TryLockError::Poisoned(guard)) => guard.into_inner(),
-        Err(TryLockError::WouldBlock) => return Err("I'm already typing out a text.".into()),
-    };
-    let windows = in_view();
-    let place = |window: &Seen| Place { left: window.place.left, right: window.place.right };
-    let places: Vec<_> = windows.iter().map(place).collect();
-    let names: Vec<_> = windows.iter().map(|window| window.program.clone()).collect();
-    let (left, right) = retype::side_by_side(&places, &names)?;
-    let (source, target) = match from {
-        Side::Left => (&windows[left], &windows[right]),
-        Side::Right => (&windows[right], &windows[left]),
-    };
+    let _busy = only_one()?;
+    let Pair { source, target, from } = Pair::find(from)?;
     let to = from.other();
-    let Some(target) = text_area(target) else {
+    let Some(target) = text_area(&target) else {
         let to = to.name();
         return Err(format!(
             "I can type into Notepad and Notepad++, and the {to} window isn't one."
@@ -260,13 +278,53 @@ pub fn retype(from: Side, stop: &AtomicBool) -> Done {
     if read_only {
         return Err(format!("The {} window doesn't allow typing.", to.name()));
     }
-    retype::check_empty(&target, to)?;
-    match text_of(source)? {
-        Some(text) => retype::enter(&text, &target, to, stop),
+    // An earlier run may have been stopped. Then this goes on after its text.
+    let there = target.read()?;
+    let before = target.length()?;
+    let exact = |done: Done| {
+        done.map_err(|why| retype::stopped(&why, target.length().is_ok_and(|now| now > before)))
+    };
+    match text_of(&source)? {
+        Some(text) if there.is_empty() => exact(retype::enter(&text, &target, to, stop)),
+        Some(text) => exact(retype::go_on(&text, there, &target, to, stop)),
         None => {
             let is_browser = retype::is_browser(&source.program);
-            let typist = Typist::new(&target, to, stop)?;
-            screen::type_what_shows(source.handle, typist, from, is_browser, stop)
+            screen::type_what_shows(source.handle, &target, there, from, is_browser, stop)
         }
+    }
+}
+
+/// Compares what was typed with the window that it came from. Changes neither.
+pub fn compare(from: Side, stop: &AtomicBool) -> Done {
+    let _busy = only_one()?;
+    let mut pair = Pair::find(from)?;
+    if text_area(&pair.target).is_none() {
+        pair = pair.swapped(); // What was typed is in a text area.
+    }
+    let Some(target) = text_area(&pair.target) else {
+        return Err("I can check what was typed into Notepad or Notepad++, and neither window is \
+                    one."
+            .into());
+    };
+    if target.has_style(ES_PASSWORD) && !target.scintilla {
+        return Err("That is a password box, so I left it alone.".into());
+    }
+    let to = pair.from.other();
+    let typed = target.read()?;
+    if typed.is_empty() {
+        return Err(format!("The {} window has no text yet.", to.name()));
+    }
+    if let Some(text) = text_of(&pair.source)? {
+        return retype::compare(&typed, &text, to);
+    }
+    let is_browser = retype::is_browser(&pair.source.program);
+    screen::check_what_shows(pair.source.handle, &typed, pair.from, is_browser, stop)
+}
+
+fn only_one() -> Result<MutexGuard<'static, ()>, String> {
+    match BUSY.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(TryLockError::Poisoned(guard)) => Ok(guard.into_inner()),
+        Err(TryLockError::WouldBlock) => Err("I'm already typing out or checking a text.".into()),
     }
 }

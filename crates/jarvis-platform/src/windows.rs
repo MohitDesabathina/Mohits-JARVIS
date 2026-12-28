@@ -91,6 +91,7 @@ pub fn run(action: &Action, stop: &AtomicBool) -> Done {
             Err("The engine does this itself.".into())
         }
         Action::Retype(from) => panes::retype(*from, stop),
+        Action::Compare(from) => panes::compare(*from, stop),
     }
 }
 

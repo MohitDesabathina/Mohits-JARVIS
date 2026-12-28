@@ -44,7 +44,7 @@ JARVIS uses no extra memory between requests.
 
 "Type the text from the right window into the left one" (`jarvis-core/src/retype.rs`)
 works between exactly two windows in view, side by side. JARVIS's own window doesn't
-count. The target must be empty, and be Notepad, Notepad++ or another window with
+count. The target must be empty or hold the beginning of the text, and be Notepad, Notepad++ or another window with
 Windows' own text area. The text comes from the most exact source that the window has:
 
 | Source | Read with | Exact |
@@ -59,7 +59,25 @@ checks the target before each one, and compares all of it at the end.
 From pictures, `picture.rs` takes what moved when the wheel turned as the text, and
 finds how many rows it moved by. It cuts between lines, so each row is read once, by
 Windows' own text recognition, on this computer. Three readers work while the window
-scrolls on. It starts from what is in view. If the person moves the mouse, it stops.
+scrolls on. It starts from what is in view. If the person uses the mouse or covers the
+window, it waits until nobody has touched the computer for 3 seconds. It waits 10 minutes
+at most in one run, and one minute for a window that stays covered. It goes on only if
+the window then looks as it did before, and never brings it back to the front, because
+the person may be typing elsewhere.
+
+Every text is checked once it is typed, and "check if everything typed is correct" does
+the same later. An exact text is compared whole. For a picture, the window is scrolled to
+its beginning and read again with larger letters, and `follow.rs` compares the two
+readings line by line. A mistake made both times isn't found, and the answer says so.
+
+After a stop, asking again goes on. An exact text goes on only if the target holds
+exactly its beginning. For a picture, `follow.rs` finds the lines in view among those
+that were typed, follows them to the end and types what comes after. If the place isn't
+certain, as when the same lines repeat or it is out of view, it reads once more from the
+beginning of the window, and if that doesn't settle it, it types nothing. After going on,
+it reports success only if the check finds the same lines on both sides: none missing, extra
+or above, and none that differ by more than a misreading, as another record of the same form
+does. Otherwise it says that it isn't sure.
 
 Recognition alone mistakes or drops some letters every time. On a screen, one letter is
 drawn with the same pixels over and over, so `letters.rs` names each shape once, from

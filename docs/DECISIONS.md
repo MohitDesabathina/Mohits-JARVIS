@@ -90,6 +90,10 @@ the computer's own fonts is exact, explains itself and needs no download. A trai
 would add a dependency and still guess. Its price: only text in a common font, at one
 main size, gets better.
 
+**A picture is read twice.** Mohit asked for a check after every run. The second reading
+uses another letter size, so it is a real second opinion, but it doubles the time. It
+only reports: which of two readings is right can't be known, so nothing is changed.
+
 **Reference code.** Nothing was copied. EricTechPro/jarvis is AGPL, so it is for
 ideas only. OpenUltron is a renamed fork of Stanford's OpenJarvis (Apache 2.0).
 

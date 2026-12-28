@@ -2,6 +2,7 @@
 
 mod awake;
 mod controls;
+mod follow;
 mod letters;
 mod names;
 mod picture;
