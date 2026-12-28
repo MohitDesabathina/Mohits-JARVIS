@@ -196,7 +196,12 @@ impl Language {
 
 /// The side to read from. The other side is typed into.
 pub fn parse(text: &str) -> Option<Side> {
-    let text = crate::indic::plain(text);
+    let mut text = crate::indic::plain(text);
+    if text.split(' ').any(|word| word == "u") {
+        // As people write in chats.
+        let words = text.split(' ').map(|word| if word == "u" { "you" } else { word });
+        text = words.collect::<Vec<_>>().join(" ");
+    }
     if GO_ON.iter().any(|phrase| crate::indic::plain(phrase) == text) {
         // From right to left is usual. The other way round, the text on the left isn't the
         // beginning of the other one, and nothing is typed.
@@ -215,10 +220,16 @@ const GO_ON: &[&str] = &[
     "go on typing", "finish typing", "continue typing from where you stopped",
     "continue from where you stopped", "continue where you stopped", "continue where you left off",
     "continue from where you left off", "start typing from where you stopped",
-    "टाइप करना जारी रखो", "टाइपिंग जारी रखो", "आगे टाइप करो", "जहां रुके थे वहां से टाइप करो",
-    "type karna jaari rakho", "typing jaari rakho", "aage type karo",
-    "jahan ruke the wahan se type karo", "టైప్ చేయడం కొనసాగించు", "టైపింగ్ కొనసాగించు", "ఆపిన చోటు నుండి టైప్ చేయి",
-    "type cheyadam konasaginchu", "typing konasaginchu", "aapina chotu nundi type cheyyi",
+    "continue from there", "go on from there", "go on from where you stopped",
+    "go on where you stopped", "resume where you stopped", "resume from where you stopped",
+    "continue it from where you stopped", "start from where you stopped",
+    "जहां रुके थे वहां से जारी रखो", "वहीं से जारी रखो", "jahan ruke the wahan se jaari rakho",
+    "wahin se jaari rakho", "ఆపిన చోటు నుండి కొనసాగించు", "అక్కడి నుండి కొనసాగించు",
+    "aapina chotu nundi konasaginchu", "akkadi nundi konasaginchu", "टाइप करना जारी रखो",
+    "टाइपिंग जारी रखो", "आगे टाइप करो", "जहां रुके थे वहां से टाइप करो", "type karna jaari rakho",
+    "typing jaari rakho", "aage type karo", "jahan ruke the wahan se type karo", "టైప్ చేయడం కొనసాగించు",
+    "టైపింగ్ కొనసాగించు", "ఆపిన చోటు నుండి టైప్ చేయి", "type cheyadam konasaginchu", "typing konasaginchu",
+    "aapina chotu nundi type cheyyi",
 ];
 
 /// These don't say what to check, but nothing else that JARVIS does can be meant.
@@ -454,6 +465,9 @@ mod tests {
         for text in [
             "Continue typing", "continue the typing", "continue from where you stopped",
             "टाइप करना जारी रखो", "aage type karo", "టైప్ చేయడం కొనసాగించు", "typing konasaginchu",
+            "Continue where u stopped", "continue from where u left off", "Go on from there.",
+            "जहां रुके थे वहां से जारी रखो", "wahin se jaari rakho", "ఆపిన చోటు నుండి కొనసాగించు",
+            "akkadi nundi konasaginchu", "type what u see on the right side into the left side",
         ] {
             assert_eq!(parse(text), Some(Side::Right), "{text}");
         }

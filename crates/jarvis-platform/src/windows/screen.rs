@@ -61,6 +61,7 @@ const LARGER_TO_CHECK: usize = 3;
 const BORDER: usize = 24;
 const WHEEL_STEP: i32 = 120;
 
+const NO_PICTURE: &str = "Windows couldn't take a picture of the window.";
 const COVERED: &str = "Something covers the window that I was reading.";
 const HIDDEN: &str = "That window keeps its picture from other programs, so I can't read it.";
 
@@ -72,10 +73,15 @@ const STOPPED: &str = "You stopped this.";
 const HANDS_OFF: Duration = Duration::from_secs(3);
 /// How long one run may wait for that in all.
 const PAUSE: Duration = Duration::from_secs(600);
+/// How long one run may wait in all for Windows to be unlocked, or for a question of its own
+/// such as whether to allow a change to be answered.
+const AWAY: Duration = Duration::from_secs(3600);
 /// How long the window may stay covered when nobody uses the computer.
 const COVER: Duration = Duration::from_secs(60);
 /// What a window shows under the mouse may take this long to look as before.
 const SETTLE: Duration = Duration::from_secs(3);
+/// The same after Windows was locked. A remote desktop may have to connect again.
+const SETTLE_AFTER_AWAY: Duration = Duration::from_secs(60);
 /// How far the mouse may drift.
 const DRIFT: i32 = 3;
 /// How many lines may come before the ones that were typed.
@@ -89,6 +95,14 @@ fn check_open(window: HWND) -> Result<(), String> {
     // SAFETY: the pointer is a live local.
     unsafe { GetWindowDisplayAffinity(window, &raw mut hidden) }.map_err(told)?;
     if hidden == WDA_NONE.0 { Ok(()) } else { Err(HIDDEN.into()) }
+}
+
+/// Whether Windows shows its lock screen or a question of its own instead of the desktop. No
+/// program may use the mouse then, or see what the windows show.
+fn is_away() -> bool {
+    let mut now = POINT::default();
+    // SAFETY: the pointer is a live local.
+    unsafe { GetCursorPos(&raw mut now) }.is_err()
 }
 
 /// Takes pictures of one window, which must keep its size.
@@ -176,7 +190,7 @@ impl Camera {
             }
         };
         if !taken {
-            return Err("Windows couldn't take a picture of the window.".into());
+            return Err(NO_PICTURE.into());
         }
         check_open(self.window)?; // Or this may show what is behind it.
         let (width, height) = (self.width as usize, self.height as usize);
@@ -225,6 +239,8 @@ struct Wheel {
     whole: bool,
     /// How long this has waited for the person so far.
     waited: Duration,
+    /// How long it has waited for Windows to show the desktop.
+    away: Duration,
     /// Whether each step is an event of its own. One event for all is faster, but some
     /// apps take it as one step.
     step_by_step: bool,
@@ -240,19 +256,27 @@ impl Wheel {
             // wheel still reaches most windows.
             let _ = SetForegroundWindow(window);
         }
-        let wheel =
-            Self { window, at, before, whole: false, waited: Duration::ZERO, step_by_step: false };
+        let wheel = Self {
+            window,
+            at,
+            before,
+            whole: false,
+            waited: Duration::ZERO,
+            away: Duration::ZERO,
+            step_by_step: false,
+        };
         // SAFETY: takes no pointers.
         unsafe { SetCursorPos(at.x, at.y) }.map_err(told)?;
         Ok(wheel)
     }
 
     /// Whether the mouse is where this put it.
-    fn is_held(&self) -> Result<bool, String> {
+    fn is_held(&self) -> bool {
         let mut now = POINT::default();
         // SAFETY: the pointer is a live local.
-        unsafe { GetCursorPos(&raw mut now) }.map_err(told)?;
-        Ok((now.x - self.at.x).abs() <= DRIFT && (now.y - self.at.y).abs() <= DRIFT)
+        unsafe { GetCursorPos(&raw mut now) }.is_ok()
+            && (now.x - self.at.x).abs() <= DRIFT
+            && (now.y - self.at.y).abs() <= DRIFT
     }
 
     /// Whether the window can be seen where that matters.
@@ -276,41 +300,51 @@ impl Wheel {
             // SAFETY: the pointer is a live local with its true size.
             unsafe { GetLastInputInfo(&raw mut info) }.as_bool().then_some(info.dwTime)
         };
-        let started = Instant::now();
         let (mut last, mut since) = (last_input(), Instant::now());
+        let mut before = Instant::now();
         // If the person doesn't move the mouse, its place from before still counts.
         let mut held = true;
-        let done = loop {
+        loop {
             if stop.load(Ordering::Relaxed) {
-                break Err(STOPPED.to_string());
+                return Err(STOPPED.into());
             }
-            if self.waited + started.elapsed() > PAUSE {
-                break Err("You used the computer for 10 minutes, so I stopped.".into());
+            let (away, passed) = (is_away(), before.elapsed());
+            before += passed;
+            if away {
+                self.away += passed;
+                since = Instant::now();
+            } else {
+                self.waited += passed;
+            }
+            if self.away > AWAY {
+                return Err("Windows was locked for an hour, so I stopped.".into());
+            }
+            if self.waited > PAUSE {
+                return Err("You used the computer for 10 minutes, so I stopped.".into());
             }
             let now = last_input();
             if now != last {
                 (last, since) = (now, Instant::now());
             }
-            held &= self.is_held()?;
+            held &= away || self.is_held();
             if since.elapsed() >= HANDS_OFF {
                 self.at = middle(self.window)?; // It may have been put elsewhere.
                 if self.is_clear() {
-                    break Ok(());
-                }
-                if since.elapsed() >= COVER {
-                    break Err(COVERED.into());
+                    let mut now = POINT::default();
+                    // SAFETY: the pointer is a live local.
+                    unsafe {
+                        if !held && GetCursorPos(&raw mut now).is_ok() {
+                            self.before = now;
+                        }
+                        if SetCursorPos(self.at.x, self.at.y).is_ok() {
+                            return Ok(());
+                        }
+                    }
+                } else if since.elapsed() >= COVER {
+                    return Err(COVERED.into());
                 }
             }
             thread::sleep(Duration::from_millis(100));
-        };
-        self.waited += started.elapsed();
-        done?;
-        // SAFETY: the pointer is a live local.
-        unsafe {
-            if !held {
-                GetCursorPos(&raw mut self.before).map_err(told)?;
-            }
-            SetCursorPos(self.at.x, self.at.y).map_err(told)
         }
     }
 
@@ -354,7 +388,7 @@ impl Wheel {
 impl Drop for Wheel {
     fn drop(&mut self) {
         // A mouse that the person has moved stays where it is.
-        if self.is_held().unwrap_or(false) {
+        if self.is_held() {
             // SAFETY: takes no pointers. Fails only if Windows is locked.
             let _ = unsafe { SetCursorPos(self.before.x, self.before.y) };
         }
@@ -397,17 +431,21 @@ impl<'a> Watched<'a> {
         (self.wheel.step_by_step, self.seen) = (true, None);
         let moved = picture::to_beginning(self)?;
         self.wheel.step_by_step = false;
-        if scrolls && !moved { Err("That window stopped answering.".into()) } else { Ok(moved) }
+        if scrolls && !moved { Err(picture::NOT_ANSWERING.into()) } else { Ok(moved) }
     }
 
     /// Lets the person use the computer, then goes on if the window still shows the same.
     fn pause(&mut self) -> Result<(), String> {
+        let away = self.wheel.away;
         self.wheel.wait_for_hands_off(self.stop)?;
         let Some(before) = self.seen.take() else { return Ok(()) };
         let mut back = Instant::now();
-        while back.elapsed() < SETTLE {
+        while back.elapsed() < if self.wheel.away > away { SETTLE_AFTER_AWAY } else { SETTLE } {
+            if self.stop.load(Ordering::Relaxed) {
+                return Err(STOPPED.into());
+            }
             match self.camera.shoot() {
-                Err(why) if why == COVERED => {
+                Err(why) if why == COVERED || is_away() => {
                     self.wheel.wait_for_hands_off(self.stop)?;
                     back = Instant::now();
                 }
@@ -419,8 +457,7 @@ impl<'a> Watched<'a> {
             }
             thread::sleep(Duration::from_millis(50));
         }
-        Err("The window that I was reading changed while you used the computer, so I stopped."
-            .into())
+        Err(format!("{}: it changed while you used the computer.", picture::LOST))
     }
 }
 
@@ -435,8 +472,23 @@ impl View for Watched<'_> {
             }
             asked.set(Instant::now());
         }
-        let picture = match self.camera.shoot() {
+        let asked = Instant::now();
+        let mut picture = self.camera.shoot();
+        // A window that is busy may not draw itself.
+        while picture.as_ref().is_err_and(|why| why == NO_PICTURE)
+            && asked.elapsed() < SETTLE
+            && !self.stop.load(Ordering::Relaxed)
+        {
+            thread::sleep(Duration::from_millis(100));
+            picture = self.camera.shoot();
+        }
+        let picture = match picture {
             Err(why) if why == COVERED => {
+                self.pause()?;
+                self.camera.shoot()?
+            }
+            // What a window draws behind the lock screen may be old or empty.
+            _ if is_away() => {
                 self.pause()?;
                 self.camera.shoot()?
             }
@@ -446,10 +498,17 @@ impl View for Watched<'_> {
         Ok(picture)
     }
     fn turn(&mut self, steps: i32) -> Result<(), String> {
-        if !self.wheel.is_held()? || !self.wheel.is_clear() {
+        if !self.wheel.is_held() || !self.wheel.is_clear() {
             self.pause()?;
         }
-        self.wheel.turn(steps)?;
+        match self.wheel.turn(steps) {
+            // Then nothing was turned.
+            Err(_) if is_away() => {
+                self.pause()?;
+                self.wheel.turn(steps)?;
+            }
+            done => done?,
+        }
         // What comes next looks different, and the reader finds out how far it moved.
         self.seen = None;
         Ok(())
@@ -462,7 +521,7 @@ impl View for Watched<'_> {
     }
     fn now(&self) -> Duration {
         // Waiting for the person isn't the window being slow.
-        self.started.elapsed().saturating_sub(self.wheel.waited)
+        self.started.elapsed().saturating_sub(self.wheel.waited + self.wheel.away)
     }
 }
 
@@ -737,18 +796,23 @@ impl<'a, P: Page> Desk<'a, P> {
     }
 }
 
-/// Reads everything from here on and gives it to the desk.
-fn read_all<P: Page>(view: &mut Watched<'_>, desk: &mut Desk<'_, P>) -> Result<End, String> {
+/// Reads everything from here on and gives it to the desk.  `scrolls` is whether the
+/// window did so before.
+fn read_all<P: Page>(
+    view: &mut Watched<'_>,
+    desk: &mut Desk<'_, P>,
+    scrolls: bool,
+) -> Result<End, String> {
     // What was seen before the scrolling ended early is typed. After trouble with typing
     // or recognising, no more is, because that would leave a hole.
-    match scroll_through(view, desk) {
+    match scroll_through(view, desk, scrolls) {
         Ok(end) => desk.finish().map(|()| end),
         Err(Trouble::Desk(why)) => Err(why),
         Err(Trouble::Window(why)) if why == STOPPED => Err(why),
         Err(Trouble::Window(why)) => {
             // SAFETY: takes no pointers.
             let in_front = unsafe { GetForegroundWindow() } == view.camera.window;
-            let why = if why.contains("stopped answering") && !in_front {
+            let why = if why.contains(picture::NOT_ANSWERING) && !in_front {
                 format!("{why} It may only scroll in front, so click it before you ask again.")
             } else {
                 why
@@ -800,7 +864,7 @@ pub fn type_what_shows<P: Page>(
                 desk = Desk::new(Use::GoOn(follower, typist), LARGER, stop)?;
                 searches += 1;
             }
-            read_all(view, &mut desk)
+            read_all(view, &mut desk, again)
         };
         let end = picture::read_on(&mut view, go, || target.length());
         // The place may be out of view: a stop leaves what was seen but not typed yet. If
@@ -879,7 +943,7 @@ fn check(
     let mut desk: Desk<'_, NoPage> =
         Desk::new(Use::Check(Box::new(follower)), LARGER_TO_CHECK, stop)?;
     view.go_to_beginning(scrolls)?;
-    read_all(view, &mut desk)?;
+    read_all(view, &mut desk, scrolls)?;
     let Use::Check(follower) = desk.text else { return Err("Nothing was compared.".into()) };
     Ok(follower.differences)
 }
@@ -904,11 +968,15 @@ enum Trouble {
     Desk(String),
 }
 
-fn scroll_through<P: Page>(view: &mut Watched<'_>, desk: &mut Desk<'_, P>) -> Result<End, Trouble> {
+fn scroll_through<P: Page>(
+    view: &mut Watched<'_>,
+    desk: &mut Desk<'_, P>,
+    scrolls: bool,
+) -> Result<End, Trouble> {
     let (window, asked) = (view.camera.window, view.asked.clone());
     let mut held = Held(VecDeque::new());
     let mut trouble = None;
-    let end = picture::read(view, |strip| {
+    let end = picture::read(view, scrolls, |strip| {
         held.0.push_back((Instant::now(), strip));
         let checked = asked.as_ref().map_or_else(Instant::now, |asked| asked.get());
         while let Some(strip) = held.next_before(checked) {

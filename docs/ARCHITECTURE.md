@@ -63,7 +63,8 @@ scrolls on. It starts from what is in view. If the person uses the mouse or cove
 window, it waits until nobody has touched the computer for 3 seconds. It waits 10 minutes
 at most in one run, and one minute for a window that stays covered. It goes on only if
 the window then looks as it did before, and never brings it back to the front, because
-the person may be typing elsewhere.
+the person may be typing elsewhere. While Windows is locked or asks for permission, no
+program may use the mouse, so it waits for that too, up to an hour in one run.
 
 Every text is checked once it is typed, and "check if everything typed is correct" does
 the same later. An exact text is compared whole. For a picture, the window is scrolled to
@@ -74,8 +75,9 @@ If a part of the page is still as it was, the window hasn't drawn all of it, so 
 waits for the rest, up to 2 seconds. The first page always gets those 2 seconds. If a part
 came late there, every page of that window does. If the next page can't be joined to the last one, as
 when an image loads late, it scrolls back, finds the last lines that it typed and goes on
-in the same run (`picture::read_on`). It gives up after 3 tries in a row that lead to
-nothing new. Such a run is checked as strictly as one that goes on after a stop.
+in the same run (`picture::read_on`). It does the same when the window shows nothing new
+for 10 seconds, as when a remote desktop stalls. It gives up after 6 tries in a row that lead
+to nothing new, with growing waits between them that add up to about 3 minutes. Such a run is checked as strictly as one that goes on after a stop.
 
 After a stop, asking again goes on. An exact text goes on only if the target holds
 exactly its beginning. For a picture, `follow.rs` finds the lines in view among those

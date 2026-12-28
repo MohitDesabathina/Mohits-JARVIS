@@ -64,6 +64,12 @@ strong hardware, or an online service that gets the screen, which Mohit doesn't 
   give wrong lines, and the check after typing is what may find them. One that gets slow
   only later may end a run a few lines early, which is said. A large picture beside the text
   that changes about once a second makes reading take many times longer.
+- Citrix with 1 million rows stopped Mohit's 0.6 three times (2026-12-28, a05980f): "Access is
+  denied" after 5,859 lines, "I lost my place" after 13,287, and "That window stopped
+  answering". The cause on that PC wasn't recorded. In tests, a window that takes over 1.5
+  seconds to answer or freezes gives the last message, and JARVIS gets over that now. None of
+  this has run with a real Citrix. 23 to 47 lines a second means 6 to 12 hours for all of it,
+  and the check afterwards reads it all again.
 - From a picture, the right end of a line that is longer than all before it can be missed if
   it first shows on the last turn of the wheel: once in about 1,500 random test pages.
 - Going on after a stop, from a picture, can still mix two records of the same form where
