@@ -75,8 +75,9 @@ exactly its beginning. For a picture, `follow.rs` finds the lines in view among 
 that were typed, follows them to the end and types what comes after. If the place isn't
 certain, as when the same lines repeat or it is out of view, it reads once more from the
 beginning of the window, and if that doesn't settle it, it types nothing. After going on,
-it reports success only if the check finds as many lines on both sides: none missing, none
-extra and none above. Otherwise it says that it isn't sure.
+it reports success only if the check finds the same lines on both sides: none missing, extra
+or above, and none that differ by more than a misreading, as another record of the same form
+does. Otherwise it says that it isn't sure.
 
 Recognition alone mistakes or drops some letters every time. On a screen, one letter is
 drawn with the same pixels over and over, so `letters.rs` names each shape once, from

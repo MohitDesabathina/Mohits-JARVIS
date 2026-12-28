@@ -137,11 +137,26 @@ pub fn checked(
 ) -> Result<String, String> {
     let source = from.name();
     match found {
-        Ok(found) if went_on && !found.same_lines() => Err(format!(
-            "{done} But I'm not sure that I went on at the right place, so some lines may be \
-             missing or there twice. {} To be safe, empty that window and ask again.",
-            compared(&found, from)
-        )),
+        Ok(found) if went_on && !found.same_lines() => {
+            let target = from.other().name();
+            let only_above =
+                found.above > 0 && found.missing + found.extra + found.other == 0 && found.same > 0;
+            let why = if only_above {
+                format!(
+                    "But the {target} window's text begins further down than the {source} \
+                     window's, so I can't be sure that I went on at the right place. If you \
+                     began there yourself, it may be right."
+                )
+            } else {
+                "But I'm not sure that I went on at the right place. Some lines may be missing, \
+                 there twice or from another text."
+                    .into()
+            };
+            Err(format!(
+                "{done} {why} {} Look at that, or empty the {target} window and ask again.",
+                compared(&found, from)
+            ))
+        }
         Ok(found) => Ok(format!(
             "{done} Then I read the {source} window again to check. {}",
             compared(&found, from)
@@ -468,6 +483,14 @@ mod tests {
         let unsure = checked("Typed.", true, Side::Right, Ok(Differences::default()));
         assert!(unsure.is_err_and(|why| why.contains("not sure") && !why.contains("go on from")));
         assert!(checked("Typed.", false, Side::Right, Ok(Differences::default())).is_ok());
+        // Typing began further down, or the check missed a line.
+        let below = Differences { same: 400, above: 50, ..Differences::default() };
+        let why = checked("Typed.", true, Side::Right, Ok(below)).expect_err("not sure");
+        assert!(why.contains("50 lines above") && why.contains("began there yourself"), "{why}");
+        let extra =
+            Differences { same: 1_999, extra: 1, extra_at: vec![700], ..Differences::default() };
+        let why = checked("Typed.", true, Side::Right, Ok(extra)).expect_err("not sure");
+        assert!(why.contains("from line 700") && why.contains("Look at that"), "{why}");
         assert!(checked("Typed.", false, Side::Right, Err("Why.".into())).is_ok());
         let failed = checked("Typed.", true, Side::Right, Err("Why.".into()));
         assert!(failed.is_err_and(|why| !why.contains("go on from")));

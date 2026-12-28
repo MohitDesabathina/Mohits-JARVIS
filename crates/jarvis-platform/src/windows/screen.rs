@@ -390,14 +390,14 @@ impl<'a> Watched<'a> {
         Ok(Self { camera, wheel, started: Instant::now(), stop, asked, seen: None })
     }
 
-    /// `scrolls` is whether the window did so before.
-    fn go_to_beginning(&mut self, scrolls: bool) -> Result<(), String> {
+    /// `scrolls` is whether the window did so before. `false` if nothing moved.
+    fn go_to_beginning(&mut self, scrolls: bool) -> Result<bool, String> {
         // Some apps take many steps at once as one. And where the window was left doesn't
         // matter any more.
         (self.wheel.step_by_step, self.seen) = (true, None);
         let moved = picture::to_beginning(self)?;
         self.wheel.step_by_step = false;
-        if scrolls && !moved { Err("That window stopped answering.".into()) } else { Ok(()) }
+        if scrolls && !moved { Err("That window stopped answering.".into()) } else { Ok(moved) }
     }
 
     /// Lets the person use the computer, then goes on if the window still shows the same.
@@ -792,8 +792,11 @@ pub fn type_what_shows<P: Page>(
         if !lost || from_start || target.length()? != before {
             break (desk, end);
         }
+        // If nothing moves up, there is no more to see than before.
+        if !view.go_to_beginning(desk.taken > 1)? {
+            break (desk, end);
+        }
         from_start = true;
-        view.go_to_beginning(desk.taken > 1)?;
     };
     let (source, target_name) = (from.name(), to.name());
     let end = end.map_err(|why| {

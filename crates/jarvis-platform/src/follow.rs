@@ -71,6 +71,8 @@ pub struct Differences {
     pub extra_at: Vec<usize>,
     /// Lines that came before the known text begins.
     pub above: usize,
+    /// Changed lines that are more than misread, as in another record of the same form.
+    pub other: usize,
 }
 
 fn note(places: &mut Vec<usize>, place: usize) {
@@ -91,10 +93,10 @@ impl Differences {
         self.changed + self.missing + self.extra == 0
     }
 
-    /// Whether both texts begin at the same line and have as many lines. After typing at a
-    /// wrong place they can't, because that leaves a hole or types lines twice.
+    /// Whether both texts begin at the same line, and have the same lines except for what
+    /// recognition may get wrong. After typing at a wrong place that can't be.
     pub fn same_lines(&self) -> bool {
-        let off = self.missing + self.extra + self.above;
+        let off = self.missing + self.extra + self.above + self.other;
         off == 0 && self.same > 0 && self.changed < MOST_DIFFERENT
     }
 
@@ -313,8 +315,11 @@ impl Follower {
         self.end_seen = came == known
             && is_last(known)
             && is_misread(&self.known[at + known - 1].key, &self.lines[came - 1].key);
-        self.lines.drain(..came);
         let changed = came.min(known);
+        let pairs = self.lines.iter().zip(&self.known[at..]).take(changed);
+        self.differences.other +=
+            pairs.filter(|(came, known)| !is_alike(&known.key, &came.key)).count();
+        self.lines.drain(..came);
         for number in &self.numbers[at..at + changed] {
             note(&mut self.differences.changed_at, *number);
         }
@@ -341,11 +346,13 @@ impl Follower {
     }
 
     /// Whether the known text was followed to its very end, so that what comes next
-    /// belongs right after it.
+    /// belongs right after it. A line that is another one, not a misread one, means that
+    /// this is another text, such as the next record of the same form.
     pub fn reached_end(&self) -> bool {
         let same = self.last.iter().filter(|went| **went == Went::Same).count();
         self.at == Some(self.known.len())
             && self.end_seen
+            && self.differences.other == 0
             && self.differences.changed < MOST_DIFFERENT
             && !self.last.contains(&Went::Gap)
             && same * 2 >= self.last.len()
@@ -476,6 +483,8 @@ fn is_misread(known: &str, came: &str) -> bool {
 fn names_other(known: &str, came: &str) -> bool {
     let digits = |word: &str| word.chars().filter(char::is_ascii_digit).collect::<String>();
     let differ = |(known, came): (&str, &str)| {
+        let [known, came] =
+            [known, came].map(|word| word.trim_matches(|sign: char| !sign.is_alphanumeric()));
         let (one, other) = (digits(known), digits(came));
         let short = known.chars().count() == 1 || came.chars().count() == 1;
         known != came && (short || !one.is_empty() && !other.is_empty() && one != other)
@@ -492,7 +501,7 @@ fn numbers(line: &str) -> Vec<&str> {
 
 /// Whether two lines have the same numbers and three quarters of their letters in common.
 fn is_alike(known: &str, came: &str) -> bool {
-    if numbers(known) != numbers(came) {
+    if names_other(known, came) {
         return false;
     }
     let (known, came): (Vec<_>, Vec<_>) = (known.chars().collect(), came.chars().collect());
@@ -679,7 +688,13 @@ mod tests {
             view.remove(29);
             assert_eq!(typed_after(&text[..30], &view), None, "{name}");
         }
-        assert!(!is_misread("Option J", "Option K"));
+        for (one, other) in [
+            ("Option J", "Option K"),
+            ("Section A:", "Section B:"),
+            ("Appendix (A)", "Appendix (B)"),
+        ] {
+            assert!(!is_misread(one, other), "{one}");
+        }
         assert!(is_misread("Option words", "Option w0rds"));
     }
 
@@ -716,6 +731,43 @@ mod tests {
             let text = [&header[..], &records(0, first), &header, &rest].concat();
             let hole = [&header[..], &rest].concat().join("\r\n");
             assert!(!same_lines(&text, &hole), "{first} {second}");
+        }
+    }
+
+    /// A filled form. Only the values differ from one person to the next.
+    fn record(name: &str, born: &str, city: &str, blood: &str) -> Vec<String> {
+        let labels = "Clinic of the north;Patient record;Name: ;Born: ;Address;City: ;Phone at \
+                      home;Phone at work;Insurance;Allergies: none;Blood group: ;Smoker: \
+                      no;Medicines: none;Last visit;Next visit;Doctor in charge;Signature;End of \
+                      record";
+        let mut lines: Vec<_> = labels.split(';').map(String::from).collect();
+        for (line, value) in [(2, name), (3, born), (5, city), (10, blood)] {
+            lines[line].push_str(value);
+        }
+        lines
+    }
+
+    #[test]
+    fn two_records_of_one_form_are_not_mixed() {
+        let one = record("Ada Marlow", "3 May 1961", "Denver", "A");
+        let other = record("Tom Reyes", "17 June 1984", "Boulder", "O");
+        let both = [&one[..], &other].concat();
+        for cut in 3..18 {
+            for goal in [Goal::GoOn, Goal::GoOnFromStart] {
+                // Another record shows now, or it comes first.
+                for source in [&one, &both] {
+                    let Some(rest) = typed_after_for(goal, &other[..cut], source) else { continue };
+                    let typed = other[..cut].join("\r\n") + &rest;
+                    let is_right = typed == source.join("\r\n");
+                    assert!(is_right || !same_lines(source, &typed), "{cut}: {typed}");
+                }
+                // A few wrong letters don't matter.
+                let mut misread = one.clone();
+                misread[1] = "Patlent record".into();
+                let rest = typed_after_for(goal, &one[..cut], &misread);
+                let few = cut == 3 && goal == Goal::GoOn; // Then it starts from the top.
+                assert_eq!(rest.is_none(), few, "{cut}");
+            }
         }
     }
 
@@ -836,8 +888,8 @@ mod tests {
             let rest = typed_after_for(goal, &text[begin..cut], &view);
             if let Some(rest) = rest.filter(|rest| !rest.is_empty()) {
                 let typed = text[begin..cut].join("\r\n") + &rest;
-                let count = split(&typed).count();
-                prop_assert!(count == text.len() || !same_lines(&text, &typed), "{typed}");
+                let is_right = typed == text.join("\r\n");
+                prop_assert!(is_right || !same_lines(&text, &typed), "{typed}");
             }
         }
         #[test]
