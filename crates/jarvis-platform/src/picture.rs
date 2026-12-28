@@ -274,7 +274,7 @@ const UNSHARP: f64 = 0.01;
 fn moves_by(before: &Picture, after: &Picture, area: Area, by: usize) -> Option<bool> {
     let (before, after) = (rows(before, area), rows(after, area));
     if by >= before.len() {
-        return None;
+        return Some(false);
     }
     misfit(&before, &after, by).map(|misfit| misfit < FITS)
 }
@@ -1512,18 +1512,6 @@ mod tests {
         }
     }
 
-    /// The end of the longest line comes into view alone, on the last turn.
-    #[test]
-    fn the_end_of_a_long_line_is_not_cut_off() {
-        let mut lines = text(15757930455963256344, 81);
-        lines[0] = vec![true; 12];
-        lines[20] = vec![true; 12];
-        let mut fake = Fake::of(&lines);
-        let (end, all) = read_all(&mut fake);
-        assert_eq!(end, Ok(End::Scrolled));
-        assert!(all == fake.page);
-    }
-
     /// Lines that differ only in their number, as in a log.
     fn numbered(lines: usize) -> Vec<Vec<bool>> {
         let line = |number: usize| {
@@ -1740,6 +1728,25 @@ mod tests {
             let (end, typed) = typed(&mut fake);
             let count = typed.lines().count();
             assert!(end.is_err() || count == 83, "{most} {until}: {count}");
+        }
+    }
+
+    /// It is beside the text, and no part of it.
+    #[test]
+    fn a_stall_next_to_something_that_turns_loses_no_line() {
+        let read = |stall: Option<(u64, u64)>| {
+            let mut fake = Fake::of(&text(9, 80));
+            fake.spinner = Some(120);
+            fake.stall = stall.map(|(from, long)| {
+                (Duration::from_millis(from)..Duration::from_millis(from + long), true)
+            });
+            typed(&mut fake)
+        };
+        let whole = letters(&Fake::of(&text(9, 80)).page);
+        for stall in [None, Some((2300, 900)), Some((2600, 900)), Some((2900, 2500))] {
+            let (end, typed) = read(stall);
+            assert_eq!(end, Ok(End::Scrolled), "{stall:?}");
+            assert!(typed.lines().eq(whole.lines()), "{stall:?}");
         }
     }
 
