@@ -241,6 +241,8 @@ struct Wheel {
     waited: Duration,
     /// How long it has waited for Windows to show the desktop.
     away: Duration,
+    /// Whether the person has used the computer since it last showed the desktop again.
+    used: bool,
     /// Whether each step is an event of its own. One event for all is faster, but some
     /// apps take it as one step.
     step_by_step: bool,
@@ -263,6 +265,7 @@ impl Wheel {
             whole: false,
             waited: Duration::ZERO,
             away: Duration::ZERO,
+            used: false,
             step_by_step: false,
         };
         // SAFETY: takes no pointers.
@@ -312,6 +315,7 @@ impl Wheel {
             before += passed;
             if away {
                 self.away += passed;
+                self.used = false;
                 since = Instant::now();
             } else {
                 self.waited += passed;
@@ -325,6 +329,7 @@ impl Wheel {
             let now = last_input();
             if now != last {
                 (last, since) = (now, Instant::now());
+                self.used = !away;
             }
             held &= away || self.is_held();
             if since.elapsed() >= HANDS_OFF {
@@ -472,7 +477,7 @@ impl<'a> Watched<'a> {
             }
             thread::sleep(Duration::from_millis(50));
         }
-        if self.wheel.away > away {
+        if self.wheel.away > away && !self.wheel.used {
             return Err(format!("{}: it changed while Windows was locked.", picture::LOST));
         }
         // It may show something else now, where turning the wheel could change things.

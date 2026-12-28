@@ -266,6 +266,8 @@ fn misfit(before: &[[u16; COLUMNS]], after: &[[u16; COLUMNS]], by: usize) -> Opt
 }
 
 const FITS: f64 = 0.12;
+/// More pixels than this differ only between pictures that aren't sharp.
+const UNSHARP: f64 = 0.01;
 
 /// `None` if too little is in common to tell.
 fn moves_by(before: &Picture, after: &Picture, area: Area, by: usize) -> Option<bool> {
@@ -310,6 +312,12 @@ fn moved_up(
     let exact: Vec<_> =
         fits.iter().map(|(_, by)| (difference(before, after, area, *by), *by)).collect();
     let best = exact.iter().map(|(wrong, _)| *wrong).min_by(f64::total_cmp)?;
+    // In pictures that aren't sharp, lines that look alike fit nearly as well in a wrong place.
+    let is_near = |by: usize| expected.is_some_and(|expected| by.abs_diff(expected) <= 2);
+    let rivals = || exact.iter().filter(|(wrong, _)| *wrong <= best * 1.4).map(|(_, by)| *by);
+    if best > UNSHARP && rivals().max()? - rivals().min()? > 2 {
+        return rivals().find(|by| is_near(*by));
+    }
     let equal = exact.iter().filter(|(wrong, _)| *wrong <= best * 1.05 + 1e-6).map(|(_, by)| *by);
     match expected {
         Some(expected) => equal.min_by_key(|by| by.abs_diff(expected)),
@@ -388,6 +396,9 @@ const PAGES: usize = 60_000;
 const BLANK_PAGES: usize = 50;
 /// How often one turn may be answered only after that was given up.
 const LATE: usize = 3;
+/// How often a turn must show nothing new after the text scrolled back and forth, before
+/// that is its end.
+const CONFIRMED: usize = 3;
 /// How often a turn is tried again in small steps.
 const AGAIN: usize = 8;
 /// How often in a row an empty page may leave it to a guess how far the text moved, when
@@ -540,7 +551,9 @@ impl<'a, V: View> Reader<'a, V> {
             self.view.wait(LOOK);
         };
         let answered = self.view.now();
-        self.answer = (self.answer + (answered - asked).min(SLOWEST)) / 2;
+        let answer = (answered - asked).min(SLOWEST);
+        // Waiting too long costs little, and too short a wait takes a late page for none.
+        self.answer = answer.max((self.answer + answer) / 2);
         // A slow screen also pauses for longer between the parts of one answer.
         let rest = (self.answer / 2).clamp(Duration::from_millis(40), Duration::from_millis(150));
         let mut changed = answered;
@@ -552,6 +565,8 @@ impl<'a, V: View> Reader<'a, V> {
                 // A clock or a turning wheel is no part of the page.
                 if time - changed >= SLOW && !is_one_spot(&changed_areas(&now, &next), area) {
                     (self.is_slow, self.pause) = (true, PARTS);
+                    // What came before may have been the last page becoming sharp.
+                    self.answer = self.answer.max((time - asked).min(SLOWEST));
                 }
                 changed = time;
             }
@@ -569,14 +584,24 @@ impl<'a, V: View> Reader<'a, V> {
     }
 
     /// Like `is_at_end`, where something in the text keeps changing by itself.
-    fn scrolls_back(&mut self, now: &Picture, area: Area, turned: i32) -> Result<bool, String> {
+    fn scrolls_back(
+        &mut self,
+        now: &Picture,
+        area: Area,
+        turned: i32,
+        step: usize,
+    ) -> Result<bool, String> {
         self.view.turn(-1)?;
         let asked = self.view.now();
         while self.view.now() - asked <= FROZEN {
             self.view.wait(LOOK);
             let back = self.view.look()?;
-            if scrolled(&back, now, Some(area), None).is_some_and(|(_, by)| by > 0) {
-                return Ok(self.stays_after(1, now, area)? && self.stays_after(turned, now, area)?);
+            if scrolled(&back, now, Some(area), Some(step)).is_some_and(|(_, by)| by > 0) {
+                let mut stays = self.stays_after(1, now, area)?;
+                for _ in 0..CONFIRMED {
+                    stays = stays && self.stays_after(turned, now, area)?;
+                }
+                return if stays { Ok(true) } else { self.go_back_to(now, area).map(|()| false) };
             }
         }
         Err(NOT_ANSWERING.into())
@@ -676,12 +701,43 @@ impl<'a, V: View> Reader<'a, V> {
             self.view.turn(steps)?;
             again = self.after(&back, area, patience)?;
         }
-        if !again.is_some_and(|again| is_same(now, &again, Some(area))) {
-            return Ok(false);
+        // A page that isn't drawn yet, or not sharply, may only look like another one.
+        let mut stays = match again {
+            Some(again) => {
+                is_same(now, &again, Some(area)) || is_same(now, &self.settle(PARTS)?, Some(area))
+            }
+            None => false,
+        };
+        for _ in 0..CONFIRMED {
+            if stays {
+                self.view.turn(turned)?;
+                let more = self.after(now, area, PATIENCE.max(self.answer * 3))?;
+                stays = match more {
+                    Some(more) => {
+                        is_same(now, &more, Some(area))
+                            || is_same(now, &self.settle(PARTS)?, Some(area))
+                    }
+                    None => true,
+                };
+            }
         }
-        self.view.turn(turned)?;
-        let more = self.after(now, area, PATIENCE.max(self.answer * 3))?;
-        Ok(more.is_none_or(|more| is_same(now, &more, Some(area))))
+        if stays { Ok(true) } else { self.go_back_to(now, area).map(|()| false) }
+    }
+
+    /// Shows this page again after some turns were lost or came late. It is searched only
+    /// nearby. Further away, only the text itself can tell the place.
+    fn go_back_to(&mut self, now: &Picture, area: Area) -> Result<(), String> {
+        const NEAR: i32 = 3;
+        let quiet = PARTS.max(self.answer * 2);
+        self.settle(quiet)?;
+        self.view.turn(-NEAR)?;
+        for _ in 0..=NEAR * 2 {
+            if is_same(now, &self.settle(quiet)?, Some(area)) {
+                return Ok(());
+            }
+            self.view.turn(1)?;
+        }
+        Err(NOT_ANSWERING.into())
     }
 
     /// Waits until nothing has changed for so long.
@@ -877,6 +933,8 @@ pub fn read(
             // The page may not be drawn yet, or not sharply.
             next = reader.whole_page()?;
             first_turn = found(&next);
+            // So what was taken for the answer to the turn was something else.
+            reader.answer = SLOWEST;
         }
     }
     let (mut area, mut by) = first_turn.ok_or(UNCLEAR)?;
@@ -933,7 +991,10 @@ pub fn read(
                 if late > LATE {
                     return Err(NOT_ANSWERING.into());
                 }
-                continue; // It answered late, and has moved.
+                // Some turns were late or lost, and the view is back.
+                reader.view.turn(turned)?;
+                asked = reader.view.now();
+                continue;
             };
             let most = area.bottom - area.top - 1;
             let mut guessed = end_of_ink(&now, area) == 0;
@@ -1000,14 +1061,15 @@ pub fn read(
                 asked = reader.view.now();
                 continue;
             }
-            if reader.view.now() - asked > PATIENCE {
-                if !reader.scrolls_back(&now, area, turned)? {
+            if reader.view.now() - asked > PATIENCE.max(reader.answer * 3) {
+                if !reader.scrolls_back(&now, area, turned, step)? {
                     late += 1;
                     if late > LATE {
                         return Err(NOT_ANSWERING.into());
                     }
+                    reader.view.turn(turned)?;
                     asked = reader.view.now();
-                    continue; // It answered late, and has moved.
+                    continue;
                 }
                 if area.bottom > first.max(area.top) {
                     take(strip(&now, area, first, area.bottom, down))?;
@@ -1180,8 +1242,8 @@ mod tests {
         time: Duration,
         turns: usize,
         frozen_after: usize,
-        /// A turn that never arrives.
-        loses: Option<usize>,
+        /// Turns that never arrive.
+        loses: Vec<usize>,
         /// Whether it takes several steps at once as one, unless they come one by one.
         lazy: bool,
         step_by_step: bool,
@@ -1223,7 +1285,7 @@ mod tests {
                 time,
                 turns: 0,
                 frozen_after: usize::MAX,
-                loses: None,
+                loses: vec![],
                 lazy: false,
                 step_by_step: false,
                 spinner: None,
@@ -1373,7 +1435,7 @@ mod tests {
             let is_lost =
                 |(times, _): &(std::ops::Range<Duration>, bool)| times.contains(&self.time);
             let is_lost = self.stall.as_ref().is_some_and(|stall| !stall.1 && is_lost(stall));
-            if self.turns <= self.frozen_after && self.loses != Some(self.turns) && !is_lost {
+            if self.turns <= self.frozen_after && !self.loses.contains(&self.turns) && !is_lost {
                 // It arrives in two parts, as smooth scrolling does.
                 let half = steps / 2;
                 self.coming.push((self.time + self.delay, half));
@@ -1579,7 +1641,7 @@ mod tests {
         for (kind, lines) in [text(9, 80), numbered(80)].iter().enumerate() {
             for lost in 1..=12 {
                 let mut fake = Fake::of(lines);
-                fake.loses = Some(lost);
+                fake.loses = vec![lost];
                 assert_whole(&mut fake, &format!("{kind} {lost}"));
             }
         }
@@ -1596,6 +1658,47 @@ mod tests {
                     assert_whole(&mut fake, &format!("{from} {long}"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn two_turns_that_are_lost_are_not_the_end() {
+        for (kind, lines) in [text(12, 44), numbered(20)].iter().enumerate() {
+            for lost in 2..=7 {
+                for later in [1, 3] {
+                    let mut fake = Fake::of(lines);
+                    fake.loses = vec![lost, lost + later];
+                    assert_whole(&mut fake, &format!("{kind} {lost} {later}"));
+                }
+            }
+        }
+    }
+
+    /// Lines that look alike seem to fit in a wrong place too.
+    #[test]
+    fn a_stall_in_lines_that_look_alike_doubles_and_skips_none() {
+        let mut cases = vec![(83, 2400, 900), (83, 2400, 2500), (83, 2400, 6000)];
+        for from in (2100..3000).step_by(120) {
+            cases.extend([(20, from, 1700), (20, from, 3500)]);
+        }
+        for (lines, from, long) in cases {
+            for keeps_turns in [false, true] {
+                let mut fake = Fake::of(&numbered(lines));
+                let times = Duration::from_millis(from)..Duration::from_millis(from + long);
+                fake.stall = Some((times, keeps_turns));
+                assert_whole(&mut fake, &format!("{lines} {from} {long} {keeps_turns}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_that_stays_unsharp_gives_no_wrong_lines() {
+        for (most, until) in [(40, 2500), (60, 600), (60, 2500)] {
+            let mut fake = Fake::of(&numbered(83));
+            fake.lossy = Some((most, Duration::from_millis(until)));
+            let (end, typed) = typed(&mut fake);
+            let count = typed.lines().count();
+            assert!(end.is_err() || count == 83, "{most} {until}: {count}");
         }
     }
 

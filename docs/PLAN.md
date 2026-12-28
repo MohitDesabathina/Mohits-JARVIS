@@ -72,6 +72,8 @@ strong hardware, or an online service that gets the screen, which Mohit doesn't 
   and the check afterwards reads it all again. That check doesn't go on after a freeze: it
   then says that it couldn't finish. A window that is frozen for the first 16 seconds is read as
   one that doesn't scroll, and the answer says that only what was in view was typed.
+  Lines that differ by a letter or two, in a picture that isn't sharp, can end a run near the end
+  of the text with "I lost my place", because a wrong place fits nearly as well.
 - From a picture, the right end of a line that is longer than all before it can be missed if
   it first shows on the last turn of the wheel: once in about 1,500 random test pages.
 - Going on after a stop, from a picture, can still mix two records of the same form where

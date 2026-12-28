@@ -80,7 +80,8 @@ for 10 seconds, as when a remote desktop stalls. It gives up after 6 tries in a 
 to nothing new, with growing waits between them that add up to about 3 minutes. Such a run is checked as strictly as one that goes on after a stop.
 
 A remote desktop can lose a turn of the wheel or answer late. So the end of the text counts only
-if the window still scrolls back and the same turn down again shows nothing new.
+if the window still scrolls back and three more turns down show nothing new. If the view isn't
+where it was after that, JARVIS brings it back, or finds the place by the text.
 
 After a stop, asking again goes on. An exact text goes on only if the target holds
 exactly its beginning. For a picture, `follow.rs` finds the lines in view among those
