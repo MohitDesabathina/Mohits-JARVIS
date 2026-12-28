@@ -145,3 +145,11 @@ kal dopahar 1 baje lunch hai, yaad dila dena|remind tomorrow 1:00 pm: *
 అరగంటలో అన్నం దించమని చెప్పు|remind in 30 minutes: *
 word open cheyyara|open word
 chrome close chesey|close chrome
+could you hit the reload button in chrome|press reload in chrome
+word lo save button nokku ra|press save in word
+click on that new tab thing in chrome please|press new tab in chrome
+go a bit lower on the chrome page|scroll down in chrome
+excel mein thoda upar jao|scroll up in excel
+jot buy oat milk down in notepad|type in notepad: buy oat milk
+don't press send in outlook|none
+press the button|none

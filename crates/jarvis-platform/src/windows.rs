@@ -52,6 +52,12 @@ const CLOSE_WAIT: Duration = Duration::from_secs(4);
 
 type Done = Result<String, String>;
 
+pub fn is_escape_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+    // SAFETY: takes no pointers. The top bit, so a negative number, means held down now.
+    unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) < 0 }
+}
+
 fn told(error: windows::core::Error) -> String {
     format!("Windows refused: {}", error.message())
 }
@@ -82,7 +88,8 @@ pub fn run(action: &Action, stop: &AtomicBool) -> Done {
         Action::Close(name) => close(name),
         Action::Show(name) => show(name),
         Action::Press { control, app } => controls::press(control, app, stop),
-        Action::Enter { text, field, app } => controls::enter(text, field, app, stop),
+        Action::Enter { text, field, app } => controls::enter(text, field, app, false, stop),
+        Action::Replace { text, field, app } => controls::enter(text, field, app, true, stop),
         Action::Scroll { app, down } => controls::scroll(app, *down, stop),
         Action::Volume(change) => volume(*change),
         Action::Search(query) => search(query),

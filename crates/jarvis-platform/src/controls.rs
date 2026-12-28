@@ -70,6 +70,22 @@ pub fn is_off_limits(program: &str) -> bool {
     program.is_empty() || PROGRAMS.contains(&program.replace('-', " ").as_str())
 }
 
+/// Whether a field that holds `text` may be filled in. Several lines are a document, which is
+/// never written over.
+pub fn may_write(text: &str, replaces: bool) -> Result<(), String> {
+    if text.trim().is_empty() {
+        Ok(())
+    } else if !replaces {
+        Err("That field already has text. To write over it, say \"replace the text in the City \
+             field in Excel with Delhi\", with your own names."
+            .into())
+    } else if text.trim().contains(['\n', '\r']) {
+        Err("That field holds several lines, and I don't write over those.".into())
+    } else {
+        Ok(())
+    }
+}
+
 /// Whether what shows is different. `None` if one of the two looks failed.
 pub fn has_changed<T: PartialEq>(before: Option<&T>, after: Option<&T>) -> Option<bool> {
     Some(before? != after?)
@@ -125,6 +141,13 @@ mod tests {
         for name in ["Pinned notes", "Search", "Name", "Spinner"] {
             assert!(!is_secret(name), "{name}");
         }
+    }
+
+    #[test]
+    fn only_one_line_is_written_over_and_only_when_asked() {
+        assert!(may_write(" \r\n", false).is_ok() && may_write("Pune", true).is_ok());
+        assert!(may_write("Pune", false).is_err_and(|why| why.contains("already has text")));
+        assert!(may_write("one\rtwo", true).is_err() && may_write("one\ntwo", true).is_err());
     }
 
     #[test]

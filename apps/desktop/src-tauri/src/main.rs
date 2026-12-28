@@ -4,12 +4,14 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jarvis_core::engine::{Engine, Interpreter, Snapshot, Understood};
 use jarvis_core::store::Store;
 use jarvis_mind::{Mind, Online, State as OnlineState};
-use jarvis_platform::{Awake, ThisComputer, has_free_memory, secret, set_secret};
+use jarvis_platform::{
+    Awake, EscapeTwice, ThisComputer, has_free_memory, is_escape_down, secret, set_secret,
+};
 use jarvis_voice::{Language, Progress, Voice};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
@@ -27,6 +29,11 @@ const NVIDIA_KEY: &str = "Mohits-JARVIS NVIDIA key";
 const KEEP_AWAKE: &str = "keep_awake";
 /// Failed notices before the window opens instead.
 const MOST_NOTICES: usize = 5;
+/// Given to a second launch, it closes the running JARVIS. For updates.
+const QUIT: &str = "--quit";
+/// How often Escape is looked at while an action runs, and how often for an action.
+const KEY_CHECK: Duration = Duration::from_millis(30);
+const ACTION_CHECK: Duration = Duration::from_millis(300);
 const REMINDER_CHECK: Duration = Duration::from_secs(5);
 
 /// The engine, or why it could not start. The window shows the reason, because a
@@ -407,6 +414,40 @@ fn watch_reminders(app: AppHandle, engine: Arc<Engine>, mind: Arc<Mind>) {
     });
 }
 
+/// Escape pressed twice, in any window, stops everything. Looked at only during an action.
+fn watch_escape(app: AppHandle, engine: Arc<Engine>) {
+    thread::spawn(move || {
+        let mut keys = EscapeTwice::default();
+        loop {
+            if !engine.is_acting() {
+                keys = EscapeTwice::default();
+                thread::sleep(ACTION_CHECK);
+                continue;
+            }
+            if keys.look(is_escape_down(), Instant::now())
+                && let Err(error) = stop_everything(&app, &engine)
+            {
+                eprintln!("stop: {error}");
+            }
+            thread::sleep(KEY_CHECK);
+        }
+    });
+}
+
+/// A second launch shows the window, or closes JARVIS if it says so.
+fn launched_again(app: &AppHandle, words: &[String]) {
+    if !words.iter().any(|word| word == QUIT) {
+        show(app);
+        return;
+    }
+    if let Some(Ok(engine)) = app.try_state::<Startup>().as_deref()
+        && let Err(error) = stop_everything(app, engine)
+    {
+        eprintln!("stop: {error}");
+    }
+    app.exit(0);
+}
+
 fn start_engine(app: &AppHandle, minds: BothMinds) -> Startup {
     let folder = app.path().app_local_data_dir().map_err(told)?;
     let store = Store::open(&folder, now_ms).map_err(told)?;
@@ -417,6 +458,9 @@ fn start_engine(app: &AppHandle, minds: BothMinds) -> Startup {
 }
 
 fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().any(|word| word == QUIT) {
+        std::process::exit(0); // Nothing was running, or this launch had ended already.
+    }
     let folder = app.path().app_local_data_dir().unwrap_or_default();
     let mind = Arc::new(Mind::new(folder.join("mind")));
     app.manage(Arc::clone(&mind));
@@ -438,6 +482,7 @@ fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     };
     watch_reminders(app.handle().clone(), Arc::clone(&engine), mind);
 
+    watch_escape(app.handle().clone(), Arc::clone(&engine));
     let stopper = Arc::clone(&engine);
     let shortcut = app.global_shortcut().on_shortcut(STOP_SHORTCUT, move |app, _, event| {
         if event.state == ShortcutState::Pressed
@@ -493,7 +538,7 @@ fn add_tray(app: &tauri::App, engine: Arc<Engine>) -> tauri::Result<()> {
 fn main() {
     let result = tauri::Builder::default()
         // First, so a second launch shows the open window instead of failing.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, words, _| launched_again(app, &words)))
         .plugin(tauri_plugin_autostart::Builder::new().build())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_opener::init())

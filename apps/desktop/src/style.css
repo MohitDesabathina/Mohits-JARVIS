@@ -125,10 +125,13 @@ dd { margin: 0; }
 .ring-middle { stroke-width: 2; stroke-dasharray: 30 6 12 6 40 6; }
 .ring-inner { stroke-width: 1; stroke-dasharray: 4 3; opacity: 0.6; }
 .core { opacity: 0.55; }
-.orb:not(.orb-idle, .orb-error) .core { opacity: 1; animation: pulse 1.8s ease-in-out infinite; }
-.orb-thinking .ring-middle, .orb-executing .ring-middle { animation: turn 4s linear infinite; }
-.orb-researching .ring-middle { animation: turn 7s linear infinite; }
-.orb-researching .ring-outer, .orb-thinking .ring-inner { animation: turn 14s linear infinite reverse; }
+.orb:not(.orb-idle, .orb-error) .core { opacity: 1; }
+/* Waiting for an answer can take hours, so it doesn't move. The few steps halve the work of
+   drawing, which has no graphics card on some computers. */
+.orb:not(.orb-idle, .orb-error, .orb-awaiting_approval) .core { animation: pulse 1.8s steps(9) infinite; }
+.orb-thinking .ring-middle, .orb-executing .ring-middle { animation: turn 4s steps(40) infinite; }
+.orb-researching .ring-middle { animation: turn 7s steps(70) infinite; }
+.orb-researching .ring-outer, .orb-thinking .ring-inner { animation: turn 14s steps(140) infinite reverse; }
 .orb-speaking .core { animation-duration: 0.7s; }
 @keyframes pulse { 50% { transform: scale(1.12); } }
 @keyframes turn { to { transform: rotate(360deg); } }

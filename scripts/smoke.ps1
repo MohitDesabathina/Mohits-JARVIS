@@ -65,8 +65,8 @@ Stop-Process -Id $app.Id -Force
 $app.WaitForExit()
 $app = Start-Jarvis
 Assert $true "it starts again after being killed"
-Stop-Process -Id $app.Id -Force
-$app.WaitForExit()
+Start-Process $exe -ArgumentList "--quit" -Wait
+Assert $app.WaitForExit(10000) "it closes by itself when asked with --quit"
 
 Start-Process (Join-Path $program "uninstall.exe") -ArgumentList "/S" -Wait
 $watch = [Diagnostics.Stopwatch]::StartNew()

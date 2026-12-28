@@ -7,7 +7,8 @@ questions to the ChatGPT and Claude apps.
 
 It is under construction: `docs/PLAN.md` says what works.
 
-- Press Ctrl+Alt+Space to talk and Ctrl+Alt+Backspace to stop everything. The first
+- Press Ctrl+Alt+Space to talk and Ctrl+Alt+Backspace to stop everything. While JARVIS
+  is doing something, pressing Escape twice stops it too. The first
   time, it downloads about 530 MB of speech models. Speech is understood on the
   computer and never saved.
 - It knows many everyday ways to ask for the things above. For freer wording it can use

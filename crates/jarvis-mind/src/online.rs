@@ -225,9 +225,20 @@ fn is_command(line: &str) -> bool {
     const WHOLE: [&str; 8] =
         ["list windows", "volume up", "volume down", "mute", "unmute", "time", "date", "none"];
     let after = |starts: &[&str]| starts.iter().find_map(|start| line.strip_prefix(start));
-    if let Some(name) = after(&["open ", "close ", "switch to ", "check "]) {
+    let is_name = |name: &str| {
         let is_plain = |c: char| c.is_ascii_alphanumeric() || c == '+' || c == ' ';
-        return name.len() <= 29 && !name.starts_with(' ') && name.chars().all(is_plain);
+        (1..=29).contains(&name.len()) && !name.starts_with(' ') && name.chars().all(is_plain)
+    };
+    if let Some(name) =
+        after(&["open ", "close ", "switch to ", "check ", "scroll down in ", "scroll up in "])
+    {
+        return is_name(name);
+    }
+    if let Some((control, app)) = after(&["press "]).and_then(|rest| rest.rsplit_once(" in ")) {
+        return is_name(control) && is_name(app);
+    }
+    if let Some((app, text)) = after(&["type in "]).and_then(|rest| rest.split_once(": ")) {
+        return is_name(app) && is_text(text);
     }
     if let Some(text) = after(&["search ", "chatgpt: ", "claude: ", "remember: "]) {
         return is_text(text);
@@ -366,7 +377,7 @@ mod tests {
             "  ", "Sure! I can help.", "volume louder", "volume 101", "volume +5", "remember: ",
             "remind friday 7:00 pm: tea", "remind tomorrow tea", "remind today 25:00 pm: tea",
             "remind today 7:5 pm: tea", "open <b>", "open the Chrome browser for you, sure",
-            "search a=b",
+            "search a=b", "press Save", "press in Chrome", "type in Notepad: ", "scroll in Chrome",
         ] {
             let (address, _seen) = server(vec![(200, says(line))]);
             let online = at(address);
@@ -377,6 +388,7 @@ mod tests {
         for line in [
             "open Notepad++", "volume 100", "remind in 10 minutes: tea", "list windows",
             "remind tomorrow 8:05 am: బ్యాంకు", "search weather in Pune", "none",
+            "press Save As in Word", "scroll up in Chrome", "type in Notepad: see you, Ravi",
         ] {
             assert!(is_command(line), "{line}");
         }

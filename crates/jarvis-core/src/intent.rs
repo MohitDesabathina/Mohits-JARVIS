@@ -62,6 +62,12 @@ pub enum Action {
         field: String,
         app: String,
     },
+    /// Writes over the one line of text that the field with this name holds.
+    Replace {
+        text: String,
+        field: String,
+        app: String,
+    },
     Scroll {
         app: String,
         down: bool,
@@ -105,6 +111,7 @@ impl Action {
             Self::Close(_)
             | Self::Press { .. }
             | Self::Enter { .. }
+            | Self::Replace { .. }
             | Self::Remind { .. }
             | Self::Remember(_)
             | Self::Suggested(_) => true,
@@ -134,6 +141,9 @@ impl Action {
             }
             Self::Enter { text, field, app } => {
                 format!("Type \"{text}\" in the {field} field in {app}")
+            }
+            Self::Replace { text, field, app } => {
+                format!("Replace what is in the {field} field in {app} with \"{text}\"")
             }
             Self::Scroll { app, down } => {
                 format!("Scroll {} in {app}", if *down { "down" } else { "up" })
@@ -889,6 +899,9 @@ fn use_control(short: &str) -> Option<Intent> {
     {
         return Some(Intent::TypeWhat { app });
     }
+    if let Some(rest) = strip(short, &["replace ", "change "]) {
+        return replace(rest);
+    }
     let rest = strip(short, &["type ", "enter "])
         // "Write a poem" is a wish for a poem, not for these words.
         .or_else(|| {
@@ -909,6 +922,27 @@ fn use_control(short: &str) -> Option<Intent> {
     let (text, field) = field.unwrap_or((what, String::new()));
     let text = text.trim_matches(['"', ' ']).to_string();
     (!text.is_empty()).then_some(Intent::Act(Action::Enter { text, field, app }))
+}
+
+/// "the text in the City field in Excel with Delhi", after "replace". It always names the field.
+fn replace(rest: &str) -> Option<Intent> {
+    let rest =
+        strip(rest, &["the text in ", "the text of ", "what's in ", "what is in "]).unwrap_or(rest);
+    let rest = strip(rest, &["the "]).unwrap_or(rest);
+    let lower = rest.to_ascii_lowercase();
+    let ends = [" box in ", " field in ", " bar in "];
+    let (at, end) = ends.iter().filter_map(|end| Some((lower.find(end)?, end))).min()?;
+    let after = at + end.len();
+    let (to, word) =
+        [" with ", " to "].iter().filter_map(|w| Some((lower[after..].find(w)?, w))).min()?;
+    let app = app(&rest[after..after + to], 4)?;
+    let text = rest[after + to + word.len()..].trim_matches(['"', ' ']).to_string();
+    let field = rest[..at].trim_matches(['"', ' ']).to_string();
+    (!text.is_empty() && !field.is_empty()).then_some(Intent::Act(Action::Replace {
+        text,
+        field,
+        app,
+    }))
 }
 
 /// The same words with the person's own capitals and signs, if they can be found again.
@@ -1080,6 +1114,19 @@ pub(crate) fn from_command(command: &str, heard: &str, now: &Zoned) -> Option<In
         return Some(Intent::Act(Action::Close(name)));
     } else if let Some(name) = name("check ") {
         return Some(Intent::Look { app: Some(name), question: heard.into() });
+    } else if let Some((control, name)) = after("press ").and_then(|t| t.rsplit_once(" in ")) {
+        Action::Press { control: control.trim().into(), app: app(name, 4)? }
+    } else if let Some(name) = name("scroll down in ") {
+        Action::Scroll { app: name, down: true }
+    } else if let Some(name) = name("scroll up in ") {
+        Action::Scroll { app: name, down: false }
+    } else if let Some((name, text)) = after("type in ").and_then(|t| t.split_once(": ")) {
+        // Only the person's own words, as they wrote them, never the model's.
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let own = heard.split_whitespace().collect::<Vec<_>>();
+        let count = words.split(' ').count();
+        let said = own.windows(count).find(|run| run.join(" ").to_lowercase() == words)?;
+        Action::Enter { text: said.join(" "), field: String::new(), app: app(name, 4)? }
     } else if let Some(question) = after("chatgpt: ").or_else(|| after("claude: ")) {
         // The model mixes them up, so the person's own words decide which one.
         let gpt = says(&["gpt", "जीपीटी", "జీపీటీ", "జిపిటి"]);
@@ -1269,6 +1316,9 @@ mod tests {
         let enter = |text: &str, field: &str, app: &str| {
             act(Action::Enter { text: text.into(), field: field.into(), app: app.into() })
         };
+        let replace = |text: &str, field: &str, app: &str| {
+            act(Action::Replace { text: text.into(), field: field.into(), app: app.into() })
+        };
         let scroll = |app: &str, down| act(Action::Scroll { app: app.into(), down });
         for (text, expected) in [
             ("Click Save in Notepad.", press("Save", "Notepad")),
@@ -1277,6 +1327,14 @@ mod tests {
             ("type Hello, Ravi in Notepad", enter("Hello, Ravi", "", "Notepad")),
             ("type milk in the search box in Chrome", enter("milk", "search", "Chrome")),
             ("enter \"a in b\" into the Name field in Excel", enter("a in b", "Name", "Excel")),
+            (
+                "replace the text in the City field in Excel with New Delhi",
+                replace("New Delhi", "City", "Excel"),
+            ),
+            (
+                "Change the search box in Chrome to \"oat milk\".",
+                replace("oat milk", "search", "Chrome"),
+            ),
             ("scroll down in Chrome", scroll("Chrome", true)),
             ("scroll Chrome up", scroll("Chrome", false)),
             ("What can I press in Excel?", Intent::Controls { app: "Excel".into() }),
@@ -1291,7 +1349,7 @@ mod tests {
         assert!(
             matches!(parse("click save", &now()), Intent::Say(why) if why.contains("which app"))
         );
-        for text in ["press releases from Apple?", "type 2 diabetes?", "scroll"] {
+        for text in ["press releases from Apple?", "type 2 diabetes?", "scroll", "change my mind"] {
             let intent = parse(text, &now());
             let uses = matches!(intent, Intent::Act(Action::Press { .. } | Action::Enter { .. }));
             assert!(!uses, "{text}: {intent:?}");
@@ -1567,6 +1625,26 @@ mod tests {
         assert_eq!(read("switch to Word", "word please"), act(Action::Show("Word".into())));
         assert_eq!(read("volume 60", "around sixty"), act(Action::Volume(Volume::Set(60))));
         assert_eq!(read("volume 600", "louder"), None);
+        assert_eq!(
+            read("press Reload in Chrome", "give chrome a reload"),
+            act(Action::Press { control: "Reload".into(), app: "Chrome".into() })
+        );
+        assert_eq!(
+            read("scroll down in Excel", "further down the excel sheet"),
+            act(Action::Scroll { app: "Excel".into(), down: true })
+        );
+        let typed = |text: &str| {
+            let app = "Notepad".into();
+            act(Action::Enter { text: text.into(), field: String::new(), app })
+        };
+        assert_eq!(
+            read("type in Notepad: hello ravi", "put Hello Ravi into notepad"),
+            typed("Hello Ravi")
+        );
+        assert_eq!(read("type in Notepad: Dear sir", "write a letter in notepad"), None);
+        assert_eq!(read("type in Notepad: ", "write in notepad"), None);
+        assert_eq!(read("press Save", "hit save"), None, "in which app?");
+        assert_eq!(read("press Send in Outlook", "don't hit send in outlook"), None);
         assert_eq!(read("open Chrome", "whatever, don't open chrome"), None);
         assert_eq!(read("none", "I love you"), None);
         assert_eq!(read("format disk", "x"), None);

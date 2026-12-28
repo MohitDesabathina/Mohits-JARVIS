@@ -183,6 +183,12 @@ fn controls_are_found_used_once_and_checked() {
 
     assert!(enter("Hyderabad हैदराबाद", "city").expect("typed").starts_with("I typed it"));
     assert!(enter("Delhi", "city").expect_err("not empty").contains("already has text"));
+    let replace = |text: &str, field: &str| {
+        run(&Action::Replace { text: text.into(), field: field.into(), app: APP.into() })
+    };
+    assert!(replace("Delhi", "city").expect("written over").starts_with("I typed it"));
+    assert!(replace("x", "lines").expect_err("a document").contains("several lines"));
+    assert!(replace("x", "secret word").is_err());
     assert!(enter("x", "secret word").is_err(), "a password box, whatever its name");
     assert!(enter("x", "password").is_err());
     assert!(enter("x", "lines").is_err(), "not empty");

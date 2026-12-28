@@ -2108,7 +2108,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jarvis-core"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "jiff",
  "proptest",
@@ -2120,7 +2120,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-download"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "serde_json",
  "sha2 0.10.9",
@@ -2130,7 +2130,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-mind"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "jarvis-core",
  "jarvis-download",
@@ -2143,7 +2143,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-platform"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "jarvis-core",
  "proptest",
@@ -2153,7 +2153,7 @@ dependencies = [
 
 [[package]]
 name = "jarvis-voice"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "bzip2 0.6.1",
  "cpal",
@@ -2620,7 +2620,7 @@ dependencies = [
 
 [[package]]
 name = "mohits-jarvis"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "jarvis-core",
  "jarvis-mind",

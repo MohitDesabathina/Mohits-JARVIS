@@ -1,5 +1,5 @@
 root ::= cmd "\n"
-cmd ::= "open " name | "close " name | "switch to " name | "check " name | "list windows" | "volume up" | "volume down" | "volume " num | "mute" | "unmute" | "search " text | "chatgpt: " text | "claude: " text | "remember: " text | "remind in " num " minutes: " text | "remind in " num " hours: " text | "remind " day " " hour ":" [0-5] [0-9] " " [ap] "m: " text | "time" | "date" | "none"
+cmd ::= "open " name | "close " name | "switch to " name | "check " name | "list windows" | "volume up" | "volume down" | "volume " num | "mute" | "unmute" | "search " text | "chatgpt: " text | "claude: " text | "remember: " text | "remind in " num " minutes: " text | "remind in " num " hours: " text | "remind " day " " hour ":" [0-5] [0-9] " " [ap] "m: " text | "press " name " in " name | "scroll down in " name | "scroll up in " name | "type in " name ": " text | "time" | "date" | "none"
 day ::= "today" | "tomorrow"
 hour ::= [1-9] | "1" [0-2]
 num ::= [1-9] [0-9]? [0-9]?

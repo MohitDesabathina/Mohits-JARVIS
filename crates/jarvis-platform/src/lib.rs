@@ -2,6 +2,7 @@
 
 mod awake;
 mod controls;
+mod escape;
 mod follow;
 mod letters;
 mod names;
@@ -13,6 +14,7 @@ mod windows;
 use std::sync::atomic::AtomicBool;
 
 pub use awake::Awake;
+pub use escape::{EscapeTwice, is_escape_down};
 use jarvis_core::engine::{Desktop, OpenWindow};
 use jarvis_core::intent::Action;
 

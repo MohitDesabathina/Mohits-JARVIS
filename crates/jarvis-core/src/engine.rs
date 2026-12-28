@@ -192,6 +192,11 @@ impl Engine {
         })
     }
 
+    /// Whether an action is under way.
+    pub fn is_acting(&self) -> bool {
+        !lock(&self.running).is_empty()
+    }
+
     pub fn understands(&self, text: &str) -> Understood {
         match parse(text, &Zoned::now()) {
             Intent::Unknown(_) => Understood::No,
@@ -256,6 +261,7 @@ impl Engine {
             | Intent::Act(
                 Action::Press { app: name, .. }
                 | Action::Enter { app: name, .. }
+                | Action::Replace { app: name, .. }
                 | Action::Scroll { app: name, .. },
             ) if !self.is_known(&name) => Intent::Unknown(text.trim().into()),
             other => other,
@@ -270,7 +276,14 @@ impl Engine {
             let found = line.and_then(|line| from_command(&line, text, &Zoned::now()));
             // A made-up app is worse than a question.
             Ok(found.filter(|intent| match intent {
-                Intent::Act(Action::Open(name) | Action::Show(name) | Action::Close(name))
+                Intent::Act(
+                    Action::Open(name)
+                    | Action::Show(name)
+                    | Action::Close(name)
+                    | Action::Press { app: name, .. }
+                    | Action::Enter { app: name, .. }
+                    | Action::Scroll { app: name, .. },
+                )
                 | Intent::Look { app: Some(name), .. } => self.is_known(name),
                 _ => true,
             }))
@@ -446,6 +459,9 @@ impl Engine {
             Action::Show(name) => Action::Show(proper(name)),
             Action::Press { control, app } => Action::Press { control, app: proper(app) },
             Action::Enter { text, field, app } => Action::Enter { text, field, app: proper(app) },
+            Action::Replace { text, field, app } => {
+                Action::Replace { text, field, app: proper(app) }
+            }
             Action::Scroll { app, down } => Action::Scroll { app: proper(app), down },
             other => other,
         }

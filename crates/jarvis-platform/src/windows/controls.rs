@@ -32,7 +32,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BSTR, Interface};
 
 use super::{Done, Window, describe, panes, told, windows, windows_of};
-use crate::controls::{has_changed, is_off_limits, is_secret, pick, refused_pages, scrolled};
+use crate::controls::{
+    has_changed, is_off_limits, is_secret, may_write, pick, refused_pages, scrolled,
+};
 use crate::retype::is_browser;
 
 /// For one question to an app. An app that hangs must not hold JARVIS.
@@ -393,8 +395,8 @@ pub fn press(name: &str, app: &str, stop: &AtomicBool) -> Done {
     })
 }
 
-/// Enters text in an empty field, and reads it back.
-pub fn enter(text: &str, field: &str, app: &str, stop: &AtomicBool) -> Done {
+/// Enters text in an empty field, or writes over one line of text, and reads it back.
+pub fn enter(text: &str, field: &str, app: &str, replaces: bool, stop: &AtomicBool) -> Done {
     let _busy = take_turn(stop)?;
     if is_secret(field) {
         return Err("I leave passwords and other secrets to you.".into());
@@ -425,10 +427,12 @@ pub fn enter(text: &str, field: &str, app: &str, stop: &AtomicBool) -> Done {
         pattern(control, UIA_ValuePatternId).ok_or("That field doesn't take text.")?;
     // SAFETY: the pattern is live and belongs to this thread.
     let read = || unsafe { value.CurrentValue() }.map(|text| text.to_string());
-    if !read().map_err(silent)?.trim().is_empty() {
-        return Err("That field already has text, and I don't write over it.".into());
-    }
+    let before = read().map_err(silent)?;
+    may_write(&before, replaces)?;
     place.check(control, stop)?;
+    if read().map_err(silent)? != before {
+        return Err("That field changed while I was looking, so I did nothing.".into());
+    }
     // SAFETY: as above, and the string outlives the call.
     unsafe { value.SetValue(&BSTR::from(text)) }.map_err(|error| {
         format!("The app didn't confirm the text, so please look. {}", told(error))
