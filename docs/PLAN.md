@@ -78,6 +78,8 @@ strong hardware, or an online service that gets the screen, which Mohit doesn't 
   misread, everything is typed again at the cursor, so lines can be there twice. The answer says
   so. The same happens after a restart if the target has text of one's own after the typed one,
   or if typing began below the source's first 3,000 lines and the place is out of view. Typing at the cursor hasn't run on Windows yet.
+- A lone return and a lone newline that meet where typing begins or ends become one line ending in
+  Notepad++. That needs a text with old Mac line endings. The check then says that it differs.
 - Typing begins exactly at the cursor, also when that is at the end of a line that has text. Then
   the first line joins that one.
 - From a picture, the right end of a line that is longer than all before it can be missed if

@@ -91,7 +91,7 @@ this order:
 1. Go on after what it typed last. It remembers that place while it runs, as numbers and a hash
    of the text, never the text, so it finds it even between other text. A block that the
    window took only after the wait counts too. After a restart, or a
-   change by hand in what was typed, the whole text in the target counts as typed before.
+   change by hand in what was typed or on both sides of it, the whole text in the target counts as typed before.
 2. Type everything at the cursor, or after a selection. A picture is then read from the
    beginning of its window, because the search for the place went there. If some of it may be
    there twice now, the answer says so.

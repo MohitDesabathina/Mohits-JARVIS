@@ -916,12 +916,7 @@ pub fn type_what_shows<P: Page>(
     let done = if goes_on && !grew {
         format!("The {target_name} window has all of it already.")
     } else if goes_on {
-        let after = if earlier.has_new_after {
-            " There was new text after that place. If you had typed on there yourself, it is there \
-             twice now."
-        } else {
-            ""
-        };
+        let after = if earlier.has_new_after { retype::TYPED_ON } else { "" };
         format!(
             "I went on where the typed text ended. The {target_name} window now has {count}.{after}"
         )
@@ -930,7 +925,7 @@ pub fn type_what_shows<P: Page>(
             "I read {count} from the picture of the {source} window and typed them into the \
              {target_name} one{place}.{how}{twice}",
             place = spot.said(),
-            twice = if has_lines { retype::TWICE } else { "" }
+            twice = if has_lines || earlier.has_new_after { retype::TWICE } else { "" }
         )
     };
     let done = match searches {

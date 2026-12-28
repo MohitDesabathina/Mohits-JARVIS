@@ -124,8 +124,37 @@ pub struct Mark {
     /// The size and hash with one more block, which the window took too long for. It may
     /// have come later.
     late: Option<(usize, u64)>,
-    /// Of what came after.
-    after: u64,
+    /// Of only what was typed.
+    own: u64,
+    /// The size and hash of what came after.
+    after: (usize, u64),
+}
+
+impl Mark {
+    /// Where the typed part begins and ends in a text, with each line ending as one, and the
+    /// hash of what came after it before.
+    fn find(&self, there: &[u16]) -> Option<(usize, usize, u64)> {
+        let hash = |part: Option<&[u16]>| part.map(|part| hash(part.iter().copied()));
+        let (size, after) = self.after;
+        // One's own text may begin as the late block does. Then more would be missing.
+        let late = self.late.filter(|(typed, was)| {
+            let to = self.head + typed;
+            hash(there.get(..to)) == Some(*was) && hash(there.get(to..)) == Some(after)
+        });
+        if let Some((typed, _)) = late {
+            return Some((self.head, self.head + typed, after));
+        }
+        let to = self.head + self.typed;
+        if hash(there.get(..to)) == Some(self.hash) {
+            return Some((self.head, to, after));
+        }
+        // Text above it may have changed. Then it is as far from the end as before.
+        let to = there.len().checked_sub(size)?;
+        let from = to.checked_sub(self.typed).filter(|_| self.typed > 0)?;
+        let is_same =
+            hash(there.get(from..to)) == Some(self.own) && hash(there.get(to..)) == Some(after);
+        is_same.then_some((from, to, after))
+    }
 }
 
 fn hash(text: impl Iterator<Item = u16>) -> u64 {
@@ -162,21 +191,10 @@ impl Spot {
     /// Where typing may go on: after what JARVIS typed last, or else after all of the text.
     pub fn to_go_on(target: &impl Page) -> Result<Self, String> {
         let there = target.read()?;
-        let last = target.remembered().and_then(|mark| {
-            let is = |typed, was| {
-                let to = cut(&there, mark.head + typed)?;
-                (hash(plain(&there[..to])) == was).then_some((
-                    cut(&there, mark.head)?,
-                    to,
-                    mark.after,
-                ))
-            };
-            // One's own text may begin as the late block does. Then more would be missing.
-            let late = mark.late.and_then(|(typed, was)| is(typed, was));
-            late.filter(|(_, to, after)| hash(plain(&there[*to..])) == *after)
-                .or_else(|| is(mark.typed, mark.hash))
-        });
+        let last =
+            target.remembered().and_then(|mark| mark.find(&plain(&there).collect::<Vec<_>>()));
         if let Some((from, to, was)) = last
+            && let Some((from, to)) = cut(&there, from).zip(cut(&there, to))
             && let Some(tail) = Self::tail(target, &there, to)?
         {
             let part = |range: Range<usize>| plain(&there[range]).collect();
@@ -238,9 +256,12 @@ impl Spot {
                 .map(<[_]>::to_vec)
                 .collect::<Vec<_>>()
         };
-        let first = line(text).into_iter().find(|line| !line.is_empty());
-        first.is_some_and(|first| {
-            line(&self.head).contains(&first) || line(&self.after).contains(&first)
+        // Typing begins at the cursor, so its first line may have joined another one.
+        line(text).iter().find(|line| !line.is_empty()).is_some_and(|first| {
+            line(&self.head).iter().any(|line| line.ends_with(first))
+                || line(&self.after)
+                    .iter()
+                    .any(|line| line.starts_with(first) || line.ends_with(first))
         })
     }
 
@@ -421,6 +442,10 @@ pub fn compared(found: &Differences, from: Side) -> String {
     said
 }
 
+/// Said after going on if the text after that place had changed.
+pub const TYPED_ON: &str = " There was new text after that place. If you had typed on there \
+                            yourself, it is there twice now.";
+
 /// Said if everything was typed although an earlier run may have typed some.
 pub const TWICE: &str = " If some of it was there already, it is there twice now.";
 
@@ -474,6 +499,7 @@ fn in_blocks(
         _ => (Spot::at_cursor(target)?, text, false),
     };
     let place = spot.said();
+    let typed_on = if goes_on && spot.has_new_after { TYPED_ON } else { "" };
     let twice = if !goes_on && spot.has_first_line_of(text) { TWICE } else { "" };
     let mut typist = Typist::new(target, spot, to, stop)?;
     typist.block = block;
@@ -482,7 +508,7 @@ fn in_blocks(
     Ok(if goes_on {
         format!(
             "I went on after the {before} that were there. The {to_name} window now has {count}, \
-             and I checked that every character matches."
+             and I checked that every character matches.{typed_on}"
         )
     } else {
         format!(
@@ -550,17 +576,24 @@ pub struct Typist<'a, P: Page> {
     spot: Spot,
     length: usize,
     grew: bool,
-    late: Option<(usize, u64)>,
+    /// The block under way, until it is seen to be there.
+    late: Option<Vec<u16>>,
 }
 
 /// However it ended, the next run can go on there.
 impl<P: Page> Drop for Typist<'_, P> {
     fn drop(&mut self) {
         if self.grew || self.late.is_some() {
-            let (head, typed) = (self.spot.head.len(), self.spot.typed.len());
-            let after = hash(self.spot.after.iter().copied());
+            let Spot { head, typed, after, .. } = &self.spot;
+            let after = (after.len(), hash(after.iter().copied()));
+            let own = hash(typed.iter().copied());
+            let late = self.late.as_ref().map(|block| {
+                let all = self.spot.until_here().chain(block.iter().copied());
+                (typed.len() + block.len(), hash(all))
+            });
+            let (head, typed) = (head.len(), typed.len());
             let hash = hash(self.spot.until_here());
-            self.target.remember(Mark { head, typed, hash, late: self.late, after });
+            self.target.remember(Mark { head, typed, hash, late, own, after });
         }
     }
 }
@@ -606,11 +639,8 @@ impl<'a, P: Page> Typist<'a, P> {
                 return Err(format!("The {to} window changed, so I stopped after {so_far}."));
             }
             let next = block(left, self.block);
+            self.late = Some(plain(next).collect());
             let inserted = self.target.insert(next, self.spot.tail);
-            if inserted.is_err() {
-                let size = self.spot.typed.len() + plain(next).count();
-                self.late = Some((size, hash(self.spot.until_here().chain(plain(next)))));
-            }
             inserted.map_err(|why| {
                 let so_far = self.so_far();
                 format!(
@@ -623,7 +653,7 @@ impl<'a, P: Page> Typist<'a, P> {
                 return Err(format!("The {to} window took no more text after {so_far}."));
             }
             self.length = grown;
-            self.spot.typed.extend(plain(next));
+            self.spot.typed.extend(self.late.take().unwrap_or_default());
             self.grew = true;
             left = &left[next.len()..];
         }
@@ -668,6 +698,8 @@ mod tests {
         /// How many units come after the cursor. Here each counts as one place.
         after_cursor: Cell<usize>,
         mark: Cell<Option<Mark>>,
+        /// It doesn't answer once this many blocks are in.
+        silent_after: Cell<Option<usize>>,
         /// What goes wrong once this many blocks are in.
         trouble: Option<(usize, Trouble)>,
     }
@@ -684,6 +716,9 @@ mod tests {
     }
     impl Page for Paper {
         fn length(&self) -> Result<usize, String> {
+            if self.silent_after.get().is_some_and(|blocks| self.blocks.get() >= blocks) {
+                return Err("The window stopped answering.".into());
+            }
             Ok(self.text.borrow().len())
         }
         fn read(&self) -> Result<Vec<u16>, String> {
@@ -851,9 +886,61 @@ mod tests {
 
     #[test]
     fn says_when_lines_may_be_there_twice() {
-        for (own, twice) in [("mine\r\none\r\ntwo", true), ("mine\r\nand mine", false)] {
+        for (own, twice) in [
+            ("mine\r\none\r\ntwo", true),
+            ("mineone\r\ntwo\r\n", true),
+            ("mine\r\nand mine", false),
+        ] {
             let said = run(&Paper::with("one\r\ntwo\r\nthree"), &Paper::with(own));
             assert_eq!(said.is_ok_and(|said| said.ends_with(TWICE)), twice, "{own}");
+        }
+    }
+
+    #[test]
+    fn typing_on_differently_by_hand_is_said() {
+        let text = "aaa\r\nbbb\r\nccc\r\nddd\r\n";
+        for (more, is_said) in [("c \r\nddd\r\n", true), ("", false)] {
+            let target = Paper { trouble: Some((3, |_| Err("Late.".into()))), ..Paper::default() };
+            run(&Paper::with(text), &target).expect_err("late");
+            let target = Paper { trouble: None, ..target };
+            target.text.borrow_mut().extend(more.encode_utf16());
+            let said = run(&Paper::with(text), &target).expect("typed");
+            assert_eq!(said.ends_with(TYPED_ON), is_said, "{said}");
+            assert_eq!(target.text(), format!("{text}{more}"));
+        }
+    }
+
+    #[test]
+    fn goes_on_after_a_change_above_or_a_block_nobody_confirmed() {
+        let text = "aaa\r\nbbb\r\nccc\r\nddd";
+        for own in ["", "mine\r\n"] {
+            for tail in [0, own.len().min(2)] {
+                for blocks in 0..5 {
+                    // The window takes a block, then doesn't answer.
+                    let target = Paper::with(own);
+                    target.after_cursor.set(tail);
+                    target.silent_after.set(Some(blocks + 1));
+                    run(&Paper::with(text), &target).expect_err("no answer");
+                    target.silent_after.set(None);
+                    let end = own.len() - tail;
+                    let (before, after) = own.split_at(end);
+                    run(&Paper::with(text), &target).expect("typed");
+                    assert_eq!(target.text(), format!("{before}{text}{after}"), "{blocks}");
+                }
+                // A stop between blocks, and then a change above.
+                let target =
+                    Paper { trouble: Some((2, |_| Err("Late.".into()))), ..Paper::with(own) };
+                target.after_cursor.set(tail);
+                run(&Paper::with(text), &target).expect_err("late");
+                let target = Paper { trouble: None, ..target };
+                let end = own.len() - tail;
+                if end > 0 {
+                    target.text.borrow_mut().insert(0, b'!' as u16);
+                }
+                run(&Paper::with(text), &target).expect("typed");
+                let above = if end > 0 { "!" } else { "" };
+                assert_eq!(target.text(), format!("{above}{}{text}{}", &own[..end], &own[end..]));
+            }
         }
     }
 
