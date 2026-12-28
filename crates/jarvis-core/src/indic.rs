@@ -69,6 +69,34 @@ const READ: &[&str] = &[
     "पढ़ो", "पढ़ दो", "पढ़िए", "पढ़ सकते हो", "पढ़ सकते हैं", "padho", "padh do", "padh sakte ho", "చదువు",
     "చదవండి", "చదవగలవా", "chaduvu", "chadavandi", "chadavagalava",
 ];
+const PRESS: &[&str] = &[
+    "दबाओ", "दबा दो", "दबाइए", "क्लिक करो", "क्लिक कर दो", "क्लिक कीजिए", "प्रेस करो", "dabao",
+    "daba do", "click karo", "click kar do", "press karo", "press kar do", "నొక్కు", "నొక్కండి",
+    "క్లిక్ చెయ్యి", "క్లిక్ చేయి", "క్లిక్ చేయండి", "ప్రెస్ చెయ్యి", "nokku", "nokkandi", "click cheyyi", "click cheyi",
+    "click chey", "press cheyyi", "press cheyi",
+];
+const SCROLL: &[&str] = &[
+    "स्क्रॉल करो", "स्क्रॉल कर दो", "स्क्रोल करो", "scroll karo", "scroll kar do", "స్క్రోల్ చెయ్యి", "స్క్రోల్ చేయి",
+    "స్క్రోల్ చేయండి", "scroll cheyyi", "scroll cheyi", "scroll chey",
+];
+const DOWNWARDS: &[&str] =
+    &["नीचे", "neeche", "niche", "కిందికి", "కిందకి", "కిందకు", "kindiki", "kindaki", "down"];
+const UPWARDS: &[&str] = &["ऊपर", "upar", "oopar", "పైకి", "paiki", "up"];
+/// "On", after the thing to press.
+const ON: &[&str] = &["पर", "par", "pe", "మీద", "పై", "meeda", "pai"];
+const BUTTON: &[&str] = &["बटन", "బటన్", "button"];
+/// How speech recognition writes the names that most programs show in English. Any other name
+/// has to be the one on the screen.
+const NAMES: &[(&str, &[&str])] = &[
+    ("Save", &["सेव", "సేవ్"]),
+    ("OK", &["ओके", "ఓకే", "ఓకె"]),
+    ("Cancel", &["कैंसल", "कैंसिल", "క్యాన్సల్", "క్యాన్సిల్"]),
+    ("Next", &["नेक्स्ट", "నెక్స్ట్"]),
+    ("Back", &["बैक", "బ్యాక్"]),
+    ("File", &["फाइल", "फ़ाइल", "ఫైల్"]),
+    ("Edit", &["एडिट", "ఎడిట్"]),
+    ("Settings", &["सेटिंग्स", "सेटिंग", "సెట్టింగ్స్"]),
+];
 /// "In", between an app and what to type there.
 const INSIDE: &[&str] = &["में", "मे", "पर", "mein", "me", "main", "par", "pe", "లో", "lo"];
 /// Whom a request is for, which a question about facts doesn't name.
@@ -807,7 +835,9 @@ pub fn parse(text: &str, now: &Zoned) -> Option<Intent> {
     }
     let is_not = |word: &str| is(word, NOT);
     let denied = |rest: &str| rest.rsplit(' ').next().is_some_and(is_not);
-    if [REMIND, ASK, SEARCH].iter().any(|verbs| before(text, verbs).is_some_and(denied))
+    if [REMIND, ASK, SEARCH, PRESS, SCROLL, TYPE]
+        .iter()
+        .any(|verbs| before(text, verbs).is_some_and(denied))
         || [OPEN, CLOSE, UP, DOWN]
             .iter()
             .any(|verbs| before(text, verbs).is_some_and(|rest| rest.split(' ').any(is_not)))
@@ -867,15 +897,52 @@ pub fn parse(text: &str, now: &Zoned) -> Option<Intent> {
 fn type_or_read(text: &str) -> Option<Intent> {
     let you = ["क्या तुम ", "क्या आप ", "क्या ", "kya tum ", "kya aap ", "kya ", "నువ్వు ", "nuvvu "];
     let text = you.iter().find_map(|word| text.strip_prefix(word)).unwrap_or(text);
+    if let Some(rest) = before(text, SCROLL) {
+        let (rest, down) = match (before(rest, DOWNWARDS), before(rest, UPWARDS)) {
+            (Some(rest), _) => (rest, true),
+            (_, rest) => (rest?, false),
+        };
+        let app = before(rest, INSIDE).unwrap_or_else(|| object(rest));
+        let app = app.strip_suffix(plain("లో").as_str()).unwrap_or(app).to_string();
+        let is_name = app.split(' ').count() <= 3;
+        return is_name.then_some(Intent::Act(Action::Scroll { app, down }));
+    }
+    if let Some(rest) = before(text, PRESS) {
+        let thing = |what: &str| {
+            let what = before(what, ON).unwrap_or_else(|| object(what));
+            let what = before(what, BUTTON).unwrap_or(what);
+            let known = NAMES.iter().find(|(_, heard)| is(what, heard));
+            known.map_or(what, |(name, _)| name).to_string()
+        };
+        return Some(match inside(rest) {
+            Some((app, what)) if !what.is_empty() => {
+                Intent::Act(Action::Press { control: thing(&what), app })
+            }
+            _ => Intent::Say(format!(
+                "In which app? Say it with the name, such as \"Notepad mein {} dabao\" or \
+                 \"Notepad lo {0} nokku\".",
+                thing(rest)
+            )),
+        });
+    }
     if let Some(rest) = before(text, READ) {
         let app = before(rest, INSIDE).unwrap_or_else(|| object(rest));
         let is_name = app.split(' ').count() <= 3;
         return is_name.then(|| Intent::Read { app: app.into(), question: text.into() });
     }
     let rest = before(text, TYPE)?;
-    let words: Vec<_> = rest.split(' ').collect();
-    // The app is one to three words, and then comes "in", often as an ending in Telugu.
-    let (app, what) = (0..words.len().min(4)).find_map(|index| {
+    let (app, what) = inside(rest)?;
+    if what.is_empty() || is(&what, &["कुछ", "kuch", "ఏదైనా", "edaina"]) {
+        return Some(Intent::TypeWhat { app });
+    }
+    Some(Intent::Act(Action::Enter { text: what, field: String::new(), app }))
+}
+
+/// An app and the rest. The app is one to three words, and then comes "in", often as an
+/// ending in Telugu.
+fn inside(text: &str) -> Option<(String, String)> {
+    let words: Vec<_> = text.split(' ').collect();
+    (0..words.len().min(4)).find_map(|index| {
         if index > 0 && is(words[index], INSIDE) {
             return Some((words[..index].join(" "), words[index + 1..].join(" ")));
         }
@@ -883,11 +950,7 @@ fn type_or_read(text: &str) -> Option<Intent> {
             words[index].strip_suffix(plain("లో").as_str()).filter(|name| !name.is_empty())?;
         let app = [&words[..index], &[name]].concat().join(" ");
         Some((app, words[index + 1..].join(" ")))
-    })?;
-    if what.is_empty() || is(&what, &["कुछ", "kuch", "ఏదైనా", "edaina"]) {
-        return Some(Intent::TypeWhat { app });
-    }
-    Some(Intent::Act(Action::Enter { text: what, field: String::new(), app }))
+    })
 }
 
 #[cfg(test)]
@@ -900,6 +963,38 @@ mod tests {
     }
     fn act(action: Action) -> Option<Intent> {
         Some(Intent::Act(action))
+    }
+
+    #[test]
+    fn pressing_and_scrolling() {
+        let press = |control: &str, app: &str| {
+            act(Action::Press { control: control.into(), app: app.into() })
+        };
+        let scroll = |app: &str, down| act(Action::Scroll { app: app.into(), down });
+        for (text, expected) in [
+            ("Notepad mein save button dabao", press("save", "notepad")),
+            ("notepad me save pe click karo", press("save", "notepad")),
+            ("नोटपैड में सेव बटन दबाओ", press("Save", "नोटपैड")),
+            ("नोटपैड में फ़ाइल पर क्लिक करो", press("File", "नोटपैड")),
+            ("Notepad lo save nokku", press("save", "notepad")),
+            ("నోట్\u{200c}ప్యాడ్\u{200c}లో సేవ్ బటన్ నొక్కండి", press("Save", "నోట్ప్యాడ్")),
+            ("క్రోమ్\u{200c}లో సెట్టింగ్స్ మీద క్లిక్ చెయ్యి", press("Settings", "క్రోమ్")),
+            ("Chrome neeche scroll karo", scroll("chrome", true)),
+            ("chrome ko upar scroll karo", scroll("chrome", false)),
+            ("क्रोम में नीचे स्क्रॉल करो", scroll("क्रोम", true)),
+            ("క్రోమ్\u{200c}లో కిందికి స్క్రోల్ చెయ్యి", scroll("క్రోమ్", true)),
+            ("chrome paiki scroll cheyyi", scroll("chrome", false)),
+        ] {
+            assert_eq!(parse(text, &now()), expected, "{text}");
+        }
+        for text in ["notepad mein save mat dabao", "notepad lo save nokkaku"] {
+            let presses = matches!(parse(text, &now()), Some(Intent::Act(_)));
+            assert!(!presses, "{text}");
+        }
+        for text in ["save button dabao", "సేవ్ నొక్కు", "save pe click karo"] {
+            let asks = matches!(parse(text, &now()), Some(Intent::Say(ask)) if ask.contains("In which app"));
+            assert!(asks, "{text}");
+        }
     }
 
     #[test]
