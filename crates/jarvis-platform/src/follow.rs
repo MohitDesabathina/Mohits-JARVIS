@@ -544,7 +544,10 @@ fn letters(line: &str) -> Vec<Letter> {
                 after.is_some_and(|next| next.is_numeric())
                     && !letters.last().is_some_and(|last| last.number)
             } else {
-                is_open(after) && before.is_some_and(|last| last.is_alphanumeric())
+                // A grade or blood group. Any other word may have a dash after it.
+                let start = line[..index].iter().rposition(|one| one.is_whitespace());
+                let grade = &line[start.map_or(0, |at| at + 1)..index];
+                is_open(after) && grade.len() <= 2 && grade.iter().all(|one| one.is_uppercase())
             };
         if is_sign || "☐☑☒✓✔✗✘".contains(letter) {
             letters.push(Letter { shape: letter, number: true, word });
@@ -577,7 +580,11 @@ fn letters(line: &str) -> Vec<Letter> {
         let two = match (letters.last(), shape) {
             (Some(last), 'n') if last.word == word && last.shape == 'r' => Some('m'),
             (Some(last), 'v') if last.word == word && last.shape == 'v' => Some('w'),
-            (Some(last), _) if letter == 'l' && last.word == word && last.shape == 'c' => Some('d'),
+            (Some(last), _)
+                if matches!(letter, 'l' | 'I') && last.word == word && last.shape == 'c' =>
+            {
+                Some('d')
+            }
             _ => None,
         };
         if two.is_some() {
@@ -874,6 +881,9 @@ mod tests {
             ("10 - 20", "10-20"),
             ("Please close file", "Please dose file"),
             ("- 5 apples", "5 apples"),
+            ("Monday - Friday", "Monday- Friday"),
+            ("Name- John", "Name-John"),
+            ("click here", "cIick here"),
             ("wind and weather", "vvind and weathcr"),
             ("यह एक परीक्षा है", "यह एकपरीक्षा है"),
             ("words", "w0rds"),
