@@ -12,7 +12,7 @@ directive of 2026-12-28.
 | T3 | Interface, tray, shortcuts, reminders, staying awake | 1 | BUILT | Works on Windows |
 | T4 | Windows installer | 1 | BUILT for 0.3.0 | Installs, updates, starts, uninstalls |
 | T5 | Hand questions to the ChatGPT and Claude apps | 1 | BUILT | Opens the app with the question copied |
-| T6 | Independent review of T1 to T7 | 1 | PARTIAL | No open high findings. The second review found 4 high, 4 medium and 5 low; all fixed, awaiting confirmation |
+| T6 | Independent review of T1 to T7 | 1 | PARTIAL | No open high findings. The third review confirmed 9 of 13 fixes and left 1 high and 4 medium; those are fixed with its own examples as tests |
 | T7 | Voice: push to talk in English, Hindi and Telugu | 4 | BUILT | Mohit speaks 20 commands per language; 18 work, none does the wrong thing |
 | T14 | Language model on the computer | 1 | BUILT | 85% of new phrases in each language; under 3 s on Mohit's PC |
 | T8 | UI Automation: read and use controls, takeover detection | 2 | PLANNED | Fixture app; every action verified |

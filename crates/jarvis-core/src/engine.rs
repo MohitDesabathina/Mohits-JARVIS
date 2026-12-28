@@ -253,6 +253,14 @@ impl Engine {
         };
         self.thinking.fetch_sub(1, Ordering::SeqCst);
         match suggested {
+            // "Will it rain?" is searched for anyway, so the same idea from the model is no
+            // reason to ask.
+            Ok(Some(Intent::Act(Action::Suggested(found))))
+                if matches!(*found, Action::Search(_))
+                    && matches!(intent, Intent::Act(Action::Search(_))) =>
+            {
+                intent
+            }
             Ok(Some(suggestion)) => suggestion,
             Err(reason) if matches!(intent, Intent::Unknown(_)) => {
                 Intent::Say(format!("{reason}\n\n{HELP}"))

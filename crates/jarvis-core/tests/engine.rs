@@ -362,6 +362,9 @@ fn freer_wording_goes_through_the_same_rules() {
     world.say("yes");
     let search = Action::Search("a good biryani recipe would be great".into());
     assert_eq!(world.actions()[1..], [search]);
+    // A question that would be searched for anyway needs no yes.
+    suggest("search penguins");
+    assert_eq!(world.say("do penguins fly?").state, "succeeded");
     suggest("broken");
     assert!(world.say("fetch it").answer.expect("an answer").starts_with("The model is damaged."));
     suggest("none");

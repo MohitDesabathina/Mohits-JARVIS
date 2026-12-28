@@ -432,11 +432,12 @@ fn may_say_when(what: &str, time_first: bool) -> bool {
         other next last following morning mornings afternoon afternoons evening evenings night \
         nights noon midday midnight weekend weekends xmas eve later hour hours minute minutes ";
     // With the time first, as in "at 6 pm to look at 20 photos", the rest is what to do.
-    const REPEATS: &str = " until till from since starting onwards alternate every each ";
+    const REPEATS: &str = " until till from since starting onwards alternate every each \
+        mornings afternoons evenings nights weekend weekends xmas christmas following ";
     let what = what.to_ascii_lowercase();
     let words: Vec<_> = what
         .split([' ', '-', ','])
-        .map(|word| word.trim_matches(['.', '\'', '"', '(', ')']))
+        .map(|word| word.trim_matches(['.', '\'', '"', '(', ')', '!', '?']))
         .filter(|word| !word.is_empty())
         .collect();
     let listed = |list: &str, word: &str| list.contains(&format!(" {word} "));
@@ -447,8 +448,9 @@ fn may_say_when(what: &str, time_first: bool) -> bool {
     };
     words.iter().enumerate().any(|(index, word)| {
         if time_first {
-            let is_date = *word == "on" && words[index + 1..].iter().take(2).any(|w| is_number(w));
-            return is_date || listed(REPEATS, word);
+            let is_date = ["on", "by", "the", "before"].contains(word)
+                && words[index + 1..].iter().take(2).any(|w| is_number(w));
+            return is_date || listed(REPEATS, word) || listed(ORDINALS, word);
         }
         is_number(word) || listed(TIMES, word)
     })
@@ -546,7 +548,13 @@ fn parse_reminder(rest: &str, now: &Zoned) -> Option<Intent> {
         }
         let text = strip(what, &["to ", "that "]).unwrap_or(what.trim());
         let at = moment(&when.trim().to_ascii_lowercase(), what, now)?;
-        (!text.is_empty()).then(|| remind(text, at, may_say_when(what, time_first)))
+        // Asked about too if the day is only a guess, because the time has passed today. No
+        // list of words can tell that "call mom on Eid" or "on payday" means another day.
+        let when = when.trim().to_ascii_lowercase();
+        let says_day = when.contains("tomorrow") || strip(&when, &["in ", "after "]).is_some();
+        let is_guess =
+            at.date() != now.date() && !says_day && !["Wake up", "Alarm"].contains(&text);
+        (!text.is_empty()).then(|| remind(text, at, is_guess || may_say_when(what, time_first)))
     };
     if let Some(split) = rest.find(" to ")
         && let Some(intent) = build(&rest[split + 1..], &rest[..split], true)
@@ -829,15 +837,16 @@ pub(crate) fn from_command(command: &str, heard: &str, now: &Zoned) -> Option<In
     };
     // "Don't open Chrome", also in Telugu, where the verb itself says so: "teravaku". What
     // only asks the person needs no such care.
-    let lower = heard.to_lowercase();
+    let lower = refusal_words(heard);
     let says = |words: &[&str]| words.iter().any(|word| lower.contains(word));
     let not = [
         "don't", "don\u{2019}t", "do not", "dont ", "never ", " mat ", "\u{092e}\u{0924}",
         "\u{0c35}\u{0c26}\u{0c4d}\u{0c26}\u{0c41}", "vaddu", "oddu",
     ];
     let no = [" not ", " nahi", "\u{0928}\u{0939}\u{0940}", " no "];
-    let last = lower.trim_end_matches(['.', '!', '?', ' ']).rsplit(' ').next().unwrap_or_default();
-    let ends_in_no = last == "mat" || last.ends_with("aku") || last.ends_with("\u{0c15}\u{0c41}");
+    let mut words = lower.split(' ').rev().skip_while(|word| is_polite(word));
+    let last = words.next().unwrap_or_default();
+    let ends_in_no = last == "mat" || is_telugu_refusal(last);
     let refuses = says(&not) || ends_in_no;
     let act = if let Some(change) = change {
         Action::Volume(change)
@@ -879,6 +888,38 @@ pub(crate) fn from_command(command: &str, heard: &str, now: &Zoned) -> Option<In
         return None;
     }
     if matches!(act, Action::Ask { .. }) { suggested(act) } else { Some(Intent::Act(act)) }
+}
+
+/// `heard` in lower case, without what only looks like a refusal: "don't forget" is a wish to
+/// be reminded, and a mat is also a thing.
+fn refusal_words(heard: &str) -> String {
+    const FORGET: &[&str] = &[
+        "don't let me forget", "do not let me forget", "dont let me forget", "don't forget",
+        "do not forget", "dont forget", "never forget", "never let me forget", "bhoolna mat",
+        "bhulna mat", "bhool mat", "mat bhoolna", "mat bhulna", "भूलना मत", "मत भूलना", "मत भूलिए",
+        "marchipoku", "marchipovaddu", "maravaku", "మర్చిపోకు", "మరచిపోకు", "మర్చిపోవద్దు", "మరవకు",
+        " a mat", " the mat",
+    ];
+    let lower = heard.to_lowercase().replace('\u{2019}', "'");
+    let lower = FORGET.iter().fold(lower, |text, forget| text.replace(forget, " "));
+    let words = lower.split_whitespace().map(|word| word.trim_matches([',', '.', '!', '?', '।']));
+    words.filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+fn is_polite(word: &str) -> bool {
+    ["please", "plz", "pls", "ప్లీజ్", "andi", "అండి", "ra", "jarvis"].contains(&word)
+}
+
+/// "Teravaku" and the polite "teravakandi": don't open.
+fn is_telugu_refusal(word: &str) -> bool {
+    // "Naaku" is "to me", and "vethakandi" is "search, please".
+    let to_someone = [
+        "naku", "naaku", "maku", "maaku", "neeku", "meeku", "ammaku", "nannaku", "నాకు", "మాకు",
+        "నీకు", "మీకు", "అమ్మకు", "నాన్నకు", "manaku", "మనకు",
+    ];
+    let search = ["vetak", "vethak", "వెతక"].iter().any(|start| word.starts_with(start));
+    let ends = ["aku", "akandi", "kku", "\u{0c15}\u{0c41}", "\u{0c15}\u{0c02}\u{0c21}\u{0c3f}"];
+    !search && !to_someone.contains(&word) && ends.iter().any(|end| word.ends_with(end))
 }
 
 fn suggested(action: Action) -> Option<Intent> {
@@ -1054,7 +1095,6 @@ mod tests {
             ("remind me to stretch in half an hour", "stretch", "2026-12-27T18:00"),
             ("remind me in an hour to call Sam", "call Sam", "2026-12-27T18:30"),
             ("remind me to go to bed at 11pm", "go to bed", "2026-12-27T23:00"),
-            ("remind me at 9:15 am to stand up", "stand up", "2026-12-28T09:15"),
             ("remind me to renew it tomorrow at 12am", "renew it", "2026-12-28T00:00"),
             ("remind me to call Sam at 5pm tomorrow", "call Sam", "2026-12-28T17:00"),
             ("remind me to call Sam at 6pm today", "call Sam", "2026-12-27T18:00"),
@@ -1071,11 +1111,9 @@ mod tests {
                 "remind me in 5 minutes to take medicine 30 minutes before food",
                 "take medicine 30 minutes before food", "2026-12-27T17:35",
             ),
-            ("remind me at 6 pm to join the 7 pm call", "join the 7 pm call", "2026-12-27T18:00"),
             ("remind me to eat in 2 hours 30 minutes", "eat", "2026-12-27T20:00"),
             ("set a timer for 1 hour and 30 minutes", "Timer", "2026-12-27T19:00"),
             ("remind me to eat after 10 minutes", "eat", "2026-12-27T17:40"),
-            ("remind me to eat at noon", "eat", "2026-12-28T12:00"),
         ] {
             let at = format!("{at}:00[America/New_York]").parse().expect("a valid time");
             assert_eq!(parse(text, &now()), Intent::Remind { text: what.into(), at }, "{text}");
@@ -1100,6 +1138,19 @@ mod tests {
                 "remind me to pay rent on Twenty-Five at 9 am", "pay rent on Twenty-Five",
                 "2026-12-28T09:00",
             ),
+            ("remind me at 9:15 am to stand up", "stand up", "2026-12-28T09:15"),
+            ("remind me at 6 pm to join the 7 pm call", "join the 7 pm call", "2026-12-27T18:00"),
+            ("remind me to eat at noon", "eat", "2026-12-28T12:00"),
+            (
+                "remind me at 9 am to pay rent twenty fifth", "pay rent twenty fifth",
+                "2026-12-28T09:00",
+            ),
+            ("remind me at 9 am to pay rent by the 25", "pay rent by the 25", "2026-12-28T09:00"),
+            ("remind me at 9 am to open gifts on xmas", "open gifts on xmas", "2026-12-28T09:00"),
+            ("remind me at 9 am to call mom on Eid", "call mom on Eid", "2026-12-28T09:00"),
+            ("remind me at 9 am to take pills mornings", "take pills mornings", "2026-12-28T09:00"),
+            ("remind me to call mom on payday at 9 am", "call mom on payday", "2026-12-28T09:00"),
+            ("remind me at 6 pm to take pills mornings", "take pills mornings", "2026-12-27T18:00"),
             ("remind me to pay rent on 25.12 at 9am", "pay rent on 25.12", "2026-12-28T09:00"),
             ("remind me to call Xmas morning at 9 am", "call Xmas morning", "2026-12-28T09:00"),
             (
@@ -1187,9 +1238,21 @@ mod tests {
             ("open Chrome", "chrome open cheyyaku"),
             ("open Chrome", "క్రోమ్ తెరవకు"),
             ("open Chrome", "chrome kholna mat"),
+            ("open Chrome", "chrome teravaku please"),
+            ("open Chrome", "chrome open cheyakandi"),
             ("open Chrome", "मुझे क्रोम नहीं चाहिए"),
         ] {
             assert_eq!(read(command, heard), None, "{heard}");
+        }
+        for (command, heard) in [
+            ("remember: x", "my car is parked on level 4, don't forget"),
+            ("remind in 15 minutes: oven", "in 15 minutes I check the oven, don't let me forget"),
+            ("remind today 8:00 pm: maa", "8 baje maa ko call karna hai, bhoolna mat"),
+            ("remind today 8:00 pm: x", "రాత్రి 8 గంటలకు అమ్మకి ఫోన్ చేయాలి మర్చిపోకు"),
+            ("open Chrome", "chrome kavali naaku"),
+            ("search x", "what is a mat made of"),
+        ] {
+            assert!(read(command, heard).is_some(), "{heard}");
         }
         // The model named the wrong one, or nobody named one.
         let ask = |assistant| {

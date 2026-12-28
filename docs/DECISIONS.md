@@ -49,6 +49,12 @@ Jarvis" recordings, and an always-on microphone needs to be worth it.
 **The Windows build links the C runtime statically**, because the ready-made speech
 library does.
 
+**A reminder is set at once only on a day the person said, or later today.** Nobody can
+list every way to name a day ("on payday", "Sankranti ki"), as three reviews showed. So
+when the time has passed today and no day was said, JARVIS shows the day it would use and
+asks. Words that look like a date or a repeat make it ask too. What remains is a reminder
+for another day that comes too early, today, and its answer names that day.
+
 **Closing an app always asks.** It can lose work. Opening one never does.
 
 **A window's text is read and entered directly where it can be**, not by screenshots

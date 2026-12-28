@@ -721,7 +721,11 @@ fn reminder(body: &str, now: &Zoned) -> Option<Intent> {
             || starts.iter().any(|start| word.starts_with(start))
     };
     let is_start = rest.first().is_some_and(|word| is(word, &or));
-    let in_doubt = index > 0
+    // The time has passed today, so tomorrow is a guess. No list of words can tell that "dawa
+    // narso" or "Sankranti ki phone" means another day.
+    let is_guess = past.is_some() && !tomorrow && at.date() != now.date();
+    let in_doubt = is_guess
+        || index > 0
         || tomorrow_at.is_some_and(|at| at > 0)
         || is_start
         || rest.iter().any(may_say_when);
@@ -922,11 +926,9 @@ mod tests {
             ("mujhe 10 minute baad paani peene ki yaad dilana", "paani peene", "2026-12-27T17:40"),
             ("कल सुबह 9 बजे दवा लेने की याद दिलाना", "दवा लेने", "2026-12-28T09:00"),
             ("साढ़े आठ बजे रात को खाना याद दिलाना", "खाना", "2026-12-27T20:30"),
-            ("सुबह 9 बजे दवा याद दिलाओ", "दवा", "2026-12-28T09:00"),
             ("సాయంత్రం 6 గంటలకు అమ్మకు ఫోన్ గుర్తు చెయ్యి", "అమ్మకు ఫోన్", "2026-12-27T18:00"),
             ("10 nimishala tarvata neellu gurthu cheyyi", "neellu", "2026-12-27T17:40"),
             ("రేపు ఉదయం 7 గంటలకు వాకింగ్ గుర్తు చెయ్యి", "వాకింగ్", "2026-12-28T07:00"),
-            ("रात 12 बजे दवा याद दिलाना", "दवा", "2026-12-28T00:00"),
             ("ఇరవై ఐదు నిమిషాల తర్వాత మందు గుర్తు చెయ్యి", "మందు", "2026-12-27T17:55"),
             ("muppai aidu nimishala tarvata mandu gurthu cheyyi", "mandu", "2026-12-27T18:05"),
             ("do ghante 30 minute baad dawa yaad dilana", "dawa", "2026-12-27T20:00"),
@@ -985,6 +987,13 @@ mod tests {
         for (text, what, at) in [
             ("रवि को शाम 6 बजे फ़ोन करने की याद दिलाना", "रवि को फोन करने", "2026-12-27T18:00"),
             ("shaam 6 baje 2 roti lene ki yaad dilana", "2 roti lene", "2026-12-27T18:00"),
+            ("सुबह 9 बजे दवा याद दिलाओ", "दवा", "2026-12-28T09:00"),
+            ("रात 12 बजे दवा याद दिलाना", "दवा", "2026-12-28T00:00"),
+            ("subah 9 baje narso dawa yaad dilana", "narso dawa", "2026-12-28T09:00"),
+            ("subah 9 baje budh dawa yaad dilana", "budh dawa", "2026-12-28T09:00"),
+            ("सुबह 9 बजे मंगल दवा याद दिलाना", "मंगल दवा", "2026-12-28T09:00"),
+            ("ఉదయం 9 గంటలకు తిన్నాక మందు గుర్తు చెయ్యి", "తిన్నాక మందు", "2026-12-28T09:00"),
+            ("ఉదయం 9 గంటలకు పుట్టినరోజు ఫోన్ గుర్తు చెయ్యి", "పుట్టినరోజు ఫోన్", "2026-12-28T09:00"),
             ("shaam 6 baje kal meeting hai yaad dilana", "meeting hai", "2026-12-28T18:00"),
             ("शाम 6 बजे कल मीटिंग है याद दिलाना", "मीटिंग है", "2026-12-28T18:00"),
             ("సాయంత్రం 6 గంటలకు రేపు మీటింగ్ ఉంది గుర్తు చెయ్యి", "మీటింగ్ ఉంది", "2026-12-28T18:00"),

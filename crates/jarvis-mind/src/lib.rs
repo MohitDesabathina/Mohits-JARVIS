@@ -48,7 +48,7 @@ const TRYING: &str = "mind.trying";
 const MOST_TRIES: usize = 3;
 const STATE: &str = "mind.state";
 const MOST_TOKENS: usize = 64;
-/// The most that one request may wait for another, and then take. Opening the model comes on
+/// The most that one request may take, waiting for another included. Opening the model comes on
 /// top: 2 to 3 seconds, or about 20 when its prepared state is missing or damaged.
 const LIMIT: Duration = Duration::from_secs(12);
 /// How long the model stays in memory after its last use.
@@ -142,9 +142,7 @@ impl Mind {
             }
         })?;
         let _ = fs::remove_file(self.folder.join(TRYING)); // It counts for the file before.
-        fs::write(self.folder.join(MARK), "").map_err(told)?;
-        // Prepares it now, so the first request doesn't wait for that.
-        self.command("hello", &|| stop.load(Ordering::SeqCst)).map(drop)
+        fs::write(self.folder.join(MARK), "").map_err(told)
     }
 
     /// The command that `text` most likely means, or `None` if the model isn't installed
@@ -168,22 +166,23 @@ impl Mind {
             }
             thread::sleep(Duration::from_millis(20));
         };
-        if loaded.is_some() {
-            return answer(&mut loaded, text, stopped);
-        }
+        // Around every request, because some words reach parts of the file that others don't.
         self.prove_intact()?;
-        let opened = Loaded::new(&self.folder, stopped);
-        let command = opened.and_then(|mind| {
-            *loaded = mind;
-            answer(&mut loaded, text, stopped)
-        });
+        let command = if loaded.is_some() {
+            answer(&mut loaded, text, start, stopped)
+        } else {
+            Loaded::new(&self.folder, stopped).and_then(|mind| {
+                *loaded = mind;
+                answer(&mut loaded, text, Instant::now(), stopped)
+            })
+        };
         // The app is still here, so whatever came of it, the library didn't end it.
         let _ = fs::remove_file(self.folder.join(TRYING)); // At worst, it is checked again.
         command
     }
 
-    /// Notes that the model is about to be opened. If the last time never got to a first
-    /// answer, the app may have ended there, so it checks the whole file first.
+    /// Notes that the model is about to be used. If the last time never came to an end, the
+    /// app may have ended there, so it checks the whole file first.
     fn prove_intact(&self) -> Result<(), String> {
         let note = self.folder.join(TRYING);
         let tries = fs::read(&note).map_or(0, |tries| tries.len());
@@ -327,10 +326,10 @@ impl Loaded {
 fn answer(
     loaded: &mut Option<Loaded>,
     text: &str,
+    start: Instant,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Option<String>, String> {
     let Some(mind) = loaded else { return Ok(None) };
-    let start = Instant::now();
     let command = mind.command(text, &|| stopped() || start.elapsed() > LIMIT);
     mind.used = Instant::now();
     command

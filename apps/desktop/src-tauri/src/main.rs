@@ -181,7 +181,11 @@ async fn install_mind(
     let install = move || {
         mind.install(&stop, |percent| {
             let _ = app.emit("download", percent); // Fails only while closing.
-        })
+        })?;
+        // Prepares it now, so the first request doesn't wait for that. If it can't, that
+        // request says why.
+        let _ = LocalMind(mind).command("hello", &|| stop.load(Ordering::SeqCst));
+        Ok(())
     };
     async_runtime::spawn_blocking(install).await.map_err(told)?
 }
@@ -344,6 +348,8 @@ fn watch_reminders(app: AppHandle, engine: Arc<Engine>, mind: Arc<Mind>) {
                             } else if let Err(error) = engine.store().announce_again(reminder.id) {
                                 eprintln!("and it can't be tried again: {error}");
                             }
+                        } else {
+                            failures = 0;
                         }
                     }
                     if !due.is_empty() {

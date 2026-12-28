@@ -79,7 +79,7 @@ impl Source {
             // The computer's own trusted certificates, as its browsers use.
             .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
             // No limit on the whole: a slow connection may take hours, and `save` ends one
-            // that stands still. These end the thread that it leaves behind.
+            // that stands still. These end most threads that it leaves behind.
             .timeout_connect(Some(Duration::from_secs(20)))
             .timeout_recv_response(Some(STALLED))
             .build()
