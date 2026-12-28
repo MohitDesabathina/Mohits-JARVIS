@@ -19,11 +19,11 @@ const MODEL: &str = "qwen/qwen4-35b-a3b";
 const PATIENCE: Duration = Duration::from_secs(5);
 /// After a failure it isn't asked for a while, so that not every request waits for it.
 const PAUSE: Duration = Duration::from_secs(60);
+/// The same after a refusal, which seldom passes by itself.
+const LONG_PAUSE: Duration = Duration::from_secs(10 * 60);
 const LONGEST_REPLY: u64 = 100_000;
-/// In characters. A command is one short line.
 /// In characters. A longer text is more likely a letter or a note than a request.
 const LONGEST_REQUEST: usize = 300;
-const LONGEST_COMMAND: usize = 300;
 
 /// How the last request went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,8 +50,10 @@ pub struct Online {
 }
 
 enum Failure {
-    /// The key is wrong, or was deleted.
+    /// The key is wrong or was deleted, or NVIDIA doesn't let it in now.
     Refused,
+    /// It answered, but not with a command.
+    Useless,
     Other,
 }
 
@@ -73,6 +75,10 @@ impl Online {
         *self.inner() = Inner { key, ..Inner::default() };
     }
 
+    fn rests(&self) -> bool {
+        self.inner().rests_until.is_some_and(|until| Instant::now() < until)
+    }
+
     pub fn state(&self) -> State {
         let inner = self.inner();
         match inner.key {
@@ -85,10 +91,24 @@ impl Online {
         }
     }
 
+    /// The answer of this model, or of `local` whenever it has none.
+    pub fn command_or(
+        &self,
+        text: &str,
+        stopped: &dyn Fn() -> bool,
+        local: impl FnOnce() -> Result<Option<String>, String>,
+    ) -> Result<Option<String>, String> {
+        match self.command(text, stopped) {
+            Some(line) => Ok(Some(line)),
+            None if stopped() => Ok(None),
+            None => local(),
+        }
+    }
+
     /// One line for `jarvis_core::intent::from_command`, or `None` if it can't help now, for
     /// whatever reason: the model on the computer is asked instead.
-    pub fn command(&self, text: &str, stopped: &dyn Fn() -> bool) -> Option<String> {
-        if self.state() != State::Ready || stopped() || is_private(text) {
+    fn command(&self, text: &str, stopped: &dyn Fn() -> bool) -> Option<String> {
+        if self.rests() || stopped() || is_private(text) {
             return None;
         }
         let key = self.inner().key.clone()?;
@@ -108,16 +128,16 @@ impl Online {
                 Err(_) => break Err(Failure::Other),
             }
         };
-        let failure = match answer {
-            Ok(line) => return Some(line),
-            Err(failure) => failure,
-        };
         let mut inner = self.inner();
         if inner.key.as_ref() == Some(&key) {
-            inner.is_refused = matches!(failure, Failure::Refused);
-            inner.rests_until = Some(Instant::now() + PAUSE);
+            inner.is_refused = matches!(answer, Err(Failure::Refused));
+            inner.rests_until = match answer {
+                Ok(_) | Err(Failure::Useless) => None,
+                Err(Failure::Refused) => Some(Instant::now() + LONG_PAUSE),
+                Err(Failure::Other) => Some(Instant::now() + PAUSE),
+            };
         }
-        None
+        answer.ok()
     }
 }
 
@@ -185,33 +205,61 @@ fn ask(address: &str, key: &str, body: &str, patience: Duration) -> Result<Strin
     let mut text = String::new();
     let mut reader = reply.into_body().into_reader().take(LONGEST_REPLY);
     reader.read_to_string(&mut text).map_err(|_| Failure::Other)?;
-    line(&text).ok_or(Failure::Other)
+    line(&text).ok_or(Failure::Useless)
 }
 
 /// The command in a reply. Nothing else in it is looked at.
 fn line(reply: &str) -> Option<String> {
     let reply: Value = serde_json::from_str(reply).ok()?;
     let text = reply.pointer("/choices/0/message/content")?.as_str()?;
-    let line = text.trim().lines().next()?.trim_matches(['`', '"', '\'', ' ']);
+    let line = text.trim().lines().next()?.trim_matches(['`', '"', '\'', ' ', '.', '*']);
     // "Open Chrome" is as good as "open Chrome".
     let mut rest = line.chars();
     let line = rest.next()?.to_lowercase().chain(rest).collect::<String>();
-    (is_command(&line) && line.chars().count() <= LONGEST_COMMAND).then_some(line)
+    is_command(&line).then_some(line)
 }
 
-/// Whether it has the shape of a command. `grammar.gbnf` holds the model on the computer to
-/// that, but not this one, and a chatty answer is better replaced than shown as "unknown".
+/// Whether it is a line that `grammar.gbnf` allows. That holds the model on the computer to
+/// its shape, but not this one, and any other answer is work for the one on the computer.
 fn is_command(line: &str) -> bool {
     const WHOLE: [&str; 8] =
         ["list windows", "volume up", "volume down", "mute", "unmute", "time", "date", "none"];
-    const STARTS: [&str; 11] = [
-        "open ", "close ", "switch to ", "check ", "search ", "chatgpt: ", "claude: ",
-        "remember: ", "remind in ", "remind today ", "remind tomorrow ",
-    ];
-    let level = line.strip_prefix("volume ").and_then(|level| level.parse::<u8>().ok());
-    level.is_some_and(|level| level <= 100)
-        || WHOLE.contains(&line)
-        || STARTS.iter().any(|start| line.starts_with(start))
+    let after = |starts: &[&str]| starts.iter().find_map(|start| line.strip_prefix(start));
+    if let Some(name) = after(&["open ", "close ", "switch to ", "check "]) {
+        let is_plain = |c: char| c.is_ascii_alphanumeric() || c == '+' || c == ' ';
+        return name.len() <= 29 && !name.starts_with(' ') && name.chars().all(is_plain);
+    }
+    if let Some(text) = after(&["search ", "chatgpt: ", "claude: ", "remember: "]) {
+        return is_text(text);
+    }
+    if let Some(reminder) = line.strip_prefix("remind ") {
+        return reminder
+            .split_once(": ")
+            .is_some_and(|(when, text)| is_time(when) && is_text(text));
+    }
+    let level = line.strip_prefix("volume ").and_then(|level| number(level, 100));
+    level.is_some() || WHOLE.contains(&line)
+}
+
+fn is_text(text: &str) -> bool {
+    !text.trim().is_empty() && text.chars().count() <= 160 && !text.contains(['=', '|'])
+}
+
+/// "in 10 minutes" or "tomorrow 8:05 am".
+fn is_time(when: &str) -> bool {
+    let words: Vec<_> = when.split(' ').collect();
+    match words[..] {
+        ["in", wait, "minutes" | "hours"] => number(wait, 999).is_some_and(|wait| wait > 0),
+        ["today" | "tomorrow", time, "am" | "pm"] => time.split_once(':').is_some_and(|(h, m)| {
+            number(h, 12).is_some_and(|h| h > 0) && m.len() == 2 && number(m, 59).is_some()
+        }),
+        _ => false,
+    }
+}
+
+fn number(text: &str, most: u16) -> Option<u16> {
+    let is_plain = text.chars().all(|c| c.is_ascii_digit());
+    text.parse().ok().filter(|number| is_plain && *number <= most)
 }
 
 #[cfg(test)]
@@ -286,12 +334,6 @@ mod tests {
             (429, String::new(), State::Resting),
             (500, String::new(), State::Resting),
             (302, String::new(), State::Resting),
-            (200, says("  "), State::Resting),
-            (200, says("Sure! I can help."), State::Resting),
-            (200, says("volume louder"), State::Resting),
-            (200, says("remind friday 7:00 pm: tea"), State::Resting),
-            (200, says(&format!("search {}", "x".repeat(400))), State::Resting),
-            (200, "not JSON".into(), State::Resting),
             (401, String::new(), State::Refused),
             (403, String::new(), State::Refused),
         ] {
@@ -305,6 +347,62 @@ mod tests {
             online.set_key(Some("another".into()));
             assert_eq!(online.state(), State::Ready);
         }
+    }
+
+    #[test]
+    fn a_refusal_may_pass() {
+        let (address, _seen) = server(vec![(403, String::new()), (200, says("mute"))]);
+        let online = at(address);
+        assert_eq!(online.command("hello there", GO), None);
+        online.inner().rests_until = Some(Instant::now());
+        assert_eq!(online.state(), State::Refused, "until it works again");
+        assert_eq!(online.command("hello there", GO).as_deref(), Some("mute"));
+        assert_eq!(online.state(), State::Ready);
+    }
+
+    #[test]
+    fn only_a_whole_command_counts() {
+        for line in [
+            "  ", "Sure! I can help.", "volume louder", "volume 101", "volume +5", "remember: ",
+            "remind friday 7:00 pm: tea", "remind tomorrow tea", "remind today 25:00 pm: tea",
+            "remind today 7:5 pm: tea", "open <b>", "open the Chrome browser for you, sure",
+            "search a=b",
+        ] {
+            let (address, _seen) = server(vec![(200, says(line))]);
+            let online = at(address);
+            assert_eq!(online.command("hello there", GO), None, "{line}");
+            assert_eq!(online.state(), State::Ready, "it isn't NVIDIA that failed");
+        }
+        assert!(!is_command(&format!("search {}", "x".repeat(400))));
+        for line in [
+            "open Notepad++", "volume 100", "remind in 10 minutes: tea", "list windows",
+            "remind tomorrow 8:05 am: బ్యాంకు", "search weather in Pune", "none",
+        ] {
+            assert!(is_command(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_computer_answers_whenever_nvidia_does_not() {
+        let local = || Ok(Some("time".into()));
+        for (status, reply, answer) in [
+            (200, says("mute."), "mute"),
+            (200, says("Sure!"), "time"),
+            (500, String::new(), "time"),
+        ] {
+            let (address, _seen) = server(vec![(status, reply)]);
+            let found = at(address).command_or("hello there", GO, local);
+            assert_eq!(found, Ok(Some(answer.into())));
+        }
+        assert_eq!(Online::new(None).command_or("hello there", GO, local), local());
+        // Stopped while it waits for an answer.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let address = format!("http://{}/", listener.local_addr().expect("its address"));
+        let start = Instant::now();
+        let stopped = || start.elapsed() > Duration::from_millis(200);
+        let nobody = || panic!("the computer isn't asked after a stop");
+        assert_eq!(at(address).command_or("hello there", &stopped, nobody), Ok(None));
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

@@ -1058,9 +1058,7 @@ pub(crate) fn from_command(command: &str, heard: &str, now: &Zoned) -> Option<In
         "\u{0c35}\u{0c26}\u{0c4d}\u{0c26}\u{0c41}", "vaddu", "oddu", "oddhu", " avoid ",
     ];
     let no = [" not ", " nahi", "\u{0928}\u{0939}\u{0940}", " no "];
-    // The verb comes last, but for "please", "sir" or a name.
-    let ends_in_no = lower.split_whitespace().rev().take(3).any(is_telugu_refusal);
-    let refuses = says(&not) || ends_in_no;
+    let refuses = says(&not) || lower.split_whitespace().any(is_telugu_refusal);
     let act = if let Some(change) = change {
         Action::Volume(change)
     } else if let Some(name) = name("open ") {
@@ -1119,23 +1117,31 @@ fn refusal_words(heard: &str) -> String {
     words.filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
-/// "Teravaku" and the polite "teravakandi": don't open.
+/// "Teravaku" and the polite "teravakandi": don't open. The same "-ku" is also "to", as in
+/// "pillalaku", to the children, and "varaku" is "up to".
 fn is_telugu_refusal(word: &str) -> bool {
-    // "Naaku" is "to me", and "vethakandi" is "search, please".
-    let to_someone = [
-        "naku", "naaku", "maku", "maaku", "neeku", "meeku", "ammaku", "nannaku", "నాకు", "మాకు",
-        "నీకు", "మీకు", "అమ్మకు", "నాన్నకు", "manaku", "మనకు",
+    let to = [
+        "naku", "naaku", "maku", "maaku", "neeku", "meeku", "ammaku", "nannaku", "manaku",
+        "varaku", "varuku", "bayataku", "మనకు", "వరకు", "బయటకు",
     ];
+    let to_ends = ["lalaku", "ulaku", "kkadaku", "క్కడకు"];
+    // "Vethakandi" is "search, please".
     let search = ["vetak", "vethak", "వెతక"].iter().any(|start| word.starts_with(start));
-    let press = ["nokku", "nokkandi", "నొక్కు", "వెతుకు", "vetuku", "vethuku"].contains(&word);
-    let ends = ["aku", "akandi", "akura", "\u{0c15}\u{0c41}", "\u{0c15}\u{0c02}\u{0c21}\u{0c3f}"];
-    // "20కు" is "to 20".
-    let number = word.starts_with(|c: char| c.is_numeric());
-    !number
-        && !search
-        && !press
-        && !to_someone.contains(&word)
-        && ends.iter().any(|end| word.ends_with(end))
+    if to.contains(&word) || search || to_ends.iter().any(|end| word.ends_with(end)) {
+        return false;
+    }
+    if ["aku", "akandi", "akura", "odhu", "vaddhu"].iter().any(|end| word.ends_with(end)) {
+        return true;
+    }
+    // In Telugu letters a verb's last consonant comes right before it, without a sign:
+    // "తెరవకు" against "క్రోమ్\u{200c}కు", "20కు" and "నాకు". "పిల్లలకు" is a plural.
+    let stem = ["కు", "కండి", "కురా"].iter().find_map(|end| word.strip_suffix(end));
+    stem.is_some_and(|stem| {
+        let mut last = stem.chars().rev();
+        let is_verb = matches!(last.next(), Some('\u{0c15}'..='\u{0c39}'));
+        let is_plural = stem.ends_with('ల') && last.next() != Some('\u{0c4d}');
+        is_verb && !is_plural
+    })
 }
 
 fn suggested(action: Action) -> Option<Intent> {
@@ -1652,11 +1658,24 @@ mod tests {
     }
 
     #[test]
-    fn a_telugu_number_is_no_refusal() {
+    fn telugu_refusals_differ_from_to() {
         let now = Zoned::now();
         let quieter = "వాల్యూమ్ 20కు తగ్గించు";
         let found = from_command("volume 20", quieter, &now);
         assert_eq!(found, Some(Intent::Act(Action::Volume(Volume::Set(20)))));
-        assert_eq!(from_command("open Chrome", "chrome teravaku", &now), None);
+        for heard in [
+            "volume ni 50 varaku penchu", "వాల్యూమ్ 50 వరకు పెంచు", "వాల్యూమ్ 20 కు తగ్గించు",
+            "క్రోమ్\u{200c}కు మారు", "క్రోమ్కు మారు", "పిల్లలకు క్రోమ్ కావాలి", "pillalaku chrome kavali",
+            "క్రోమ్ మీద నొక్కండి",
+        ] {
+            assert!(from_command("open Chrome", heard, &now).is_some(), "{heard}");
+        }
+        for heard in [
+            "chrome teravaku", "chrome teravaku ra babu please", "chrome teravaddhu",
+            "chrome open cheyyavaddhu", "chrome open cheyyodhu", "క్రోమ్ తెరవకు", "క్రోమ్ తెరవకండి",
+            "chrome open cheyyaku ippudu nenu pani lo unnanu", "క్రోమ్ ఓపెన్ చేయకురా",
+        ] {
+            assert_eq!(from_command("open Chrome", heard, &now), None, "{heard}");
+        }
     }
 }

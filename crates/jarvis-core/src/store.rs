@@ -205,11 +205,15 @@ fn match_any(text: &str) -> String {
     words.take(30).map(|word| format!("\"{word}\"")).collect::<Vec<_>>().join(" OR ")
 }
 
-/// A key by its usual beginning, for a word long enough to be one.
-fn is_key(word: &str) -> bool {
-    let word = word.trim_start_matches(|c: char| !c.is_alphanumeric());
+/// Whether a text holds a key, by its usual beginning, length and digits.
+fn has_key(text: &str) -> bool {
     let starts = ["nvapi-", "sk-", "ghp_", "github_pat_", "AKIA", "xoxb-", "gsk_", "AIza"];
-    word.len() >= 16 && starts.iter().any(|start| word.starts_with(start))
+    text.split(|c: char| !c.is_ascii_alphanumeric() && !"-_".contains(c)).any(|word| {
+        let word = word.trim_start_matches(['-', '_']);
+        word.len() >= 16
+            && word.contains(|c: char| c.is_ascii_digit())
+            && starts.iter().any(|start| word.starts_with(start))
+    })
 }
 
 fn looks_secret(text: &str) -> bool {
@@ -217,7 +221,7 @@ fn looks_secret(text: &str) -> bool {
     ["password", "passcode", "passphrase", "api key", "secret key", "private key", "pin is", "cvv"]
         .iter()
         .any(|word| lower.contains(word))
-        || text.split_whitespace().any(is_key)
+        || has_key(text)
 }
 
 impl Store {
@@ -557,7 +561,7 @@ pub fn check_prompt(prompt: &str) -> Result<()> {
         return refuse(format!("A request can be up to {MAX_PROMPT_CHARS} characters."));
     }
     // Before it reaches the history, a web search or a language model.
-    if prompt.split(|c: char| c.is_whitespace() || "=:,;".contains(c)).any(is_key) {
+    if has_key(prompt) {
         return refuse(
             "That holds a secret key, so I didn't use or save it. An NVIDIA key belongs in \
              Settings.",
@@ -699,11 +703,14 @@ mod tests {
         assert!(store.recall("java", 5).expect("found").is_empty());
         assert_eq!(store.recall("", 5).expect("found").len(), 1);
         for text in [
-            "use this API key nvapi-abcDEF123456", "\"nvapi-abcDEF123456\"", "key=sk-abcDEF1234567",
+            "use this API key nvapi-abcDEF123456", "\"nvapi-abcDEF123456\"",
+            "key=sk-abcDEF1234567", "key/nvapi-abcDEF123456", "mykey->nvapi-abcDEF123456",
+            "key|nvapi-abcDEF123456",
         ] {
             assert!(check_prompt(text).is_err(), "{text}");
         }
         assert!(check_prompt("what is an nvapi- key").is_ok());
+        assert!(check_prompt("search for sk-learn-pipeline").is_ok());
         assert!(store.remember("my password is hunter2").is_err());
     }
 

@@ -299,6 +299,10 @@ test("the NVIDIA key is saved, never shown again, and can be removed", async () 
   expect(bridge.invoke).toHaveBeenCalledWith("set_online_key", { key: "nvapi-made-up" });
   expect(field).toHaveProperty("value", "");
   expect(await screen.findByText(/takes over by itself/)).toBeTruthy();
+  online = "refused";
+  data = { ...data };
+  await act(async () => on("changed")());
+  expect(await screen.findByText(/doesn't accept this key/)).toBeTruthy();
   online = "off";
   await press("Remove key");
   expect(bridge.invoke).toHaveBeenCalledWith("set_online_key", { key: "" });

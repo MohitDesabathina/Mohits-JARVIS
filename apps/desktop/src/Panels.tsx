@@ -74,10 +74,11 @@ const ONLINE = {
 };
 
 /** The one place for the NVIDIA key. It is never shown again after it is saved. */
-function OnlineAi({ act }: Pick<Props, "act">) {
+function OnlineAi({ data, act }: Pick<Props, "data" | "act">) {
   const [state, setState] = useState<Online>("off");
   const [key, setKey] = useState("");
-  useEffect(() => act(api.online().then(setState)), [act]);
+  // Again after every request, which may have found it down.
+  useEffect(() => act(api.online().then(setState)), [act, data]);
   const save = (value: string) => {
     setKey("");
     act(api.setOnlineKey(value).then(api.online).then(setState));
@@ -177,7 +178,7 @@ export function Settings({
           It runs only on this PC and lets JARVIS understand freer wording.
         </p>
       )}
-      <OnlineAi act={act} />
+      <OnlineAi data={data} act={act} />
       <label className="switch">
         <input type="checkbox" checked={aloud} onChange={(e) => setAloud(e.target.checked)} />
         Read every answer aloud, not only when I speak

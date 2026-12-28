@@ -51,10 +51,7 @@ struct BothMinds {
 }
 impl Interpreter for BothMinds {
     fn command(&self, text: &str, stopped: &dyn Fn() -> bool) -> Reply<Option<String>> {
-        if let Some(line) = self.online.command(text, stopped) {
-            return Ok(Some(line));
-        }
-        if stopped() { Ok(None) } else { self.local.command(text, stopped) }
+        self.online.command_or(text, stopped, || self.local.command(text, stopped))
     }
 }
 
