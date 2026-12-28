@@ -211,14 +211,49 @@ pub fn parse(text: &str) -> Option<Side> {
 
 /// Typing goes on after what is there already.
 const GO_ON: &[&str] = &[
-    "continue typing", "keep typing", "carry on typing", "resume typing", "go on typing",
-    "finish typing", "continue typing from where you stopped", "continue from where you stopped",
-    "continue where you stopped", "continue where you left off",
+    "continue typing", "continue the typing", "keep typing", "carry on typing", "resume typing",
+    "go on typing", "finish typing", "continue typing from where you stopped",
+    "continue from where you stopped", "continue where you stopped", "continue where you left off",
     "continue from where you left off", "start typing from where you stopped",
     "टाइप करना जारी रखो", "टाइपिंग जारी रखो", "आगे टाइप करो", "जहां रुके थे वहां से टाइप करो",
     "type karna jaari rakho", "typing jaari rakho", "aage type karo",
     "jahan ruke the wahan se type karo", "టైప్ చేయడం కొనసాగించు", "టైపింగ్ కొనసాగించు", "ఆపిన చోటు నుండి టైప్ చేయి",
     "type cheyadam konasaginchu", "typing konasaginchu", "aapina chotu nundi type cheyyi",
+];
+
+/// These don't say what to check, but nothing else that JARVIS does can be meant.
+const CHECK_IT: &[&str] = &[
+    "check if everything is correct",
+    "check if everything is right",
+    "check that everything is correct",
+    "is everything correct",
+    "is everything right",
+    "check your work",
+    "double check your work",
+    "check if anything is missing",
+    "check if something is missing",
+    "is anything missing",
+    "did you miss anything",
+    "did you miss any line",
+    "did you miss any lines",
+    "did you make any mistakes",
+    "verify the text",
+    "check the text",
+    "check if both are same",
+    "check if both are the same",
+    "check whether both are same",
+    "check whether both are the same",
+    "sab sahi hai kya check karo",
+    "check karo sab sahi hai ya nahi",
+    "check karo sab sahi hai kya",
+    "सब सही है क्या चेक करो",
+    "चेक करो सब सही है या नहीं",
+    "चेक करो कि सब सही है या नहीं",
+    "anni correct ga unnaya check cheyyi",
+    "antha correct ga unda check cheyyi",
+    "antha sarigga unda check cheyyi",
+    "అన్నీ కరెక్ట్ గా ఉన్నాయా చెక్ చెయ్యి",
+    "అంతా సరిగ్గా ఉందా చెక్ చెయ్యి",
 ];
 
 /// "Check if everything typed is correct", in one language. As above, every word must
@@ -237,13 +272,13 @@ const CHECKS: [Check; 3] = [
     Check {
         asks: &[
             "check", "recheck", "double-check", "verify", "compare", "confirm", "did", "is", "are",
-            "does", "has",
+            "does", "has", "double", "make",
         ],
         whether: &[
             "correct", "correctly", "same", "match", "matches", "mistake", "mistakes", "error",
             "errors", "missing", "missed", "difference", "differences", "different", "accurate",
-            "accurately", "properly", "wrong", "exactly", "verify", "compare", "against", "typed",
-            "types", "typing", "copied",
+            "accurately", "properly", "wrong", "exactly", "verify", "compare", "against", "typo",
+            "typos",
         ],
         about: &[
             "typed", "types", "type", "typing", "copied", "copying", "windows", "notepads",
@@ -254,14 +289,14 @@ const CHECKS: [Check; 3] = [
             "all", "it", "you", "i", "or", "not", "no", "any", "anything", "there", "for", "of",
             "in", "on", "with", "against", "to", "from", "as", "both", "two", "text", "lines",
             "words", "what", "what's", "was", "were", "been", "have", "left", "right", "side",
-            "screen", "page", "one", "again", "once", "is", "are", "notepad++", "each", "other",
-            "into", "between", "work", "your", "up", "a", "letter", "line", "every", "character",
+            "one", "sure", "check", "again", "once", "is", "are", "notepad++", "each", "other",
+            "into", "between", "work", "your", "up", "letter", "line", "every", "character",
         ],
     },
     Check {
         asks: &[
             "चेक", "जांच", "जांचो", "जांचें", "देखो", "मिलाओ", "मिलान", "check", "jaanch", "jaancho",
-            "janch", "dekho", "milao", "milaan", "verify", "compare",
+            "janch", "dekho", "milao", "milaan", "verify", "compare", "kya", "क्या",
         ],
         whether: &[
             "सही", "गलत", "गलती", "ठीक", "बराबर", "एक", "फर्क", "मिलाओ", "मिलान", "sahi", "galat",
@@ -286,7 +321,8 @@ const CHECKS: [Check; 3] = [
     Check {
         asks: &[
             "చెక్", "చూడు", "చూడండి", "పోల్చు", "పోల్చి", "సరిచూడు", "check", "choodu", "chudu", "polchu",
-            "polchi", "sarichoodu", "verify", "compare",
+            "polchi", "sarichoodu", "verify", "compare", "unda", "unnaya", "ayinda", "ఉందా", "ఉన్నాయా",
+            "అయిందా",
         ],
         whether: &[
             "సరిగ్గా", "సరిగా", "కరెక్ట్", "కరెక్ట్గా", "తప్పు", "తప్పులు", "ఒకేలా", "పోల్చు", "పోల్చి", "సరిచూడు", "తేడా",
@@ -317,6 +353,16 @@ pub fn parse_check(text: &str) -> Option<Side> {
     }
     let is = |list: &[&str], word: &str| list.iter().any(|w| crate::indic::plain(w) == word);
     let has = |list: &[&str]| words.iter().any(|word| is(list, word));
+    if is(CHECK_IT, &text) {
+        return Some(Side::Right);
+    }
+    // "Check what you typed" is enough, but "is typing work" asks something else.
+    let typing = matches!(words[0], "check" | "recheck" | "verify" | "double" | "double-check")
+        && has(&["typed", "types", "typing", "copied"]);
+    // "Windows" alone may be the system.
+    let system = words.iter().enumerate().any(|(at, word)| {
+        *word == "windows" && (at == 0 || !["the", "both", "two"].contains(&words[at - 1]))
+    });
     let checks = CHECKS.iter().enumerate().any(|(number, check)| {
         let known = [check.asks, check.whether, check.about, check.others];
         let begins = number > 0
@@ -325,7 +371,8 @@ pub fn parse_check(text: &str) -> Option<Side> {
         let sides = [&["left", "ఎడమ", "edama"][..], &["right", "కుడి", "kudi"]];
         begins
             && has(check.asks)
-            && has(check.whether)
+            && (has(check.whether) || number == 0 && typing)
+            && !(number == 0 && system)
             && (has(check.about) || sides.iter().all(|side| has(side)))
             && words.iter().all(|word| known.iter().any(|list| is(list, word)))
     });
@@ -389,8 +436,8 @@ mod tests {
     #[test]
     fn goes_on_typing() {
         for text in [
-            "Continue typing", "continue from where you stopped", "टाइप करना जारी रखो",
-            "aage type karo", "టైప్ చేయడం కొనసాగించు", "typing konasaginchu",
+            "Continue typing", "continue the typing", "continue from where you stopped",
+            "टाइप करना जारी रखो", "aage type karo", "టైప్ చేయడం కొనసాగించు", "typing konasaginchu",
         ] {
             assert_eq!(parse(text), Some(Side::Right), "{text}");
         }
@@ -422,6 +469,19 @@ mod tests {
             "రెండు విండోలు పోల్చు",
             "antha correct ga type ayinda check cheyyi",
             "right window choosi anni sarigga type ayyaya ledo check cheyyi",
+            "check if everything is correct",
+            "is everything correct?",
+            "make sure everything is typed correctly",
+            "double check the typing",
+            "check the typing for typos",
+            "check your work",
+            "did you miss any lines?",
+            "check whether both are same",
+            "sab sahi hai kya check karo",
+            "sab sahi type hua kya",
+            "type sahi hua kya",
+            "anni correct ga unnaya check cheyyi",
+            "typing correct ga unda",
         ] {
             assert_eq!(parse_check(text), Some(Side::Right), "{text}");
             assert_eq!(parse(text), None, "{text}");
@@ -432,8 +492,10 @@ mod tests {
     #[test]
     fn other_checks_are_not_about_the_typing() {
         for text in [
-            "check", "check the weather", "check my email", "check the right window",
-            "check notepad", "is notepad open", "is it correct",
+            "check", "check the weather", "check windows for errors",
+            "check for errors in windows", "is typing work", "are windows the same",
+            "is a typed letter different from a page", "make sure", "check my email",
+            "check the right window", "check notepad", "is notepad open", "is it correct",
             "is the earth the same as the moon", "compare iPhone and Android", "verify my account",
             "look at the right window", "check if my essay is correct",
             "type everything correctly", "चेक करो", "मौसम देखो", "window dekho", "చెక్ చెయ్యి", "",

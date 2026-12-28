@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use jarvis_core::retype::Side;
 
-use crate::follow::Follower;
+use crate::follow::{Follower, Goal};
 
 /// UTF-16 units in one block. Larger ones are faster, but a stop waits for the
 /// block under way.
@@ -163,7 +163,7 @@ pub fn compare(copy: &[u16], source: &[u16], copy_is: Side) -> Result<String, St
              matches."
         ));
     }
-    let mut follower = Follower::new(&String::from_utf16_lossy(copy), true, 0);
+    let mut follower = Follower::new(&String::from_utf16_lossy(copy), Goal::Exact, 0);
     follower.add(&String::from_utf16_lossy(source))?;
     follower.finish()?;
     if follower.differences.none() {

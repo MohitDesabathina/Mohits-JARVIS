@@ -31,14 +31,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetCursorPos, GetWindowDisplayAffinity, GetWindowRect,
-    PW_RENDERFULLCONTENT, SetCursorPos, SetForegroundWindow, WDA_NONE, WindowFromPoint,
+    GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowDisplayAffinity,
+    GetWindowRect, PW_RENDERFULLCONTENT, SetCursorPos, SetForegroundWindow, WDA_NONE,
+    WindowFromPoint,
 };
 use windows::core::h;
 
 use super::fonts::Sheet;
 use super::told;
-use crate::follow::Follower;
+use crate::follow::{Differences, Follower, Goal};
 use crate::letters::Letters;
 use crate::picture::{self, End, Picture, Strip, View, Word, Writer};
 use crate::retype::{self, Page, Typist, counted};
@@ -69,8 +70,10 @@ const STOPPED: &str = "You stopped this.";
 
 /// Nobody may have used the mouse or keyboard for this long before scrolling goes on.
 const HANDS_OFF: Duration = Duration::from_secs(3);
-/// How long to wait for that.
+/// How long one run may wait for that in all.
 const PAUSE: Duration = Duration::from_secs(600);
+/// How long the window may stay covered when nobody uses the computer.
+const COVER: Duration = Duration::from_secs(60);
 /// What a window shows under the mouse may take this long to look as before.
 const SETTLE: Duration = Duration::from_secs(3);
 /// How far the mouse may drift.
@@ -218,6 +221,10 @@ struct Wheel {
     window: HWND,
     at: POINT,
     before: POINT,
+    /// Whether all of the window must be seen, and not only the place of the mouse.
+    whole: bool,
+    /// How long this has waited for the person so far.
+    waited: Duration,
     /// Whether each step is an event of its own. One event for all is faster, but some
     /// apps take it as one step.
     step_by_step: bool,
@@ -233,25 +240,31 @@ impl Wheel {
             // wheel still reaches most windows.
             let _ = SetForegroundWindow(window);
         }
-        let wheel = Self { window, at, before, step_by_step: false };
+        let wheel =
+            Self { window, at, before, whole: false, waited: Duration::ZERO, step_by_step: false };
         // SAFETY: takes no pointers.
         unsafe { SetCursorPos(at.x, at.y) }.map_err(told)?;
         Ok(wheel)
     }
 
-    /// Whether the mouse was moved away, or the window is covered there.
-    fn is_taken(&self) -> Result<bool, String> {
+    /// Whether the mouse is where this put it.
+    fn is_held(&self) -> Result<bool, String> {
         let mut now = POINT::default();
         // SAFETY: the pointer is a live local.
         unsafe { GetCursorPos(&raw mut now) }.map_err(told)?;
-        let moved = (now.x - self.at.x).abs() > DRIFT || (now.y - self.at.y).abs() > DRIFT;
-        Ok(moved || !self.is_clear())
+        Ok((now.x - self.at.x).abs() <= DRIFT && (now.y - self.at.y).abs() <= DRIFT)
     }
 
-    /// Whether the window can be seen where the mouse belongs.
+    /// Whether the window can be seen where that matters.
     fn is_clear(&self) -> bool {
-        // SAFETY: takes no pointers.
-        unsafe { GetAncestor(WindowFromPoint(self.at), GA_ROOT) == self.window }
+        let mut place = RECT::default();
+        // SAFETY: the pointer is a live local.
+        unsafe {
+            GetAncestor(WindowFromPoint(self.at), GA_ROOT) == self.window
+                && (!self.whole
+                    || GetWindowRect(self.window, &raw mut place).is_ok()
+                        && super::panes::is_in_front(self.window, place))
+        }
     }
 
     /// Puts the mouse back once nobody has used the computer for a moment. It leaves the
@@ -265,14 +278,12 @@ impl Wheel {
         };
         let started = Instant::now();
         let (mut last, mut since) = (last_input(), Instant::now());
-        loop {
+        let done = loop {
             if stop.load(Ordering::Relaxed) {
-                return Err(STOPPED.into());
+                break Err(STOPPED.to_string());
             }
-            if started.elapsed() > PAUSE {
-                return Err("The mouse was in use or the window was covered for 10 minutes, so \
-                            I stopped."
-                    .into());
+            if self.waited + started.elapsed() > PAUSE {
+                break Err("You used the computer for 10 minutes, so I stopped.".into());
             }
             let now = last_input();
             if now != last {
@@ -281,11 +292,16 @@ impl Wheel {
             if since.elapsed() >= HANDS_OFF {
                 self.at = middle(self.window)?; // It may have been put elsewhere.
                 if self.is_clear() {
-                    break;
+                    break Ok(());
+                }
+                if since.elapsed() >= COVER {
+                    break Err(COVERED.into());
                 }
             }
             thread::sleep(Duration::from_millis(100));
-        }
+        };
+        self.waited += started.elapsed();
+        done?;
         // SAFETY: the pointer is a live local.
         unsafe {
             GetCursorPos(&raw mut self.before).map_err(told)?;
@@ -332,8 +348,11 @@ impl Wheel {
 
 impl Drop for Wheel {
     fn drop(&mut self) {
-        // SAFETY: takes no pointers. Fails only if Windows is locked.
-        let _ = unsafe { SetCursorPos(self.before.x, self.before.y) };
+        // A mouse that the person has moved stays where it is.
+        if self.is_held().unwrap_or(false) {
+            // SAFETY: takes no pointers. Fails only if Windows is locked.
+            let _ = unsafe { SetCursorPos(self.before.x, self.before.y) };
+        }
     }
 }
 
@@ -351,21 +370,37 @@ struct Watched<'a> {
 
 impl<'a> Watched<'a> {
     fn new(window: HWND, is_browser: bool, stop: &'a AtomicBool) -> Result<Self, String> {
-        let wheel = Wheel::over(window)?;
+        let mut wheel = Wheel::over(window)?;
+        // It may take a moment to come to the front.
+        let started = Instant::now();
+        while !wheel.is_clear() {
+            if started.elapsed() > Duration::from_secs(1) {
+                return Err(format!("{COVERED} Move that away, then ask again."));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
         let camera = Camera::new(window)?;
+        wheel.whole = camera.from_screen;
         let asked = is_browser.then(|| Rc::new(Cell::new(Instant::now())));
         Ok(Self { camera, wheel, started: Instant::now(), stop, asked, seen: None })
     }
 
-    /// Lets the person use the mouse, then goes on if the window still shows the same.
+    /// Lets the person use the computer, then goes on if the window still shows the same.
     fn pause(&mut self) -> Result<(), String> {
         self.wheel.wait_for_hands_off(self.stop)?;
         let Some(before) = self.seen.take() else { return Ok(()) };
-        let back = Instant::now();
+        let mut back = Instant::now();
         while back.elapsed() < SETTLE {
-            let now = self.look()?;
-            if !picture::moved(&before, &now, before.whole()) {
-                return Ok(());
+            match self.camera.shoot() {
+                Err(why) if why == COVERED => {
+                    self.wheel.wait_for_hands_off(self.stop)?;
+                    back = Instant::now();
+                }
+                now => {
+                    if !picture::moved(&before, &now?, before.whole()) {
+                        return Ok(());
+                    }
+                }
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -385,12 +420,18 @@ impl View for Watched<'_> {
             }
             asked.set(Instant::now());
         }
-        let picture = self.camera.shoot()?;
+        let picture = match self.camera.shoot() {
+            Err(why) if why == COVERED => {
+                self.pause()?;
+                self.camera.shoot()?
+            }
+            picture => picture?,
+        };
         self.seen = Some(picture.clone());
         Ok(picture)
     }
     fn turn(&mut self, steps: i32) -> Result<(), String> {
-        if self.wheel.is_taken()? {
+        if !self.wheel.is_held()? || !self.wheel.is_clear() {
             self.pause()?;
         }
         self.wheel.turn(steps)
@@ -402,7 +443,8 @@ impl View for Watched<'_> {
         thread::sleep(time);
     }
     fn now(&self) -> Duration {
-        self.started.elapsed()
+        // Waiting for the person isn't the window being slow.
+        self.started.elapsed().saturating_sub(self.wheel.waited)
     }
 }
 
@@ -660,19 +702,21 @@ impl<'a, P: Page> Desk<'a, P> {
 }
 
 /// Reads everything from here on and gives it to the desk.
-fn read_all<P: Page>(
-    window: HWND,
-    desk: &mut Desk<'_, P>,
-    is_browser: bool,
-    stop: &AtomicBool,
-) -> Result<End, String> {
+fn read_all<P: Page>(view: &mut Watched<'_>, desk: &mut Desk<'_, P>) -> Result<End, String> {
     // What was seen before the scrolling ended early is typed. After trouble with typing
     // or recognising, no more is, because that would leave a hole.
-    match scroll_through(window, desk, is_browser, stop) {
+    match scroll_through(view, desk) {
         Ok(end) => desk.finish().map(|()| end),
         Err(Trouble::Desk(why)) => Err(why),
         Err(Trouble::Window(why)) if why == STOPPED => Err(why),
         Err(Trouble::Window(why)) => {
+            // SAFETY: takes no pointers.
+            let in_front = unsafe { GetForegroundWindow() } == view.camera.window;
+            let why = if why.contains("stopped answering") && !in_front {
+                format!("{why} It may only scroll in front, so click it before you ask again.")
+            } else {
+                why
+            };
             Err(desk.finish().err().map_or(why.clone(), |other| format!("{why} {other}")))
         }
     }
@@ -690,7 +734,7 @@ pub fn type_what_shows<P: Page>(
     let to = from.other();
     let goes_on = !there.is_empty();
     let text = if goes_on {
-        let follower = Follower::new(&String::from_utf16_lossy(&there), false, ABOVE_TO_GO_ON);
+        let follower = Follower::new(&String::from_utf16_lossy(&there), Goal::GoOn, ABOVE_TO_GO_ON);
         if follower.is_empty() {
             retype::check_empty(target, to)?;
         }
@@ -699,7 +743,9 @@ pub fn type_what_shows<P: Page>(
         Use::Type(Typist::new(target, to, stop)?)
     };
     let mut desk = Desk::new(text, LARGER, stop)?;
-    let end = read_all(window, &mut desk, is_browser, stop);
+    // It also serves for the check, so the mouse is taken only once.
+    let mut view = Watched::new(window, is_browser, stop)?;
+    let end = read_all(&mut view, &mut desk);
     let (source, target_name) = (from.name(), to.name());
     let end = end.map_err(|why| {
         let so_far = desk.text.so_far().unwrap_or_default();
@@ -724,12 +770,22 @@ pub fn type_what_shows<P: Page>(
              {target_name} one.{how}"
         )
     };
-    let checked =
-        target.read().and_then(|text| check_what_shows(window, &text, from, is_browser, stop));
-    Ok(match checked {
-        Ok(said) => format!("{done} Then I read the {source} window again to check. {said}"),
-        Err(why) => format!("{done} But I couldn't finish checking them. {why}"),
-    })
+    let typed = target.read();
+    let checked = typed.and_then(|text| check(&mut view, &text, end == End::Scrolled, stop));
+    match checked {
+        // After going on, a hole would be the worst mistake, so this isn't called done.
+        Ok(found) if goes_on && found.missing + found.extra > 0 => {
+            Err(format!("{done} But it isn't right. {}", said(&found, from)))
+        }
+        Ok(found) => Ok(format!(
+            "{done} Then I read the {source} window again to check. {}",
+            said(&found, from)
+        )),
+        Err(why) if goes_on => Err(format!(
+            "{done} But I couldn't finish checking it, so look at the place where I went on. {why}"
+        )),
+        Err(why) => Ok(format!("{done} But I couldn't finish checking them. {why}")),
+    }
 }
 
 /// Reads the window from its beginning and compares that with what was typed.
@@ -740,28 +796,48 @@ pub fn check_what_shows(
     is_browser: bool,
     stop: &AtomicBool,
 ) -> Result<String, String> {
-    let follower = Follower::new(&String::from_utf16_lossy(typed), false, ABOVE);
+    let mut view = Watched::new(window, is_browser, stop)?;
+    check(&mut view, typed, false, stop).map(|found| said(&found, from))
+}
+
+/// `scrolls` is whether the window did so before.
+fn check(
+    view: &mut Watched<'_>,
+    typed: &[u16],
+    scrolls: bool,
+    stop: &AtomicBool,
+) -> Result<Differences, String> {
+    let follower = Follower::new(&String::from_utf16_lossy(typed), Goal::Check, ABOVE);
+    if follower.is_empty() {
+        return Err("There are only empty lines to check.".into());
+    }
     let mut desk: Desk<'_, NoPage> =
         Desk::new(Use::Check(Box::new(follower)), LARGER_TO_CHECK, stop)?;
-    {
-        let mut view = Watched::new(window, is_browser, stop)?;
-        // Some apps take many steps at once as one.
-        view.turn_step_by_step();
-        picture::to_beginning(&mut view)?;
+    // Some apps take many steps at once as one. And where the window was left doesn't
+    // matter any more.
+    (view.wheel.step_by_step, view.seen) = (true, None);
+    if !picture::to_beginning(view)? && scrolls {
+        return Err("That window stopped answering.".into());
     }
-    read_all(window, &mut desk, is_browser, stop)?;
+    view.wheel.step_by_step = false;
+    read_all(view, &mut desk)?;
     let Use::Check(follower) = desk.text else { return Err("Nothing was compared.".into()) };
-    let found = &follower.differences;
+    Ok(follower.differences)
+}
+
+fn said(found: &Differences, from: Side) -> String {
+    const NOT_SEEN: &str = "I can't check spaces at the start of a line and empty lines this way";
     let (source, target) = (from.name(), from.other().name());
     let mut said = if found.none() {
         format!(
-            "Both readings are the same for all {}. A mistake that I make both times isn't \
-             found, so look at what matters yourself.",
+            "Both readings have the same words in all {}. {NOT_SEEN}, or find a mistake that I \
+             make both times, so look at what matters yourself.",
             counted(found.same, "line")
         )
     } else {
         format!(
-            "Not everything matches: {} I may have misread either time, so look at those lines.",
+            "Not everything matches: {} I may have misread either time, so look at those lines. \
+             {NOT_SEEN}.",
             found.said(target, source)
         )
     };
@@ -771,7 +847,7 @@ pub fn check_what_shows(
             " The {source} window also has {above} above the place where the typed text begins."
         );
     }
-    Ok(said)
+    said
 }
 
 /// For a desk that types nothing.
@@ -794,17 +870,11 @@ enum Trouble {
     Desk(String),
 }
 
-fn scroll_through<P: Page>(
-    window: HWND,
-    desk: &mut Desk<'_, P>,
-    is_browser: bool,
-    stop: &AtomicBool,
-) -> Result<End, Trouble> {
-    let mut view = Watched::new(window, is_browser, stop).map_err(Trouble::Window)?;
-    let asked = view.asked.clone();
+fn scroll_through<P: Page>(view: &mut Watched<'_>, desk: &mut Desk<'_, P>) -> Result<End, Trouble> {
+    let (window, asked) = (view.camera.window, view.asked.clone());
     let mut held = Held(VecDeque::new());
     let mut trouble = None;
-    let end = picture::read(&mut view, |strip| {
+    let end = picture::read(view, |strip| {
         held.0.push_back((Instant::now(), strip));
         let checked = asked.as_ref().map_or_else(Instant::now, |asked| asked.get());
         while let Some(strip) = held.next_before(checked) {
@@ -818,7 +888,7 @@ fn scroll_through<P: Page>(
     if end.as_ref().is_err_and(|why| why == ASSISTANT || why == STOPPED) {
         return end.map_err(Trouble::Window);
     }
-    if is_browser && super::document::may_show_assistant(window) {
+    if asked.is_some() && super::document::may_show_assistant(window) {
         return Err(Trouble::Window(ASSISTANT.into()));
     }
     for (_, strip) in held.0 {

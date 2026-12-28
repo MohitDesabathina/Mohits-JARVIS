@@ -475,29 +475,37 @@ const CLIMB: Duration = Duration::from_secs(600);
 /// How often in a row nothing may move there. Empty pages look alike too.
 const AT_TOP: usize = 3;
 
-/// Scrolls up until nothing moves any more.
-pub fn to_beginning(view: &mut impl View) -> Result<(), String> {
+/// Scrolls up until nothing moves any more. `false` if the window doesn't scroll at all.
+pub fn to_beginning(view: &mut impl View) -> Result<bool, String> {
     let mut now = view.look()?;
     let mut reader = Reader { view, answer: Duration::from_millis(100) };
     let whole = now.whole();
+    // Something that keeps turning by itself is small.
+    let small = (now.pixels.len() / 200).min(2_000);
     let started = reader.view.now();
-    let (mut steps, mut still) = (40, 0);
+    let (mut steps, mut still, mut scrolls) = (40, 0, false);
     while still < AT_TOP {
         if reader.view.now() - started > CLIMB {
             return Err("I couldn't get to the beginning of that text.".into());
         }
         reader.view.turn(-steps)?;
         let next = reader.after(&now, whole, PATIENCE)?;
-        // Something that keeps turning by itself is small.
-        if next.as_ref().is_some_and(|next| changed(&now, next, whole) * 200 > now.pixels.len()) {
-            still = 0;
+        if next.as_ref().is_some_and(|next| changed(&now, next, whole) > small) {
+            (still, scrolls) = (0, true);
             steps = (steps * 2).min(200);
         } else {
             still += 1;
         }
         now = next.unwrap_or(now);
     }
-    Ok(())
+    // At the beginning it still scrolls down. A window that stopped answering doesn't.
+    reader.view.turn(1)?;
+    let Some(below) = reader.after(&now, whole, PATIENCE)? else {
+        return if scrolls { Err("That window stopped answering.".into()) } else { Ok(false) };
+    };
+    reader.view.turn(-1)?;
+    reader.after(&below, whole, PATIENCE)?;
+    Ok(true)
 }
 
 /// Scrolls from what is in view to the end, and hands over every row once.
@@ -1162,9 +1170,15 @@ mod tests {
             let mut fake = Fake::of(&lines[..if lazy { 200 } else { 700 }]);
             fake.at = fake.page.height - fake.seen;
             (fake.lazy, fake.spinner) = (lazy, spinner);
-            to_beginning(&mut fake).expect("there");
+            assert_eq!(to_beginning(&mut fake), Ok(true));
             assert_eq!(fake.at, 0, "{lazy} {spinner:?}");
         }
+        let mut fake = Fake::of(&lines);
+        (fake.at, fake.frozen_after) = (5000, 2);
+        assert!(to_beginning(&mut fake).is_err(), "It stopped answering on the way.");
+        let mut fake = Fake::of(&lines);
+        fake.frozen_after = 0;
+        assert_eq!(to_beginning(&mut fake), Ok(false));
     }
 
     #[test]

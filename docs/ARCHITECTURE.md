@@ -60,8 +60,10 @@ From pictures, `picture.rs` takes what moved when the wheel turned as the text, 
 finds how many rows it moved by. It cuts between lines, so each row is read once, by
 Windows' own text recognition, on this computer. Three readers work while the window
 scrolls on. It starts from what is in view. If the person uses the mouse or covers the
-window, it waits until nobody has touched the computer for 3 seconds, for 10 minutes at
-most. It goes on only if the window then looks as it did before.
+window, it waits until nobody has touched the computer for 3 seconds. It waits 10 minutes
+at most in one run, and one minute for a window that stays covered. It goes on only if
+the window then looks as it did before, and never brings it back to the front, because
+the person may be typing elsewhere.
 
 Every text is checked once it is typed, and "check if everything typed is correct" does
 the same later. An exact text is compared whole. For a picture, the window is scrolled to
