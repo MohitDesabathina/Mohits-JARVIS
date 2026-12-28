@@ -522,17 +522,32 @@ struct Letter {
     word: usize,
 }
 
-/// The letters and digits of a line. Spaces and signs matter only between two digits,
-/// because recognition often loses or adds others.
+/// The letters and digits of a line. Recognition often loses or adds spaces and signs, so
+/// those matter only between two digits, as a plus or minus, or as a box that is ticked.
 fn letters(line: &str) -> Vec<Letter> {
     let mut letters: Vec<Letter> = Vec::new();
+    let line: Vec<_> = line.chars().collect();
     let (mut between, mut spaced, mut word) = (Vec::new(), false, 0);
-    for letter in line.chars() {
-        if letter.is_whitespace() || letter.is_ascii_punctuation() && letter != '|' {
+    for (index, &letter) in line.iter().enumerate() {
+        let parts = letter.is_ascii_punctuation() || "–—…•·।".contains(letter);
+        if letter.is_whitespace() || parts && letter != '|' {
             word += 1;
         }
         if letter.is_whitespace() {
             spaced = true;
+            continue;
+        }
+        let is_open = |at: Option<&char>| at.is_none_or(|next| next.is_whitespace());
+        let (before, after) = (index.checked_sub(1).map(|at| &line[at]), line.get(index + 1));
+        let is_sign = matches!(letter, '+' | '-')
+            && if is_open(before) {
+                after.is_some_and(|next| next.is_numeric())
+                    && !letters.last().is_some_and(|last| last.number)
+            } else {
+                is_open(after) && before.is_some_and(|last| last.is_alphanumeric())
+            };
+        if is_sign || "☐☑☒✓✔✗✘".contains(letter) {
+            letters.push(Letter { shape: letter, number: true, word });
             continue;
         }
         if !letter.is_alphanumeric() && letter != '|' {
@@ -558,10 +573,11 @@ fn letters(line: &str) -> Vec<Letter> {
             'B' => '8',
             _ => letter.to_lowercase().next().unwrap_or(letter),
         };
-        // "rn" looks like "m", and "vv" like "w".
+        // "rn" looks like "m", "vv" like "w", and "cl" like "d".
         let two = match (letters.last(), shape) {
             (Some(last), 'n') if last.word == word && last.shape == 'r' => Some('m'),
             (Some(last), 'v') if last.word == word && last.shape == 'v' => Some('w'),
+            (Some(last), _) if letter == 'l' && last.word == word && last.shape == 'c' => Some('d'),
             _ => None,
         };
         if two.is_some() {
@@ -572,7 +588,8 @@ fn letters(line: &str) -> Vec<Letter> {
     letters
 }
 
-/// Whether few enough letters differ in each word. In a word of one letter none may.
+/// Whether at most one letter differs in each word, as in "increase" and "incrcase" but
+/// not "decrease". None may in a word of one letter or one that is mostly a number.
 fn is_near(known: &[Letter], came: &[Letter]) -> bool {
     /// How far apart the same letter may be in both, where some were lost.
     const APART: usize = 32;
@@ -604,8 +621,8 @@ fn is_near(known: &[Letter], came: &[Letter]) -> bool {
             fewest[index(a, b)] = least;
         }
     }
-    // How many letters of each word were changed, and how many only one of them has.
-    let words = |text: &[Letter]| vec![(0usize, 0usize); text.last().map_or(0, |one| one.word + 1)];
+    // How many letters of each word were changed, lost or added.
+    let words = |text: &[Letter]| vec![0usize; text.last().map_or(0, |one| one.word + 1)];
     let (mut known_words, mut came_words) = (words(known), words(came));
     let (mut a, mut b) = (0, 0);
     while a < known.len() || b < came.len() {
@@ -618,8 +635,8 @@ fn is_near(known: &[Letter], came: &[Letter]) -> bool {
                 if one.number || other.number {
                     return false;
                 }
-                known_words[one.word].0 += 1;
-                came_words[other.word].0 += 1;
+                known_words[one.word] += 1;
+                came_words[other.word] += 1;
             }
             (a, b) = (a + 1, b + 1);
             continue;
@@ -630,19 +647,21 @@ fn is_near(known: &[Letter], came: &[Letter]) -> bool {
             return false;
         }
         if from_known.is_some() {
-            known_words[alone.word].1 += 1;
+            known_words[alone.word] += 1;
             a += 1;
         } else {
-            came_words[alone.word].1 += 1;
+            came_words[alone.word] += 1;
             b += 1;
         }
     }
-    let good = |text: &[Letter], words: &[(usize, usize)]| {
-        let mut sizes = vec![0; words.len()];
-        text.iter().for_each(|one| sizes[one.word] += 1);
-        words.iter().zip(sizes).all(|((changed, alone), size)| {
-            let most = if size < 2 { 0 } else { (size / 4).max(1) };
-            *alone <= 1 && changed + alone <= most
+    let good = |text: &[Letter], words: &[usize]| {
+        let mut sizes = vec![(0, 0); words.len()];
+        for one in text {
+            sizes[one.word].0 += 1;
+            sizes[one.word].1 += usize::from(one.number);
+        }
+        words.iter().zip(sizes).all(|(changed, (size, digits))| {
+            *changed <= usize::from(size >= 2 && digits * 2 < size)
         })
     };
     good(known, &known_words) && good(came, &came_words)
@@ -853,6 +872,8 @@ mod tests {
             ("Monday - Friday", "Monday-Friday"),
             ("Smith & Sons", "Smith&Sons"),
             ("10 - 20", "10-20"),
+            ("Please close file", "Please dose file"),
+            ("- 5 apples", "5 apples"),
             ("wind and weather", "vvind and weathcr"),
             ("यह एक परीक्षा है", "यह एकपरीक्षा है"),
             ("words", "w0rds"),
@@ -874,6 +895,18 @@ mod tests {
             ("Place of birth: Denver", "Place of birth: Dover"),
             ("Next visit on Monday", "Next visit on Sunday"),
             ("Dose 1.5 mg", "Dose 15 mg"),
+            ("Every Tuesday", "Every Thursday"),
+            ("Expect an increase", "Expect a decrease"),
+            ("Hypertension", "Hypotension"),
+            ("Flat 12A", "Flat 12B"),
+            ("Flat 12A", "Flat 12"),
+            ("Unit 1a", "Unit 1b"),
+            ("Balance -50", "Balance 50"),
+            ("Blood group A+", "Blood group A-"),
+            ("Blood group AB+", "Blood group AB-"),
+            ("☑ Smoker", "☐ Smoker"),
+            ("Open Monday–Friday", "Open Sunday–Friday"),
+            ("Answer…yes—confirmed", "Answer…no—confirmed"),
             ("Born 3/11/1984", "Born 31/1/1984"),
             ("Rows 3 14", "Rows 31 4"),
             ("Children: -", "Children: 7"),
