@@ -25,6 +25,7 @@ const task = (over: Partial<Task>): Task => ({
 let data: Snapshot;
 let refuse: string | null;
 let downloadMb: number;
+let mindMb: number;
 let hear: (submitted: boolean) => void;
 
 beforeEach(() => {
@@ -38,9 +39,12 @@ beforeEach(() => {
   };
   refuse = null;
   downloadMb = 0;
+  mindMb = 0;
+  localStorage.clear();
   bridge.invoke.mockReset().mockImplementation((command: string) => {
     if (command === "snapshot") return Promise.resolve(data);
     if (command === "submit" && refuse) return Promise.reject(refuse);
+    if (command === "mind") return Promise.resolve(mindMb);
     if (command === "speech")
       return Promise.resolve({ language: "automatic", download_mb: downloadMb });
     if (command === "listen") return new Promise((resolve) => (hear = resolve));
@@ -246,4 +250,43 @@ test("the stop shortcut silences JARVIS and leaves no complaint", async () => {
   await act(async () => hear(false));
   expect(vi.mocked(speechSynthesis.cancel).mock.calls.length).toBeGreaterThan(before);
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("a download can be stopped", async () => {
+  downloadMb = 500;
+  render(<App />);
+  await press("Talk");
+  const answer = bridge.invoke.getMockImplementation();
+  bridge.invoke.mockImplementation((command: string) =>
+    command === "install_speech" ? new Promise(() => undefined) : answer?.(command),
+  );
+  await press("Download");
+  await press("Stop");
+  expect(bridge.invoke).toHaveBeenCalledWith("stop_download");
+});
+
+test("only closing warns about unsaved work", async () => {
+  data.tasks = [
+    task({ kind: "action", state: "awaiting_approval", answer: null, effect: "Remind you today at 6:00 PM: call" }),
+  ];
+  render(<App />);
+  expect(await screen.findByText("Remind you today at 6:00 PM: call?")).toBeTruthy();
+  expect(screen.queryByText(/Unsaved work/)).toBeNull();
+});
+
+test("the AI is offered once, and stays available in Settings", async () => {
+  mindMb = 2620;
+  render(<App />);
+  expect(await screen.findByText(/runs only on\s+this PC. It is a one-time/)).toBeTruthy();
+  await press("Not now");
+  expect(screen.queryByText(/one-time download/)).toBeNull();
+  fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+  await press("Download the AI (2.6 GB)");
+  expect(bridge.invoke).toHaveBeenCalledWith("install_mind");
+});
+
+test("shows when it is working out what was meant", async () => {
+  data.phase = "thinking";
+  render(<App />);
+  expect((await screen.findByRole("status")).textContent).toBe("Working out what you mean");
 });

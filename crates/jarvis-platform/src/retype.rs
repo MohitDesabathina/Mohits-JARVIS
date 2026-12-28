@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use jarvis_core::retype::Side;
 
+use crate::follow::Follower;
+
 /// UTF-16 units in one block. Larger ones are faster, but a stop waits for the
 /// block under way.
 const BLOCK: usize = 4 << 20;
@@ -76,7 +78,7 @@ fn lines(text: &[u16]) -> usize {
         + usize::from(text.last().is_some_and(|last| ![RETURN, NEWLINE].contains(last)))
 }
 
-fn counted(count: usize, what: &str) -> String {
+pub fn counted(count: usize, what: &str) -> String {
     let digits = count.to_string();
     let mut text = String::new();
     for (index, digit) in digits.chars().enumerate() {
@@ -102,6 +104,72 @@ pub fn is_assistant_page(address: &str) -> bool {
     ["chatgpt.com", "chat.openai.com", "claude.ai"]
         .iter()
         .any(|site| host.strip_suffix(site).is_some_and(|sub| sub.is_empty() || sub.ends_with('.')))
+}
+
+/// What of the text is still to be typed after what is there already. `None` if that
+/// isn't the beginning of the text.
+pub fn rest_after<'a>(text: &'a [u16], there: &[u16]) -> Option<&'a [u16]> {
+    let mut at = 0;
+    for unit in plain(there) {
+        let next = *text.get(at)?;
+        let size = if next == RETURN && text.get(at + 1) == Some(&NEWLINE) { 2 } else { 1 };
+        if (if next == RETURN { NEWLINE } else { next }) != unit {
+            return None;
+        }
+        at += size;
+    }
+    Some(&text[at..])
+}
+
+/// Types what is still missing after what is there already.
+pub fn go_on(
+    text: &[u16],
+    there: Vec<u16>,
+    target: &impl Page,
+    to: Side,
+    stop: &AtomicBool,
+) -> Result<String, String> {
+    let Some(rest) = rest_after(text, &there) else {
+        return Err(format!(
+            "The {to} window already has text, and it isn't the beginning of the {from} \
+             window's. Empty it first, then ask again. Or ask me to check it, and I'll say what \
+             differs.",
+            to = to.name(),
+            from = to.other().name()
+        ));
+    };
+    let (to_name, before) = (to.name(), counted(lines(&there), "line"));
+    if rest.is_empty() {
+        return Ok(format!(
+            "The {to_name} window has all of it already: {before}, and every character matches."
+        ));
+    }
+    let mut typist = Typist::after(there, target, to, stop)?;
+    typist.add(rest)?;
+    let count = typist.finish()?;
+    Ok(format!(
+        "I went on after the {before} that were there. The {to_name} window now has {count}, and \
+         I checked that every character matches."
+    ))
+}
+
+/// Compares two whole texts.
+pub fn compare(copy: &[u16], source: &[u16], copy_is: Side) -> Result<String, String> {
+    let (known, other) = (copy_is.name(), copy_is.other().name());
+    if plain(copy).eq(plain(source)) {
+        let count = counted(lines(copy), "line");
+        return Ok(format!(
+            "Everything is correct. Both windows have the same {count}, and every character \
+             matches."
+        ));
+    }
+    let mut follower = Follower::new(&String::from_utf16_lossy(copy), true, 0);
+    follower.add(&String::from_utf16_lossy(source))?;
+    follower.finish()?;
+    if follower.differences.none() {
+        return Ok("The two windows differ only in how a broken character is written.".into());
+    }
+    Ok(format!("Not everything matches. {}", follower.differences.said(known, other)))
 }
 
 /// Whether a control handed over all the text it said it has.
@@ -133,6 +201,16 @@ impl<'a, P: Page> Typist<'a, P> {
     pub fn new(target: &'a P, to: Side, stop: &'a AtomicBool) -> Result<Self, String> {
         check_empty(target, to)?;
         Ok(Self { target, to, stop, block: BLOCK, typed: Vec::new(), length: 0 })
+    }
+
+    /// To type after what is there already.
+    pub fn after(
+        there: Vec<u16>,
+        target: &'a P,
+        to: Side,
+        stop: &'a AtomicBool,
+    ) -> Result<Self, String> {
+        Ok(Self { target, to, stop, block: BLOCK, typed: there, length: target.length()? })
     }
 
     pub fn stopped(&self) -> bool {
@@ -298,6 +376,45 @@ mod tests {
     }
 
     #[test]
+    fn goes_on_after_a_stop() {
+        let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        let stop = AtomicBool::new(false);
+        let text = "one\r\ntwo 🙂\r\n\r\nத\r\nend";
+        for there in ["one", "one\r\n", "one\r\ntwo 🙂", "o"] {
+            let target = Paper::with(there);
+            go_on(&units(text), units(there), &target, Side::Left, &stop).expect("typed");
+            assert_eq!(target.text(), text);
+        }
+        let target = Paper::with(text);
+        let said = go_on(&units(text), units(text), &target, Side::Left, &stop).expect("done");
+        assert!(said.contains("has all of it already: 5 lines"), "{said}");
+        for other in ["two", "one\r\n\r\n", &(text.to_string() + "\r\nmore")] {
+            let target = Paper::with(other);
+            let said = go_on(&units(text), units(other), &target, Side::Left, &stop);
+            assert!(said.expect_err("refused").contains("already has text"));
+            assert_eq!(target.text(), other);
+        }
+    }
+
+    #[test]
+    fn says_whether_two_texts_match() {
+        let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        let compare = |copy, source| compare(&units(copy), &units(source), Side::Left);
+        assert_eq!(
+            compare("a\nb", "a\r\nb"),
+            Ok("Everything is correct. Both windows have the same 2 lines, and every character \
+                matches."
+                .into())
+        );
+        assert_eq!(
+            compare("a\r\nB\r\nc", "a\r\nb\r\nc\r\nd"),
+            Ok("Not everything matches. 1 line differs (line 2 of the left window), and 1 line of \
+                the right window is missing (the first after line 3)."
+                .into())
+        );
+    }
+
+    #[test]
     fn trouble_halfway_is_reported_and_ends_it() {
         for (how, expected) in [
             (
@@ -373,6 +490,13 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn a_beginning_and_its_rest_make_the_text(text in "([a-c🙂]|\r\n|\n|\r){0,20}", cut in 0usize..20) {
+            let units: Vec<_> = text.encode_utf16().collect();
+            let there = block(&units, cut.clamp(1, units.len().max(1)));
+            let rest = rest_after(&units, there).expect("a beginning");
+            prop_assert_eq!([there, rest].concat(), units);
+        }
         #[test]
         fn any_text_arrives_whole(text in "([a-c🙂త]|\r\n|\n|\r){1,40}", size in 2usize..9) {
             let (source, target) = (Paper::with(&text), Paper::default());

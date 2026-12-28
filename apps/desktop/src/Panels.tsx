@@ -73,11 +73,15 @@ export function Settings({
   setAloud,
   language,
   setLanguage,
+  mindMb,
+  installMind,
 }: Props & {
   aloud: boolean;
   setAloud: (on: boolean) => void;
   language: Language;
   setLanguage: (language: Language) => void;
+  mindMb: number;
+  installMind: () => void;
 }) {
   const [startup, setStartup] = useState(false);
   const [awake, setAwake] = useState(false);
@@ -113,6 +117,12 @@ export function Settings({
         Speech is understood on this computer and never recorded. Choosing one language makes
         JARVIS hear it more reliably.
       </p>
+      {mindMb > 0 && (
+        <p>
+          <button onClick={installMind}>Download the AI ({(mindMb / 1000).toFixed(1)} GB)</button>{" "}
+          It runs only on this PC and lets JARVIS understand freer wording.
+        </p>
+      )}
       <label className="switch">
         <input type="checkbox" checked={aloud} onChange={(e) => setAloud(e.target.checked)} />
         Read every answer aloud, not only when I speak

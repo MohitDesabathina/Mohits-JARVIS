@@ -107,16 +107,21 @@ pub fn background(pixels: &[u8]) -> u8 {
     (0..=255).max_by_key(|shade: &u8| counts[usize::from(*shade)]).unwrap_or(255)
 }
 
-/// Whether more changed than a blinking caret or a clock would. Where there is hardly any
-/// text, as in one short line between blank ones, less is enough.
-pub fn moved(before: &Picture, after: &Picture, area: Area) -> bool {
-    let changed: usize = (area.top..area.bottom)
+/// How many pixels changed.
+fn changed(before: &Picture, after: &Picture, area: Area) -> usize {
+    (area.top..area.bottom)
         .map(|y| {
             let (one, two) = (before.row(y), after.row(y));
             let pairs = one[area.left..area.right].iter().zip(&two[area.left..area.right]);
             pairs.filter(|(one, two)| one.abs_diff(**two) >= CONTRAST).count()
         })
-        .sum();
+        .sum()
+}
+
+/// Whether more changed than a blinking caret or a clock would. Where there is hardly any
+/// text, as in one short line between blank ones, less is enough.
+pub fn moved(before: &Picture, after: &Picture, area: Area) -> bool {
+    let changed = changed(before, after, area);
     if !(15..=150).contains(&changed) {
         return changed > 150;
     }
@@ -463,6 +468,36 @@ impl<V: View> Reader<'_, V> {
         let again = self.after(&back, area, PATIENCE)?;
         Ok(again.is_some_and(|again| !moved(now, &again, area)))
     }
+}
+
+/// Going to the beginning takes no longer than this.
+const CLIMB: Duration = Duration::from_secs(600);
+/// How often in a row nothing may move there. Empty pages look alike too.
+const AT_TOP: usize = 3;
+
+/// Scrolls up until nothing moves any more.
+pub fn to_beginning(view: &mut impl View) -> Result<(), String> {
+    let mut now = view.look()?;
+    let mut reader = Reader { view, answer: Duration::from_millis(100) };
+    let whole = now.whole();
+    let started = reader.view.now();
+    let (mut steps, mut still) = (40, 0);
+    while still < AT_TOP {
+        if reader.view.now() - started > CLIMB {
+            return Err("I couldn't get to the beginning of that text.".into());
+        }
+        reader.view.turn(-steps)?;
+        let next = reader.after(&now, whole, PATIENCE)?;
+        // Something that keeps turning by itself is small.
+        if next.as_ref().is_some_and(|next| changed(&now, next, whole) * 200 > now.pixels.len()) {
+            still = 0;
+            steps = (steps * 2).min(200);
+        } else {
+            still += 1;
+        }
+        now = next.unwrap_or(now);
+    }
+    Ok(())
 }
 
 /// Scrolls from what is in view to the end, and hands over every row once.
@@ -1116,6 +1151,19 @@ mod tests {
             // The text above was read, and it says that it couldn't tell where that ends.
             assert!(bottom >= 24 + LINES * PITCH, "{wide} {places}: {bottom}");
             assert_eq!(end, Err("I lost my place in that window.".into()), "{wide} {places}");
+        }
+    }
+
+    #[test]
+    fn goes_up_to_the_beginning() {
+        let mut lines = text(3, 700);
+        lines[300..380].fill(vec![]);
+        for (lazy, spinner) in [(false, None), (true, None), (false, Some(60))] {
+            let mut fake = Fake::of(&lines[..if lazy { 200 } else { 700 }]);
+            fake.at = fake.page.height - fake.seen;
+            (fake.lazy, fake.spinner) = (lazy, spinner);
+            to_beginning(&mut fake).expect("there");
+            assert_eq!(fake.at, 0, "{lazy} {spinner:?}");
         }
     }
 

@@ -3,7 +3,7 @@
 //! Patterns match the whole request, never a word inside it, so a question that
 //! mentions "volume" is still a question. What nothing matches is [`Intent::Unknown`].
 
-use jiff::{ToSpan, Zoned, civil::Time};
+use jiff::{Timestamp, ToSpan, Zoned, civil::Time, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::retype::Side;
@@ -41,6 +41,8 @@ pub enum Volume {
 pub enum Action {
     Open(String),
     Close(String),
+    /// Brings the app's window to the front, or opens the app if it has none.
+    Show(String),
     Volume(Volume),
     /// A web search in the person's own browser.
     Search(String),
@@ -49,18 +51,66 @@ pub enum Action {
         assistant: Assistant,
         question: String,
     },
+    /// Presses the button, link, tab or box with this name.
+    Press {
+        control: String,
+        app: String,
+    },
+    /// Enters text in an empty field. Without a field's name, in the only one there is.
+    Enter {
+        text: String,
+        field: String,
+        app: String,
+    },
+    Scroll {
+        app: String,
+        down: bool,
+    },
     /// Reads the text of the window on this side and enters it in the other one.
     Retype(Side),
     /// Compares the window on this side with what was typed into the other one.
     Compare(Side),
+    /// A reminder whose wording left a doubt about the time. A clear one is set at once.
+    Remind {
+        text: String,
+        /// Milliseconds since 1970.
+        at: i64,
+    },
+    /// Something to remember that the language model suggested.
+    Remember(String),
+    /// Something harmless when asked for, but that the language model only guessed at.
+    Suggested(Box<Action>),
+}
+
+/// Always with the day, so a wrong one is noticed.
+pub(crate) fn local_time(ms: i64) -> String {
+    let time = Timestamp::from_millisecond(ms).unwrap_or(Timestamp::UNIX_EPOCH);
+    let time = time.to_zoned(TimeZone::system());
+    let today = Zoned::now().date();
+    let format = if time.date() == today {
+        "today at %-I:%M %p"
+    } else if today.tomorrow().is_ok_and(|tomorrow| time.date() == tomorrow) {
+        "tomorrow at %-I:%M %p"
+    } else {
+        "on %a, %b %-d at %-I:%M %p"
+    };
+    time.strftime(format).to_string()
 }
 
 impl Action {
-    /// Closing can lose unsaved work, so it waits for a yes.
+    /// Closing can lose unsaved work, a button can send or delete something, and a doubtful
+    /// time can be wrong, so they wait for a yes.
     pub fn needs_approval(&self) -> bool {
         match self {
-            Self::Close(_) => true,
+            Self::Close(_)
+            | Self::Press { .. }
+            | Self::Enter { .. }
+            | Self::Remind { .. }
+            | Self::Remember(_)
+            | Self::Suggested(_) => true,
             Self::Open(_)
+            | Self::Show(_)
+            | Self::Scroll { .. }
             | Self::Volume(_)
             | Self::Search(_)
             | Self::Ask { .. }
@@ -72,10 +122,21 @@ impl Action {
     pub fn describe(&self) -> String {
         match self {
             Self::Open(name) => format!("Open {name}"),
+            Self::Show(name) => format!("Bring {name} to the front"),
             Self::Close(name) => format!("Close every {name} window"),
             Self::Search(query) => format!("Search the web for {query}"),
             Self::Ask { assistant, .. } => {
                 format!("Open {} with your question copied", assistant.app())
+            }
+            Self::Press { control, app } => format!("Press \"{control}\" in {app}"),
+            Self::Enter { text, field, app } if field.is_empty() => {
+                format!("Type \"{text}\" in {app}")
+            }
+            Self::Enter { text, field, app } => {
+                format!("Type \"{text}\" in the {field} field in {app}")
+            }
+            Self::Scroll { app, down } => {
+                format!("Scroll {} in {app}", if *down { "down" } else { "up" })
             }
             Self::Retype(from) => format!(
                 "Type the text of the {} window into the {} one",
@@ -87,6 +148,9 @@ impl Action {
                 from.other().name(),
                 from.name()
             ),
+            Self::Remember(fact) => format!("Remember this: {fact}"),
+            Self::Suggested(action) => action.describe(),
+            Self::Remind { text, at } => format!("Remind you {}: {text}", local_time(*at)),
             Self::Volume(Volume::Set(level)) => format!("Set the volume to {level}%"),
             Self::Volume(Volume::Up) => "Turn the volume up".into(),
             Self::Volume(Volume::Down) => "Turn the volume down".into(),
@@ -106,6 +170,25 @@ pub enum Intent {
     Remind {
         text: String,
         at: Zoned,
+    },
+    /// Typing in an app, without saying what. The next request may be the text.
+    TypeWhat {
+        app: String,
+    },
+    /// Reading an app's window.
+    Read {
+        app: String,
+        question: String,
+    },
+    /// What can be pressed and filled in.
+    Controls {
+        app: String,
+    },
+    /// What is open on the screen, or whether one app is.
+    Look {
+        app: Option<String>,
+        /// The question as asked, for when it isn't about an app, as in "is the bank open".
+        question: String,
     },
     /// An answer to "Close Notepad?", if something is waiting for one.
     Yes,
@@ -174,6 +257,28 @@ fn search(text: &str) -> Option<String> {
         })
     };
     strip(text, &prefixes).or_else(google).map(Into::into)
+}
+
+/// Whether a question that nothing matched may be a request, as in "can u move my mouse". Its
+/// words must not go to a web search unless the person says so.
+fn is_for_jarvis(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let words: Vec<_> = text.split(|c: char| !c.is_alphanumeric() && c != '\'').collect();
+    let has = |list: &[&str]| words.iter().any(|word| list.contains(word));
+    let asks_for_facts = [
+        "what ", "what's ", "who ", "who's ", "whose ", "when ", "where ", "where's ", "why ",
+        "how ", "which ", "explain ", "tell me about ", "define ",
+    ];
+    if strip(without_manners(&text), &asks_for_facts).is_some() {
+        // "How do you make tea" isn't about JARVIS.
+        return has(&["screen", "desktop", "jarvis"]) && has(&["my", "you", "u", "this"])
+            || ["are you", "are u", "you doing", "u doing", "your name", "you see", "you hear"]
+                .iter()
+                .any(|part| text.contains(part));
+    }
+    has(&["you", "u", "ur", "your", "my", "me", "i", "we", "this", "it", "jarvis"])
+        && !text.starts_with("is it ")
+        && !text.starts_with("will it ")
 }
 
 fn is_question(text: &str) -> bool {
@@ -332,6 +437,9 @@ pub(crate) fn names_a_day(text: &str) -> bool {
         .collect();
     let on_the_nth = words.windows(3).any(|three| {
         three[..2] == ["on", "the"] && three[2].split('-').any(|word| listed(ORDINALS, word))
+    }) || words.windows(4).any(|four| {
+        // "on the thirty first"
+        four[..2] == ["on", "the"] && small_number(four[2]).is_some() && listed(ORDINALS, four[3])
     });
     on_the_nth
         || text.contains("new year")
@@ -391,10 +499,60 @@ fn holds_a_gap(text: &str) -> bool {
     })
 }
 
+/// Whether what is left of a reminder may still say when, as in "pay rent twenty fifth" or
+/// "before the show". Nobody can list every wording, so a reminder is set at once only if
+/// nothing in it looks like a time, and asked about otherwise.
+fn may_say_when(what: &str, time_first: bool) -> bool {
+    const TIMES: &str = " before after until till prior from since starting by around alternate \
+        other next last following morning mornings afternoon afternoons evening evenings night \
+        nights noon midday midnight weekend weekends xmas eve later hour hours minute minutes ";
+    // With the time first, as in "at 6 pm to look at 20 photos", the rest is what to do.
+    const REPEATS: &str = " until till from since starting onwards alternate every each \
+        mornings afternoons evenings nights weekend weekends xmas christmas following ";
+    let what = what.to_ascii_lowercase();
+    let words: Vec<_> = what
+        .split([' ', '-', ','])
+        .map(|word| word.trim_matches(['.', '\'', '"', '(', ')', '!', '?']))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let listed = |list: &str, word: &str| list.contains(&format!(" {word} "));
+    let is_number = |word: &str| {
+        word.contains(|c: char| c.is_ascii_digit())
+            || word != "one" && small_number(word).is_some()
+            || listed(ORDINALS, word)
+    };
+    words.iter().enumerate().any(|(index, word)| {
+        if time_first {
+            let is_date = ["on", "by", "the", "before"].contains(word)
+                && words[index + 1..].iter().take(2).any(|w| is_number(w));
+            return is_date || listed(REPEATS, word) || listed(ORDINALS, word);
+        }
+        is_number(word) || listed(TIMES, word)
+    })
+}
+
+/// Sets a clear reminder and asks about a doubtful one.
+pub(crate) fn remind(text: &str, at: Zoned, in_doubt: bool) -> Intent {
+    if in_doubt {
+        let at = at.timestamp().as_millisecond();
+        return Intent::Act(Action::Remind { text: text.into(), at });
+    }
+    Intent::Remind { text: text.into(), at }
+}
+
+/// "pay rent on the 25", which leaves only the time after it.
+fn ends_with_a_date(text: &str) -> bool {
+    let text = text.trim().to_ascii_lowercase();
+    let mut words = text.rsplit(' ');
+    let is_number = words.next().is_some_and(|word| small_number(word).is_some());
+    let before = words.next();
+    is_number && (before == Some("on") || before == Some("the") && words.next() == Some("on"))
+}
+
 /// `what` is the rest of the reminder. If it names a day there is no answer, because
 /// a reminder on the wrong day is worse than a question.
 fn moment(when: &str, what: &str, now: &Zoned) -> Option<Zoned> {
-    if names_a_day(what) || holds_a_time(what) {
+    if names_a_day(what) || holds_a_time(what) || ends_with_a_date(what) {
         return None;
     }
     if let Some(minutes) = strip(when, &["in ", "after "]).and_then(delay) {
@@ -438,7 +596,10 @@ fn reminder(text: &str, now: &Zoned) -> Option<Intent> {
         .map(Into::into)
         .or_else(|| {
             timed(
-                &["set a reminder ", "set reminder ", "don't let me forget ", "don't forget "],
+                &[
+                    "set a reminder ", "set reminder ", "don't let me forget ", "don't forget ",
+                    "remember to ",
+                ],
                 "",
             )
         })
@@ -456,26 +617,33 @@ fn reminder(text: &str, now: &Zoned) -> Option<Intent> {
 }
 
 fn parse_reminder(rest: &str, now: &Zoned) -> Option<Intent> {
-    let build = |what: &str, when: &str| {
+    let build = |what: &str, when: &str, time_first: bool| {
         if ends_with_another(what) {
             return None;
         }
         let text = strip(what, &["to ", "that "]).unwrap_or(what.trim());
         let at = moment(&when.trim().to_ascii_lowercase(), what, now)?;
-        (!text.is_empty()).then(|| Intent::Remind { text: text.into(), at })
+        // Asked about too if the day is only a guess, because the time has passed today. No
+        // list of words can tell that "call mom on Eid" or "on payday" means another day.
+        let when = when.trim().to_ascii_lowercase();
+        let says_day = when.contains("tomorrow") || strip(&when, &["in ", "after "]).is_some();
+        let is_guess =
+            at.date() != now.date() && !says_day && !["Wake up", "Alarm"].contains(&text);
+        (!text.is_empty()).then(|| remind(text, at, is_guess || may_say_when(what, time_first)))
     };
     if let Some(split) = rest.find(" to ")
-        && let Some(intent) = build(&rest[split + 1..], &rest[..split])
+        && let Some(intent) = build(&rest[split + 1..], &rest[..split], true)
     {
         return Some(intent);
     }
     [" tomorrow ", " in ", " after ", " at "]
         .iter()
         .filter_map(|word| rest.rfind(word))
-        .find_map(|split| build(&rest[..split], &rest[split + 1..]))
+        .find_map(|split| build(&rest[..split], &rest[split + 1..], false))
 }
 
-pub(crate) const HELP: &str = "Try one of these:\n- Open Chrome\n- Close Notepad\n- Turn the \
+pub(crate) const HELP: &str = "Try one of these:\n- Open Chrome\n- Close Notepad\n- What's on my \
+    screen?\n- Turn the \
     volume up\n- Remind me to stretch in 20 minutes\n- Remember that I prefer Java\n- Search for \
     cricket scores\n- Ask ChatGPT to explain recursion\n- Type the text \
     from the right window into the left one\n\nHindi and Telugu work too, such as \
@@ -510,11 +678,97 @@ fn fixed_reply(text: &str, now: &Zoned) -> Option<Intent> {
     Some(Intent::Say(reply))
 }
 
+/// "what's on my screen", "which apps are open": every word has to fit.
+fn asks_what_is_open(words: &[&str]) -> bool {
+    const START: &str = " what what's whats which list show tell ";
+    const ABOUT: &str = " open opened running screen see looking ";
+    const FITS: &str = " what what's whats which list show tell is are do you can i i've have got \
+        me the my all on at am up there of currently else everything that's open opened running \
+        screen see looking apps app applications application programs program windows window \
+        desktop computer pc ";
+    let listed = |list: &str, word: &str| list.contains(&format!(" {word} "));
+    words.first().is_some_and(|word| listed(START, word))
+        && words.iter().all(|word| listed(FITS, word))
+        && (words.iter().any(|word| listed(ABOUT, word))
+            || words[0] == "list" && words.last().is_some_and(|word| *word == "windows"))
+}
+
+/// "see my screen", as what is left of "can you see my screen": every word has to fit.
+fn looks_at_the_screen(words: &[&str]) -> bool {
+    const FITS: &str = " do are you u see seeing look looking at view read reading check watch \
+        watching show tell me what's what is on my the this whole entire full screen desktop \
+        display monitor laptop computer's pc's ";
+    const SEES: &str = " see seeing look looking view read reading check watch watching ";
+    const SCREEN: &str = " screen desktop display monitor ";
+    let any = |list: &str| words.iter().any(|word| list.contains(&format!(" {word} ")));
+    any(SEES) && any(SCREEN) && words.iter().all(|word| FITS.contains(&format!(" {word} ")))
+}
+
+/// "is Notepad open", "do you see Chrome on my screen". The app, or `None` for all.
+fn look(short: &str) -> Option<Option<String>> {
+    let lower = short.to_ascii_lowercase();
+    let lower = lower.trim_end_matches(['?', '.', ' ']);
+    if looks_at_the_screen(&lower.split_whitespace().collect::<Vec<_>>()) {
+        return Some(None);
+    }
+    if asks_what_is_open(&lower.split_whitespace().collect::<Vec<_>>()) {
+        return Some(None);
+    }
+    let places = [
+        " on the screen", " on my screen", " on screen", " on the desktop", " on my desktop",
+        " on my computer", " on my pc", " anywhere", " there",
+    ];
+    let place = places.iter().find_map(|place| lower.strip_suffix(place));
+    let rest = place.unwrap_or(lower);
+    let state = [" open", " opened", " running", " up", " visible"];
+    let state = state.iter().find_map(|state| rest.strip_suffix(state));
+    let sees = ["see ", "do you see ", "can you see ", "are you seeing "];
+    let has =
+        ["is there ", "are there ", "do i have ", "have i got ", "did i leave ", "is ", "are "];
+    let name = if let Some(name) = strip(rest, &sees) {
+        let name = state.and_then(|state| strip(state, &sees)).unwrap_or(name);
+        // "see you" and "see what happens" aren't about the screen.
+        place.or(state).is_some().then_some(name)?
+    } else {
+        let is_window = [" window", " windows"].iter().any(|end| rest.ends_with(end));
+        let rest = state.or((place.is_some() || is_window).then_some(rest))?;
+        strip(rest, &has)?
+    };
+    let name = strip(name, &["a ", "an ", "any ", "the ", "my "]).unwrap_or(name);
+    let name =
+        [" window", " windows"].iter().find_map(|end| name.strip_suffix(end)).unwrap_or(name);
+    let name = [" still", " already", " currently", " also"]
+        .iter()
+        .find_map(|end| name.strip_suffix(end))
+        .unwrap_or(name);
+    if ["anything", "something", "any apps", "apps"].contains(&name) {
+        return Some(None);
+    }
+    let not_a_name = ["it", "this", "that", "you", "he", "she", "they", "there", "what", "who"];
+    app(name, 4).filter(|name| !not_a_name.contains(&name.as_str())).map(Some)
+}
+
+/// "switch to Excel", "bring Chrome to the front".
+fn show(short: &str) -> Option<String> {
+    let to = [
+        "switch to ", "switch back to ", "switch over to ", "go back to ", "take me back to ",
+        "focus on ",
+    ];
+    let front = [" to the front", " to front", " forward", " in front"];
+    let brought = || {
+        let rest = strip(short, &["bring ", "put "])?;
+        let lower = rest.to_ascii_lowercase();
+        front.iter().find(|end| lower.ends_with(*end)).map(|end| &rest[..rest.len() - end.len()])
+    };
+    strip(short, &to).or_else(brought).and_then(|name| app(name, 3))
+}
+
 /// Removes the polite words around a request.
 fn without_manners(text: &str) -> &str {
     let mut text = without_name(text);
     let starts = [
-        "can you ", "could you ", "would you ", "will you ", "i want you to ", "i need you to ",
+        "can you ", "could you ", "would you ", "will you ", "can u ", "could u ", "would u ",
+        "will u ", "are you able to ", "are u able to ", "i want you to ", "i need you to ",
         "i would like you to ", "i'd like you to ", "please ", "just ", "go ahead and ", "kindly ",
         "now ",
     ];
@@ -545,6 +799,111 @@ fn app(name: &str, longest: usize) -> Option<String> {
     (name.split_whitespace().count() <= longest && !starts_a_sentence).then(|| name.into())
 }
 
+const WHERE_TO_TYPE: &str = "What should I type, and in which app? For example, say \"type hello \
+    in Notepad\".";
+
+/// "click Save in Notepad", "type milk in the search box in Chrome", "scroll Chrome down",
+/// "what can I press in Excel". The app is always named: JARVIS doesn't guess which one.
+fn use_control(short: &str) -> Option<Intent> {
+    const IN: &[&str] = &[" in ", " into ", " on ", " of "];
+    let short = short.trim_end_matches(['.', '\u{2026}', '?', '!', ' ']);
+    let split = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        let (at, word) = IN.iter().filter_map(|w| Some((lower.rfind(w)?, w))).max()?;
+        let named = app(text[at + word.len()..].trim(), 4)?;
+        let named = named.strip_suffix(" window").unwrap_or(&named).to_string();
+        Some((text[..at].trim().to_string(), named))
+    };
+    let lists = [
+        "what can i press", "what can i click", "what buttons are there", "what buttons are",
+        "which buttons are", "show the buttons", "show me the buttons", "list the buttons",
+        "list the controls",
+    ];
+    if let Some((what, app)) = split(short)
+        && lists.iter().any(|list| what.eq_ignore_ascii_case(list))
+    {
+        return Some(Intent::Controls { app });
+    }
+    if let Some(rest) = strip(short, &["scroll "]) {
+        let lower = rest.to_ascii_lowercase();
+        let words: Vec<_> = lower.split(' ').collect();
+        let (down, name) = match words[..] {
+            [way @ ("up" | "down"), "in" | "on", ..] if words.len() > 2 => {
+                (way == "down", rest.splitn(3, ' ').nth(2)?)
+            }
+            [.., way @ ("up" | "down")] if words.len() > 1 => {
+                (way == "down", rest.rsplit_once(' ')?.0)
+            }
+            _ => return None,
+        };
+        return Some(Intent::Act(Action::Scroll { app: app(name, 4)?, down }));
+    }
+    if let Some(rest) =
+        strip(short, &["click on ", "click ", "press on ", "press ", "tap on ", "tap "])
+    {
+        let trim = |control: &str| {
+            let control = strip(control, &["the "]).unwrap_or(control);
+            let ends = [" button", " link", " tab", " checkbox", " check box", " menu", " icon"];
+            let found = ends.iter().find_map(|end| {
+                let at = control.len().checked_sub(end.len())?;
+                control.get(at..)?.eq_ignore_ascii_case(end).then(|| &control[..at])
+            });
+            found.unwrap_or(control).trim_matches(['"', '\'', ' ']).to_string()
+        };
+        return match split(rest) {
+            Some((control, app)) if !trim(&control).is_empty() => {
+                Some(Intent::Act(Action::Press { control: trim(&control), app }))
+            }
+            _ if strip(short, &["click "]).is_some() || rest.ends_with(" button") => {
+                Some(Intent::Say(format!(
+                    "In which app? Say it with the name, such as \"click {} in Notepad\".",
+                    trim(rest)
+                )))
+            }
+            _ => None,
+        };
+    }
+    if let Some(rest) = strip(short, &["read out ", "read aloud ", "read "]) {
+        let name = ["what's in ", "what is in ", "the text in ", "the text of ", "text in "];
+        let name = strip(rest, &name).unwrap_or(rest);
+        let name = [" window", " screen"].iter().find_map(|end| name.strip_suffix(end));
+        let app = app(name.unwrap_or(rest), 3)?;
+        return Some(Intent::Read { app, question: short.into() });
+    }
+    // "Start typing on my notepad" lacks only the text.
+    let nothing = [
+        "type", "typing", "write", "writing", "start typing", "start writing", "begin typing",
+        "begin writing", "start to type", "type something", "write something", "type a text",
+        "type some text", "write some text", "type it", "type here", "type for me", "type text",
+        "do some typing", "help me type", "help me write",
+    ];
+    let is_nothing = |what: &str| nothing.iter().any(|each| what.eq_ignore_ascii_case(each));
+    if is_nothing(short) {
+        return Some(Intent::Say(WHERE_TO_TYPE.into()));
+    }
+    if let Some((what, app)) = split(short)
+        && is_nothing(&what)
+    {
+        return Some(Intent::TypeWhat { app });
+    }
+    let rest = strip(short, &["type ", "enter "])
+        // "Write a poem" is a wish for a poem, not for these words.
+        .or_else(|| {
+            strip(short, &["write "])
+                .filter(|rest| strip(rest, &["a ", "an ", "me ", "to ", "about ", "my "]).is_none())
+        })?;
+    let (what, app) = split(rest)?;
+    let field = split(&what).and_then(|(text, place)| {
+        let lower = place.to_ascii_lowercase();
+        let ends = [" box", " field", " bar"];
+        let end = ends.iter().find(|end| lower.ends_with(**end))?;
+        Some((text, place[..place.len() - end.len()].to_string()))
+    });
+    let (text, field) = field.unwrap_or((what, String::new()));
+    let text = text.trim_matches(['"', ' ']).to_string();
+    (!text.is_empty()).then_some(Intent::Act(Action::Enter { text, field, app }))
+}
+
 pub fn parse(text: &str, now: &Zoned) -> Intent {
     // Tidy the apostrophe first: phones and speech recognition write it either way.
     let tidy = text.replace('\u{2019}', "'");
@@ -568,6 +927,7 @@ pub fn parse(text: &str, now: &Zoned) -> Intent {
         return Intent::Say(answer);
     }
     if !asks
+        && strip(short, &["remember to "]).is_none()
         && let Some(fact) = strip(short, &["remember that ", "remember ", "don't forget that "])
     {
         return Intent::Remember(fact.into());
@@ -596,6 +956,12 @@ pub fn parse(text: &str, now: &Zoned) -> Intent {
     if let Some(from) = crate::retype::parse_check(short) {
         return Intent::Act(Action::Compare(from));
     }
+    if looks_at_the_screen(&lower.split_whitespace().collect::<Vec<_>>()) {
+        return Intent::Look { app: None, question: short.into() };
+    }
+    if let Some(intent) = use_control(short) {
+        return intent;
+    }
     if let Some(action) = ask(short) {
         return Intent::Act(action);
     }
@@ -612,6 +978,12 @@ pub fn parse(text: &str, now: &Zoned) -> Intent {
     if let Some(intent) = crate::indic::parse(&tidy, now) {
         return intent;
     }
+    if let Some(app) = look(short) {
+        return Intent::Look { app, question: short.into() };
+    }
+    if let Some(name) = show(short) {
+        return Intent::Act(Action::Show(name));
+    }
     if !asks && strip(short, &["open source "]).is_none() {
         let opened = strip(short, &["open ", "launch ", "bring up "])
             .and_then(|name| app(name, 4))
@@ -626,10 +998,156 @@ pub fn parse(text: &str, now: &Zoned) -> Intent {
             return Intent::Act(Action::Close(name));
         }
     }
-    if is_question(short) || asks {
+    if is_question(short) && !is_for_jarvis(full) {
         return Intent::Act(Action::Search(short.into()));
     }
     Intent::Unknown(full.into())
+}
+
+/// Whether [`parse`] only searched because nothing else fitted, and the words may be a
+/// request, as in "could you see to it that Chrome closes?".
+pub(crate) fn may_be_a_request(text: &str, intent: &Intent) -> bool {
+    let Intent::Act(Action::Search(query)) = intent else { return false };
+    let tidy = text.replace('\u{2019}', "'");
+    let whole = without_manners(&tidy);
+    let asks_for_facts = [
+        "what ", "what's ", "who ", "who's ", "whose ", "when ", "where ", "where's ", "why ",
+        "how ", "which ", "explain ", "define ", "tell me about ",
+    ];
+    query.split_whitespace().count() == whole.split_whitespace().count()
+        && strip(whole, &asks_for_facts).is_none()
+}
+
+/// Reads a command that the language model made out of `heard`. The model can be wrong,
+/// so what it writes is only a suggestion: anything unexpected is `None`, the person's own
+/// words are what gets saved or searched for, and every reminder is asked about.
+pub(crate) fn from_command(command: &str, heard: &str, now: &Zoned) -> Option<Intent> {
+    let heard = heard.trim();
+    let after = |start: &str| command.strip_prefix(start).map(str::trim).filter(|t| !t.is_empty());
+    let name = |start: &str| {
+        let name = after(start)?;
+        let name = name.strip_suffix(" from screen").unwrap_or(name);
+        app(name.strip_suffix(" window").unwrap_or(name), 4)
+    };
+    let change = match command {
+        "volume up" => Some(Volume::Up),
+        "volume down" => Some(Volume::Down),
+        "mute" => Some(Volume::Mute),
+        "unmute" => Some(Volume::Unmute),
+        _ => after("volume ")
+            .and_then(|level| level.parse().ok())
+            .filter(|level| *level <= 100)
+            .map(Volume::Set),
+    };
+    // "Don't open Chrome", also in Telugu, where the verb itself says so: "teravaku". What
+    // only asks the person needs no such care.
+    let lower = refusal_words(heard);
+    let says = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    let not = [
+        "don't", "don\u{2019}t", "do not", "dont ", "never ", " mat ", "\u{092e}\u{0924}",
+        "\u{0c35}\u{0c26}\u{0c4d}\u{0c26}\u{0c41}", "vaddu", "oddu",
+    ];
+    let no = [" not ", " nahi", "\u{0928}\u{0939}\u{0940}", " no "];
+    let mut words = lower.split(' ').rev().skip_while(|word| is_polite(word));
+    let last = words.next().unwrap_or_default();
+    let ends_in_no = last == "mat" || is_telugu_refusal(last);
+    let refuses = says(&not) || ends_in_no;
+    let act = if let Some(change) = change {
+        Action::Volume(change)
+    } else if let Some(name) = name("open ") {
+        Action::Open(name)
+    } else if let Some(name) = name("switch to ") {
+        Action::Show(name)
+    } else if let Some(name) = name("close ") {
+        return Some(Intent::Act(Action::Close(name)));
+    } else if let Some(name) = name("check ") {
+        return Some(Intent::Look { app: Some(name), question: heard.into() });
+    } else if let Some(question) = after("chatgpt: ").or_else(|| after("claude: ")) {
+        // The model mixes them up, so the person's own words decide which one.
+        let gpt = says(&["gpt", "जीपीटी", "జీపీటీ", "జిపిటి"]);
+        let claude = says(&["claude", "क्लॉड", "क्लाउड", "क्लोड", "క్లాడ్", "క్లౌడ్"]);
+        let assistant = match (gpt, claude) {
+            (true, false) => Assistant::ChatGpt,
+            (false, true) => Assistant::Claude,
+            _ => return None,
+        };
+        Action::Ask { assistant, question: question.into() }
+    } else {
+        return match command {
+            "list windows" => Some(Intent::Look { app: None, question: heard.into() }),
+            "time" | "date" => fixed_reply(
+                if command == "time" { "what time is it" } else { "what's the date" },
+                now,
+            ),
+            // These would send the words out or keep them, so the person decides.
+            _ if refuses => None,
+            _ if after("search ").is_some() => suggested(Action::Search(heard.into())),
+            _ if after("remember: ").is_some() => Some(Intent::Act(Action::Remember(heard.into()))),
+            _ => suggested_reminder(command, now),
+        };
+    };
+    // "I can't hear it, nahi" may be about the sound, which is easy to turn back.
+    let refuses = refuses || !matches!(act, Action::Volume(_)) && says(&no);
+    if refuses {
+        return None;
+    }
+    if matches!(act, Action::Ask { .. }) { suggested(act) } else { Some(Intent::Act(act)) }
+}
+
+/// `heard` in lower case, without what only looks like a refusal: "don't forget" is a wish to
+/// be reminded, and a mat is also a thing.
+fn refusal_words(heard: &str) -> String {
+    const FORGET: &[&str] = &[
+        "don't let me forget", "do not let me forget", "dont let me forget", "don't forget",
+        "do not forget", "dont forget", "never forget", "never let me forget", "bhoolna mat",
+        "bhulna mat", "bhool mat", "mat bhoolna", "mat bhulna", "भूलना मत", "मत भूलना", "मत भूलिए",
+        "marchipoku", "marchipovaddu", "maravaku", "మర్చిపోకు", "మరచిపోకు", "మర్చిపోవద్దు", "మరవకు",
+        " a mat", " the mat",
+    ];
+    let lower = heard.to_lowercase().replace('\u{2019}', "'");
+    let lower = FORGET.iter().fold(lower, |text, forget| text.replace(forget, " "));
+    let words = lower.split_whitespace().map(|word| word.trim_matches([',', '.', '!', '?', '।']));
+    words.filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+fn is_polite(word: &str) -> bool {
+    ["please", "plz", "pls", "ప్లీజ్", "andi", "అండి", "ra", "jarvis"].contains(&word)
+}
+
+/// "Teravaku" and the polite "teravakandi": don't open.
+fn is_telugu_refusal(word: &str) -> bool {
+    // "Naaku" is "to me", and "vethakandi" is "search, please".
+    let to_someone = [
+        "naku", "naaku", "maku", "maaku", "neeku", "meeku", "ammaku", "nannaku", "నాకు", "మాకు",
+        "నీకు", "మీకు", "అమ్మకు", "నాన్నకు", "manaku", "మనకు",
+    ];
+    let search = ["vetak", "vethak", "వెతక"].iter().any(|start| word.starts_with(start));
+    let ends = ["aku", "akandi", "kku", "\u{0c15}\u{0c41}", "\u{0c15}\u{0c02}\u{0c21}\u{0c3f}"];
+    !search && !to_someone.contains(&word) && ends.iter().any(|end| word.ends_with(end))
+}
+
+fn suggested(action: Action) -> Option<Intent> {
+    Some(Intent::Act(Action::Suggested(Box::new(action))))
+}
+
+/// "remind in 10 minutes: tea" or "remind tomorrow 8:00 am: meeting".
+fn suggested_reminder(command: &str, now: &Zoned) -> Option<Intent> {
+    let (when, text) = command.strip_prefix("remind ")?.split_once(": ")?;
+    let text = text.trim();
+    let at = if let Some(wait) = when.strip_prefix("in ") {
+        now.checked_add(delay(wait)?.minutes()).ok()?
+    } else {
+        let (day, time) = when.split_once(' ')?;
+        let at = now.with().time(clock_time(time)?).build().ok()?;
+        match day {
+            "tomorrow" => at.checked_add(1.day()).ok()?,
+            "today" if at > *now => at,
+            // "At 7" late in the evening means the next morning.
+            "today" => at.checked_add(1.day()).ok()?,
+            _ => return None,
+        }
+    };
+    (!text.is_empty()).then(|| remind(text, at, true))
 }
 
 #[cfg(test)]
@@ -643,6 +1161,112 @@ mod tests {
 
     fn search(query: &str) -> Intent {
         Intent::Act(Action::Search(query.into()))
+    }
+
+    /// Mohit's own words, from screenshots, and others like them.
+    #[test]
+    fn requests_that_once_failed() {
+        let all = |text: &str| matches!(parse(text, &now()), Intent::Look { app: None, .. });
+        for text in [
+            "Can u see my screen",
+            "can you see my screen?",
+            "Do you see my screen",
+            "are you able to see my screen?",
+            "look at my screen",
+            "see the screen",
+            "Can you read my screen?",
+            "क्या तुम मेरी स्क्रीन देख सकते हो?",
+            "मेरी स्क्रीन देखो",
+            "meri screen dekho",
+            "kya tum meri screen dekh sakte ho",
+            "naa screen chudagalava",
+            "నా స్క్రీన్ చూడగలవా?",
+            "నా స్క్రీన్ కనిపిస్తోందా",
+            "na screen kanipistunda",
+        ] {
+            assert!(all(text), "{text}: {:?}", parse(text, &now()));
+        }
+        for (text, app) in [
+            ("Can you start typing on my notepad?", "notepad"),
+            ("type in Notepad", "Notepad"),
+            ("start typing in the Notepad window", "Notepad"),
+            ("write something in Word", "Word"),
+            ("Notepad mein type karo", "notepad"),
+            ("नोटपैड में टाइप करो", "नोटपैड"),
+            ("notepad me likhna shuru karo", "notepad"),
+            ("Notepad lo type cheyyi", "notepad"),
+            ("నోట్‌ప్యాడ్‌లో టైప్ చెయ్యి", "నోట్ప్యాడ్"),
+            ("నోట్‌ప్యాడ్ లో టైప్ చేయగలవా", "నోట్ప్యాడ్"),
+        ] {
+            assert_eq!(parse(text, &now()), Intent::TypeWhat { app: app.into() }, "{text}");
+        }
+        for (text, app) in [
+            ("Can you read Citrix Workspace", "Citrix Workspace"),
+            ("read Notepad", "Notepad"),
+            ("Citrix Workspace padho", "citrix workspace"),
+            ("सिट्रिक्स पढ़ सकते हो", "सिट्रिक्स"),
+            ("Citrix chaduvu", "citrix"),
+            ("సిట్రిక్స్ చదవగలవా", "సిట్రిక్స్"),
+        ] {
+            let read = parse(text, &now());
+            assert!(matches!(&read, Intent::Read { app: a, .. } if a == app), "{text}: {read:?}");
+        }
+        for (text, app, what) in [
+            ("write hello in Notepad", "Notepad", "hello"),
+            ("Notepad mein namaste type karo", "notepad", "namaste"),
+            ("నోట్‌ప్యాడ్ లో హలో టైప్ చెయ్యి", "నోట్ప్యాడ్", "హలో"),
+        ] {
+            let enter = Action::Enter { text: what.into(), field: String::new(), app: app.into() };
+            assert_eq!(parse(text, &now()), Intent::Act(enter), "{text}");
+        }
+        // Never a web search that nobody asked for.
+        for text in [
+            "Can u move my mouse", "can you fix this?", "will you help me", "do you like me",
+            "are you there?", "could u make it bigger", "what are you doing",
+            "is my screen locked", "kya tum meri madad kar sakte ho", "क्या तुम मेरा काम कर सकते हो",
+            "నువ్వు నాకు సహాయం చేయగలవా", "write a poem in Notepad", "Something else?",
+        ] {
+            let intent = parse(text, &now());
+            assert!(!matches!(intent, Intent::Act(_)), "{text}: {intent:?}");
+        }
+    }
+
+    #[test]
+    fn using_buttons_and_fields() {
+        let act = Intent::Act;
+        let press = |control: &str, app: &str| {
+            act(Action::Press { control: control.into(), app: app.into() })
+        };
+        let enter = |text: &str, field: &str, app: &str| {
+            act(Action::Enter { text: text.into(), field: field.into(), app: app.into() })
+        };
+        let scroll = |app: &str, down| act(Action::Scroll { app: app.into(), down });
+        for (text, expected) in [
+            ("Click Save in Notepad.", press("Save", "Notepad")),
+            ("press the OK button in the Settings window", press("OK", "Settings")),
+            ("please click on \"Sign in\" in Chrome", press("Sign in", "Chrome")),
+            ("type Hello, Ravi in Notepad", enter("Hello, Ravi", "", "Notepad")),
+            ("type milk in the search box in Chrome", enter("milk", "search", "Chrome")),
+            ("enter \"a in b\" into the Name field in Excel", enter("a in b", "Name", "Excel")),
+            ("scroll down in Chrome", scroll("Chrome", true)),
+            ("scroll Chrome up", scroll("Chrome", false)),
+            ("What can I press in Excel?", Intent::Controls { app: "Excel".into() }),
+            ("don't click Save in Notepad", Intent::No),
+            (
+                "Type the text from the right window into the left one",
+                act(Action::Retype(Side::Right)),
+            ),
+        ] {
+            assert_eq!(parse(text, &now()), expected, "{text}");
+        }
+        assert!(
+            matches!(parse("click save", &now()), Intent::Say(why) if why.contains("which app"))
+        );
+        for text in ["press releases from Apple?", "type 2 diabetes?", "scroll"] {
+            let intent = parse(text, &now());
+            let uses = matches!(intent, Intent::Act(Action::Press { .. } | Action::Enter { .. }));
+            assert!(!uses, "{text}: {intent:?}");
+        }
     }
 
     #[test]
@@ -711,13 +1335,62 @@ mod tests {
     }
 
     #[test]
+    fn questions_about_the_screen() {
+        for (text, app) in [
+            ("Can you see notepad on the screen?", Some("notepad")),
+            ("Can you see Chrome on my screen", Some("chrome")),
+            ("do you see spotify anywhere?", Some("spotify")),
+            ("is Notepad open?", Some("notepad")),
+            ("is my calculator still running", Some("calculator")),
+            ("do I have Excel open?", Some("excel")),
+            ("did I leave Word open", Some("word")),
+            ("is there a calculator window anywhere", Some("calculator")),
+            ("Is Chrome open right now?", Some("chrome")),
+            ("what's on my screen?", None),
+            ("What can you see on the screen?", None),
+            ("what can you see", None),
+            ("what do I have open", None),
+            ("which apps are running right now", None),
+            ("tell me what's open", None),
+            ("list all windows", None),
+            ("is anything open?", None),
+        ] {
+            let Intent::Look { app: found, .. } = parse(text, &now()) else {
+                panic!("{text}: {:?}", parse(text, &now()));
+            };
+            assert_eq!(found.as_deref(), app, "{text}");
+        }
+        for (text, name) in [
+            ("switch to Chrome", "Chrome"),
+            ("take me back to notepad", "notepad"),
+            ("could you bring Excel to the front", "Excel"),
+        ] {
+            assert_eq!(parse(text, &now()), Intent::Act(Action::Show(name.into())), "{text}");
+        }
+        for text in [
+            "what can you do", "what is a window", "see you", "is it open", "are you there",
+            "switch to a new job next year", "what is running", "see what happens",
+        ] {
+            let looks =
+                matches!(parse(text, &now()), Intent::Look { .. } | Intent::Act(Action::Show(_)));
+            assert_eq!(looks, text == "what is running", "{text}");
+        }
+    }
+
+    #[test]
     fn a_question_that_mentions_a_command_only_searches() {
         for text in [
             "how do I turn the volume up on a Mac?", "why does my program close itself?",
-            "close enough?", "open source vs closed source?", "use local variables in bash?",
-            "remember the Titans plot?", "what is 9/11?", "remind me how photosynthesis works?",
+            "what is 9/11?", "do penguins fly?",
         ] {
             assert_eq!(parse(text, &now()), search(text.trim_end_matches('?')), "{text}");
+        }
+        // Not plainly a question about facts, so it isn't searched for unasked.
+        for text in [
+            "close enough?", "open source vs closed source?", "use local variables in bash?",
+            "remember the Titans plot?", "remind me how photosynthesis works?",
+        ] {
+            assert!(matches!(parse(text, &now()), Intent::Unknown(_)), "{text}");
         }
     }
 
@@ -742,7 +1415,6 @@ mod tests {
             ("remind me to stretch in half an hour", "stretch", "2026-12-27T18:00"),
             ("remind me in an hour to call Sam", "call Sam", "2026-12-27T18:30"),
             ("remind me to go to bed at 11pm", "go to bed", "2026-12-27T23:00"),
-            ("remind me at 9:15 am to stand up", "stand up", "2026-12-28T09:15"),
             ("remind me to renew it tomorrow at 12am", "renew it", "2026-12-28T00:00"),
             ("remind me to call Sam at 5pm tomorrow", "call Sam", "2026-12-28T17:00"),
             ("remind me to call Sam at 6pm today", "call Sam", "2026-12-27T18:00"),
@@ -750,23 +1422,18 @@ mod tests {
                 "remind me to buy Friday's cake tomorrow at 9am", "buy Friday's cake",
                 "2026-12-28T09:00",
             ),
-            (
-                "remind me to buy 2 cakes on the way at 6pm", "buy 2 cakes on the way",
-                "2026-12-27T18:00",
-            ),
             ("remind me to call Sam at 18:15", "call Sam", "2026-12-27T18:15"),
             ("don't forget to call mom at 9 pm", "call mom", "2026-12-27T21:00"),
+            ("remember to call mom at 6 pm", "call mom", "2026-12-27T18:00"),
             ("do not forget to call mom at 9 pm", "call mom", "2026-12-27T21:00"),
             ("remind me at 6 pm to look at 20 photos", "look at 20 photos", "2026-12-27T18:00"),
             (
                 "remind me in 5 minutes to take medicine 30 minutes before food",
                 "take medicine 30 minutes before food", "2026-12-27T17:35",
             ),
-            ("remind me at 6 pm to join the 7 pm call", "join the 7 pm call", "2026-12-27T18:00"),
             ("remind me to eat in 2 hours 30 minutes", "eat", "2026-12-27T20:00"),
             ("set a timer for 1 hour and 30 minutes", "Timer", "2026-12-27T19:00"),
             ("remind me to eat after 10 minutes", "eat", "2026-12-27T17:40"),
-            ("remind me to eat at noon", "eat", "2026-12-28T12:00"),
         ] {
             let at = format!("{at}:00[America/New_York]").parse().expect("a valid time");
             assert_eq!(parse(text, &now()), Intent::Remind { text: what.into(), at }, "{text}");
@@ -774,9 +1441,66 @@ mod tests {
     }
 
     #[test]
+    fn a_doubtful_reminder_asks_first() {
+        for (text, what, at) in [
+            ("remind me at 5:30 to call Sam at 6 pm", "at 5:30 to call Sam", "2026-12-27T18:00"),
+            ("remind me at 5 to call Sam at 6 pm", "at 5 to call Sam", "2026-12-27T18:00"),
+            ("remind me before my flight at 6 pm", "before my flight", "2026-12-27T18:00"),
+            (
+                "remind me to buy 2 cakes on the way at 6pm", "buy 2 cakes on the way",
+                "2026-12-27T18:00",
+            ),
+            (
+                "remind me to pay rent twenty fifth at 6 pm", "pay rent twenty fifth",
+                "2026-12-27T18:00",
+            ),
+            (
+                "remind me to pay rent on Twenty-Five at 9 am", "pay rent on Twenty-Five",
+                "2026-12-28T09:00",
+            ),
+            ("remind me at 9:15 am to stand up", "stand up", "2026-12-28T09:15"),
+            ("remind me at 6 pm to join the 7 pm call", "join the 7 pm call", "2026-12-27T18:00"),
+            ("remind me to eat at noon", "eat", "2026-12-28T12:00"),
+            (
+                "remind me at 9 am to pay rent twenty fifth", "pay rent twenty fifth",
+                "2026-12-28T09:00",
+            ),
+            ("remind me at 9 am to pay rent by the 25", "pay rent by the 25", "2026-12-28T09:00"),
+            ("remind me at 9 am to open gifts on xmas", "open gifts on xmas", "2026-12-28T09:00"),
+            ("remind me at 9 am to call mom on Eid", "call mom on Eid", "2026-12-28T09:00"),
+            ("remind me at 9 am to take pills mornings", "take pills mornings", "2026-12-28T09:00"),
+            ("remind me to call mom on payday at 9 am", "call mom on payday", "2026-12-28T09:00"),
+            ("remind me at 6 pm to take pills mornings", "take pills mornings", "2026-12-27T18:00"),
+            ("remind me to pay rent on 25.12 at 9am", "pay rent on 25.12", "2026-12-28T09:00"),
+            ("remind me to call Xmas morning at 9 am", "call Xmas morning", "2026-12-28T09:00"),
+            (
+                "remind me to water plants on alternate evenings at 6 pm",
+                "water plants on alternate evenings", "2026-12-27T18:00",
+            ),
+            (
+                "remind me at 6 pm to take medicine till the 25", "take medicine till the 25",
+                "2026-12-27T18:00",
+            ),
+            (
+                "remind me a few minutes before the call at 6 pm", "a few minutes before the call",
+                "2026-12-27T18:00",
+            ),
+        ] {
+            let at: Zoned = format!("{at}:00[America/New_York]").parse().expect("a time");
+            let at = at.timestamp().as_millisecond();
+            let expected = Intent::Act(Action::Remind { text: what.into(), at });
+            assert_eq!(parse(text, &now()), expected, "{text}");
+            assert!(Action::Remind { text: what.into(), at }.needs_approval());
+        }
+    }
+
+    #[test]
     fn an_unclear_reminder_asks_when() {
         for text in [
-            "remind me tomorrow to call Sam", "remind me at 6 to call mom", "remind me to eat",
+            "remind me to pay rent on the 25 at 9am", "remind me to pay rent on 25 at 9am",
+            "remind me to pay rent on the thirty first at 9am", "remind me to pay on 30 at 6 pm",
+            "remember to call mom", "remind me tomorrow to call Sam", "remind me at 6 to call mom",
+            "remind me to eat",
             // The clock says Sunday, 5:30 pm.
             "remind me to call Sam on Friday at 6pm", "remind me friday to call Sam at 6pm",
             "remind me to pay rent next week at 9am", "remind me to pay rent on the 5th at 9am",
@@ -806,6 +1530,90 @@ mod tests {
     }
 
     #[test]
+    fn a_suggested_command_is_read_strictly() {
+        let read = |command: &str, heard: &str| from_command(command, heard, &now());
+        let act = |action| Some(Intent::Act(action));
+        assert_eq!(read("open Chrome", "get chrome going"), act(Action::Open("Chrome".into())));
+        assert_eq!(read("close Excel window", "shut it"), act(Action::Close("Excel".into())));
+        assert_eq!(read("switch to Word", "word please"), act(Action::Show("Word".into())));
+        assert_eq!(read("volume 60", "around sixty"), act(Action::Volume(Volume::Set(60))));
+        assert_eq!(read("volume 600", "louder"), None);
+        assert_eq!(read("open Chrome", "whatever, don't open chrome"), None);
+        assert_eq!(read("none", "I love you"), None);
+        assert_eq!(read("format disk", "x"), None);
+        assert_eq!(read("", ""), None);
+        assert_eq!(
+            read("remember: a car", "my car is on level 4, keep it in mind"),
+            act(Action::Remember("my car is on level 4, keep it in mind".into())),
+            "the person's own words are kept"
+        );
+        assert_eq!(
+            read("search x", "biryani recipe wanted"),
+            act(Action::Suggested(Box::new(Action::Search("biryani recipe wanted".into()))))
+        );
+        for (command, heard) in [
+            ("search x", "never mind looking up divorce lawyers"),
+            ("remember: x", "don't save that I was late"),
+            ("open Chrome", "chrome teravaku"),
+            ("open Chrome", "chrome open cheyyaku"),
+            ("open Chrome", "క్రోమ్ తెరవకు"),
+            ("open Chrome", "chrome kholna mat"),
+            ("open Chrome", "chrome teravaku please"),
+            ("open Chrome", "chrome open cheyakandi"),
+            ("open Chrome", "मुझे क्रोम नहीं चाहिए"),
+        ] {
+            assert_eq!(read(command, heard), None, "{heard}");
+        }
+        for (command, heard) in [
+            ("remember: x", "my car is parked on level 4, don't forget"),
+            ("remind in 15 minutes: oven", "in 15 minutes I check the oven, don't let me forget"),
+            ("remind today 8:00 pm: maa", "8 baje maa ko call karna hai, bhoolna mat"),
+            ("remind today 8:00 pm: x", "రాత్రి 8 గంటలకు అమ్మకి ఫోన్ చేయాలి మర్చిపోకు"),
+            ("open Chrome", "chrome kavali naaku"),
+            ("search x", "what is a mat made of"),
+        ] {
+            assert!(read(command, heard).is_some(), "{heard}");
+        }
+        // The model named the wrong one, or nobody named one.
+        let ask = |assistant| {
+            let ask = Action::Ask { assistant, question: "a haiku".into() };
+            act(Action::Suggested(Box::new(ask)))
+        };
+        assert_eq!(
+            read("claude: a haiku", "get ChatGPT to write a haiku"),
+            ask(Assistant::ChatGpt)
+        );
+        assert_eq!(read("claude: a haiku", "write a haiku"), None);
+        for (command, at) in [
+            ("remind in 45 minutes: tea", "2026-12-27T18:15"),
+            ("remind today 9:00 pm: tea", "2026-12-27T21:00"),
+            ("remind today 7:30 am: tea", "2026-12-28T07:30"),
+            ("remind tomorrow 12:00 pm: tea", "2026-12-28T12:00"),
+        ] {
+            let at: Zoned = format!("{at}:00[America/New_York]").parse().expect("a time");
+            let at = at.timestamp().as_millisecond();
+            let expected = act(Action::Remind { text: "tea".into(), at });
+            assert_eq!(read(command, "tea later"), expected, "{command}");
+        }
+        assert_eq!(read("remind in 0 minutes: tea", "x"), None);
+        assert_eq!(read("remind yesterday 9:00 pm: tea", "x"), None);
+    }
+
+    #[test]
+    fn only_an_implied_search_may_be_a_request() {
+        for (text, expected) in [
+            ("could anyone see that chrome closes?", true),
+            ("is it possible to have chrome", true),
+            ("who won the match?", false),
+            ("what is recursion", false),
+            ("search for could it be", false),
+            ("open Chrome", false),
+        ] {
+            assert_eq!(may_be_a_request(text, &parse(text, &now())), expected, "{text}");
+        }
+    }
+
+    #[test]
     fn repeated_words_do_not_nest() {
         let _ = parse(&"please don't ".repeat(4_000), &now());
     }
@@ -814,6 +1622,7 @@ mod tests {
         #[test]
         fn never_panics(text in "\\PC{0,120}") {
             let _ = parse(&text, &now());
+            let _ = from_command(&text, &text, &now());
         }
         #[test]
         fn never_panics_after_a_command_word(

@@ -1,13 +1,15 @@
 //! The desktop shell: a window, a tray icon and a shortcut around the engine.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use jarvis_core::engine::{Engine, Snapshot, Understood};
+use jarvis_core::engine::{Engine, Interpreter, Snapshot, Understood};
 use jarvis_core::store::Store;
-use jarvis_platform::{Awake, ThisComputer};
+use jarvis_mind::Mind;
+use jarvis_platform::{Awake, ThisComputer, has_free_memory};
 use jarvis_voice::{Language, Progress, Voice};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
@@ -16,12 +18,13 @@ use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, async_runtime};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt as _, ShortcutState};
-use tauri_plugin_notification::NotificationExt as _;
 
 const STOP_SHORTCUT: &str = "Ctrl+Alt+Backspace";
 const TALK_SHORTCUT: &str = "Ctrl+Alt+Space";
 const SPEECH: &str = "speech_language";
 const KEEP_AWAKE: &str = "keep_awake";
+/// Failed notices before the window opens instead.
+const MOST_NOTICES: usize = 5;
 const REMINDER_CHECK: Duration = Duration::from_secs(5);
 
 /// The engine, or why it could not start. The window shows the reason, because a
@@ -29,8 +32,30 @@ const REMINDER_CHECK: Duration = Duration::from_secs(5);
 type Startup = Result<Arc<Engine>, String>;
 /// Present while JARVIS keeps the computer awake.
 type KeptAwake = Arc<Mutex<Option<Awake>>>;
+/// Set to end a download.
+#[derive(Clone, Default)]
+struct StopDownload(Arc<AtomicBool>);
 type Shared<'a> = State<'a, Startup>;
 type Reply<T> = Result<T, String>;
+
+/// What Gemma needs while it works, in megabytes, with some to spare for other apps.
+const MIND_NEEDS: u64 = 3_500;
+
+struct LocalMind(Arc<Mind>);
+impl Interpreter for LocalMind {
+    fn command(&self, text: &str, stopped: &dyn Fn() -> bool) -> Reply<Option<String>> {
+        if !self.0.is_loaded() && !has_free_memory(MIND_NEEDS) {
+            return if self.0.is_installed() {
+                Err("There isn't enough free memory to work out freer wording. Close an app, \
+                    or use a command I know."
+                    .into())
+            } else {
+                Ok(None)
+            };
+        }
+        self.0.command(text, stopped)
+    }
+}
 
 fn told(error: impl std::fmt::Display) -> String {
     error.to_string()
@@ -124,15 +149,50 @@ async fn install_speech(
     app: AppHandle,
     engine: Shared<'_>,
     voice: State<'_, Arc<Voice>>,
+    stop: State<'_, StopDownload>,
 ) -> Reply<()> {
     let voice = Arc::clone(&voice);
+    let stop = Arc::clone(&stop.0);
+    stop.store(false, Ordering::SeqCst);
     away(engine, move |engine| {
         let (_, languages) = languages(engine)?;
-        Ok(voice.install(&languages, |percent| {
-            let _ = app.emit("speech-download", percent); // Fails only while closing.
+        Ok(voice.install(&languages, &stop, |percent| {
+            let _ = app.emit("download", percent); // Fails only while closing.
         }))
     })
     .await?
+}
+
+/// The megabytes left to download before freer wording is understood. 0 means it is ready.
+#[tauri::command]
+async fn mind(mind: State<'_, Arc<Mind>>) -> Reply<u64> {
+    let mind = Arc::clone(&mind);
+    async_runtime::spawn_blocking(move || mind.megabytes()).await.map_err(told)
+}
+
+#[tauri::command]
+async fn install_mind(
+    app: AppHandle,
+    mind: State<'_, Arc<Mind>>,
+    stop: State<'_, StopDownload>,
+) -> Reply<()> {
+    let (mind, stop) = (Arc::clone(&mind), Arc::clone(&stop.0));
+    stop.store(false, Ordering::SeqCst);
+    let install = move || {
+        mind.install(&stop, |percent| {
+            let _ = app.emit("download", percent); // Fails only while closing.
+        })?;
+        // Prepares it now, so the first request doesn't wait for that. If it can't, that
+        // request says why.
+        let _ = LocalMind(mind).command("hello", &|| stop.load(Ordering::SeqCst));
+        Ok(())
+    };
+    async_runtime::spawn_blocking(install).await.map_err(told)?
+}
+
+#[tauri::command]
+fn stop_download(stop: State<'_, StopDownload>) {
+    stop.0.store(true, Ordering::SeqCst);
 }
 
 /// Listens to one request and submits it, as if it was typed. False if nobody spoke
@@ -256,20 +316,40 @@ fn show(app: &AppHandle) {
     }
 }
 
-fn watch_reminders(app: AppHandle, engine: Arc<Engine>) {
+/// Reports a failure, which Tauri's own notification plugin doesn't.
+fn announce(app: &AppHandle, text: &str) -> Reply<()> {
+    let mut notice = notify_rust::Notification::new();
+    notice.summary("Reminder from JARVIS").body(text);
+    // Windows accepts only the name of an installed app here.
+    #[cfg(windows)]
+    if !tauri::is_dev() {
+        notice.app_id(&app.config().identifier);
+    }
+    #[cfg(not(windows))]
+    let _ = app;
+    notice.show().map(drop).map_err(told)
+}
+
+fn watch_reminders(app: AppHandle, engine: Arc<Engine>, mind: Arc<Mind>) {
     thread::spawn(move || {
+        let mut failures = 0;
         loop {
             let due = engine.store().take_due();
             match due {
                 Ok(due) => {
                     for reminder in &due {
-                        let notice = app.notification().builder();
-                        let notice = notice.title("Reminder from JARVIS").body(&reminder.text);
-                        if let Err(error) = notice.show() {
+                        if let Err(error) = announce(&app, &reminder.text) {
                             eprintln!("a reminder could not be announced: {error}");
-                            if let Err(error) = engine.store().announce_again(reminder.id) {
+                            failures += 1;
+                            if failures > MOST_NOTICES {
+                                // The window lists it as due, so it isn't lost.
+                                failures = 0;
+                                show(&app);
+                            } else if let Err(error) = engine.store().announce_again(reminder.id) {
                                 eprintln!("and it can't be tried again: {error}");
                             }
+                        } else {
+                            failures = 0;
                         }
                     }
                     if !due.is_empty() {
@@ -278,35 +358,39 @@ fn watch_reminders(app: AppHandle, engine: Arc<Engine>) {
                 }
                 Err(error) => eprintln!("reminders could not be read: {error}"),
             }
+            mind.rest(); // Here, so it needs no thread of its own.
             thread::sleep(REMINDER_CHECK);
         }
     });
 }
 
-fn start_engine(app: &AppHandle) -> Startup {
+fn start_engine(app: &AppHandle, mind: Arc<Mind>) -> Startup {
     let folder = app.path().app_local_data_dir().map_err(told)?;
     let store = Store::open(&folder, now_ms).map_err(told)?;
     let handle = app.clone();
-    Ok(Engine::new(store, Box::new(ThisComputer), move || {
+    Ok(Engine::new(store, Box::new(ThisComputer), Box::new(LocalMind(mind)), move || {
         let _ = handle.emit("changed", ()); // Fails only while the app is closing.
     }))
 }
 
 fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    let engine = start_engine(app.handle());
+    let folder = app.path().app_local_data_dir().unwrap_or_default();
+    let mind = Arc::new(Mind::new(folder.join("mind")));
+    app.manage(Arc::clone(&mind));
+    let engine = start_engine(app.handle(), Arc::clone(&mind));
     app.manage(engine.clone());
     let awake = engine.as_ref().ok().and_then(|engine| keep_awake(engine));
     app.manage::<KeptAwake>(Arc::new(Mutex::new(awake)));
-    let models = app.path().app_local_data_dir().unwrap_or_default().join("speech");
-    let voice = Arc::new(Voice::new(models));
+    let voice = Arc::new(Voice::new(folder.join("speech")));
     app.manage(voice);
+    app.manage(StopDownload::default());
     let Ok(engine) = engine else {
         if let Some(window) = app.get_webview_window("main") {
             window.set_title("JARVIS could not start")?;
         }
         return Ok(());
     };
-    watch_reminders(app.handle().clone(), Arc::clone(&engine));
+    watch_reminders(app.handle().clone(), Arc::clone(&engine), mind);
 
     let stopper = Arc::clone(&engine);
     let shortcut = app.global_shortcut().on_shortcut(STOP_SHORTCUT, move |app, _, event| {
@@ -366,7 +450,6 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
         .plugin(tauri_plugin_autostart::Builder::new().build())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .setup(set_up)
         // A reloaded window doesn't know that it was listening.
@@ -400,8 +483,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             snapshot, submit, stop_all, stop, approve, speech, set_speech_language, install_speech,
-            listen, finish_listening, set_owner, forget, delete_reminder, clear_history,
-            starts_with_computer, set_starts_with_computer, keeps_awake, set_keeps_awake
+            mind, install_mind, stop_download, listen, finish_listening, set_owner, forget,
+            delete_reminder, clear_history, starts_with_computer, set_starts_with_computer,
+            keeps_awake, set_keeps_awake
         ])
         .run(tauri::generate_context!());
     if let Err(error) = result {

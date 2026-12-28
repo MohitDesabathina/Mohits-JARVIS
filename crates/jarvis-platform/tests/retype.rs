@@ -9,8 +9,8 @@
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::process::{Child, Command};
-use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
@@ -20,12 +20,13 @@ use jarvis_core::retype::Side;
 use jarvis_platform::ThisComputer;
 use tempfile::TempDir;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETSEL};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetClassNameW, GetWindowTextW, IsWindow, IsWindowVisible,
-    PostMessageW, SMTO_NORMAL, SW_SHOWNOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos,
-    ShowWindow, WM_CLOSE, WM_GETTEXT, WM_GETTEXTLENGTH, WM_SETTEXT,
+    PostMessageW, SMTO_NORMAL, SW_SHOWNOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SetCursorPos,
+    SetWindowPos, ShowWindow, WM_CLOSE, WM_GETTEXT, WM_GETTEXTLENGTH, WM_SETTEXT,
 };
-use windows::core::{BOOL, w};
+use windows::core::{BOOL, HSTRING, w};
 
 const NOTEPAD: &str = "notepad.exe";
 const NOTEPAD_PLUS: &str = r"C:\Program Files\Notepad++\notepad++.exe";
@@ -296,6 +297,34 @@ fn retype(what: &str, lines: usize, left: &App) -> Result<String, String> {
     said
 }
 
+/// Checks the left window against the right one.
+fn check(what: &str) -> String {
+    let start = Instant::now();
+    let said = ThisComputer.run(&Action::Compare(Side::Right), &AtomicBool::new(false));
+    println!("Check ({what}) in {:.2?}: {said:?}", start.elapsed());
+    said.expect("checked")
+}
+
+/// Puts another text in the test's own Notepad.
+fn fill(app: &App, text: &str) {
+    let text = HSTRING::from(text);
+    // SAFETY: the text outlives the call.
+    unsafe { send(app.notepad.expect("Notepad"), WM_SETTEXT, 0, text.as_ptr() as isize) };
+    app.holds.replace(typed(app));
+}
+
+/// Adds text at the end, as a person would.
+fn type_by_hand(app: &App, text: &str) {
+    let area = app.notepad.expect("Notepad");
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let end = i32::MAX as usize;
+    // SAFETY: the text outlives the call.
+    unsafe {
+        send(area, EM_SETSEL, end, end as isize);
+        send(area, EM_REPLACESEL, 1, text.as_ptr() as isize);
+    }
+}
+
 /// Everyday English, numbers and code, with indents and empty lines.
 fn varied(lines: usize) -> String {
     let words: Vec<_> = "the report shows that monthly revenue increased by 12% while costs in \
@@ -359,10 +388,22 @@ fn from_notepad_to_notepad_and_only_when_empty() {
     let said = retype("Notepad to Notepad", many(), &left).expect("typed");
     assert!(said.ends_with("every character matches."));
     assert!(typed(&left) == text);
-    // Now the left window has text, which must stay as it is.
-    let again = retype("again", 0, &left).expect_err("refused");
-    assert!(again.contains("already has text"), "{again}");
+    // Now the left window has all of it, and a second time adds nothing.
+    let again = retype("again", 0, &left).expect("nothing to do");
+    assert!(again.contains("has all of it already"), "{again}");
     assert!(typed(&left) == text);
+    let same = check("the same");
+    assert!(same.starts_with("Everything is correct."), "{same}");
+    // Text that isn't the beginning of the other one stays as it is.
+    type_by_hand(&left, "mine");
+    let text = text + "mine";
+    let refused = retype("other text", 0, &left).expect_err("refused");
+    assert!(refused.contains("already has text"), "{refused}");
+    assert!(typed(&left) == text);
+    let differs = check("another line");
+    assert!(differs.contains("Not everything matches."), "{differs}");
+    // For the end of the test.
+    left.holds.replace(text);
 }
 
 #[test]
@@ -406,8 +447,7 @@ fn prose() -> String {
 }
 
 /// `after` is what the page does once it has drawn its text.
-fn from_a_picture(style: &str, delay_ms: usize, text: &str, after: &str, most_wrong: f64) {
-    let folder = TempDir::new().expect("a folder");
+fn drawn(folder: &TempDir, style: &str, delay_ms: usize, text: &str, after: &str) -> App {
     let page = folder.path().join("page.html");
     let html = format!(
         "<meta charset=utf-8><title>drawn page</title>
@@ -437,16 +477,25 @@ fn from_a_picture(style: &str, delay_ms: usize, text: &str, after: &str, most_wr
     let profile = format!("--user-data-dir={}", folder.path().join("profile").display());
     let page = page.to_str().expect("a path");
     let arguments = [&profile, "--no-first-run", "--no-default-browser-check", page];
-    let right = open(CHROME, &arguments, "drawn page - ", RIGHT);
+    open(CHROME, &arguments, "drawn page - ", RIGHT)
+}
+
+fn from_a_picture(style: &str, delay_ms: usize, text: &str, after: &str, most_wrong: f64) {
+    let folder = TempDir::new().expect("a folder");
+    let right = drawn(&folder, style, delay_ms, text, after);
     compare(&right, &format!("{style}, {delay_ms} ms"), text, most_wrong);
+}
+
+fn enlarge(right: &App) {
+    // SAFETY: takes no pointers.
+    unsafe { SetWindowPos(right.window, None, RIGHT, 0, 514, 740, SWP_NOZORDER) }.expect("larger");
+    thread::sleep(Duration::from_secs(1));
 }
 
 /// Reads the window's picture into an empty Notepad.
 fn compare(right: &App, what: &str, text: &str, most_wrong: f64) {
     let count = text.lines().count();
-    // SAFETY: takes no pointers.
-    unsafe { SetWindowPos(right.window, None, RIGHT, 0, 514, 740, SWP_NOZORDER) }.expect("larger");
-    thread::sleep(Duration::from_secs(1));
+    enlarge(right);
     let left = empty_notepad(LEFT);
     let said = retype(&format!("Picture ({what})"), count, &left);
     let found = typed(&left);
@@ -465,6 +514,49 @@ fn compare(right: &App, what: &str, text: &str, most_wrong: f64) {
 #[ignore = "opens and ends apps"]
 fn from_a_picture_to_notepad() {
     from_a_picture("14px Consolas", 0, &varied(1_000), "", 0.1);
+}
+
+/// The mouse is moved while it reads, and later the run is stopped and asked for again.
+#[test]
+#[ignore = "opens and ends apps"]
+fn from_a_picture_with_interruptions() {
+    let (folder, text) = (TempDir::new().expect("a folder"), varied(1_000));
+    let right = drawn(&folder, "14px Consolas", 0, &text, "");
+    enlarge(&right);
+    let left = empty_notepad(LEFT);
+    let stop = Arc::new(AtomicBool::new(false));
+    let hand = thread::spawn({
+        let stop = Arc::clone(&stop);
+        move || {
+            thread::sleep(Duration::from_millis(1500));
+            // SAFETY: takes no pointers.
+            unsafe { SetCursorPos(20, 500) }.expect("moved");
+            thread::sleep(Duration::from_secs(6));
+            stop.store(true, Ordering::Relaxed);
+        }
+    });
+    let said = ThisComputer.run(&Action::Retype(Side::Right), &stop);
+    println!("Stopped: {said:?}");
+    hand.join().expect("a hand");
+    // What it typed so far is the test's own.
+    left.holds.replace(typed(&left));
+    let why = said.expect_err("stopped");
+    assert!(why.contains("You stopped this.") && why.contains("Ask again"), "{why}");
+    let first = typed(&left).lines().count();
+    assert!((20..950).contains(&first), "{first}");
+    retype("Going on", 1_000, &left).expect("typed");
+    let found = typed(&left);
+    let differ = text.lines().zip(found.lines()).filter(|(one, two)| one != two);
+    differ.clone().take(12).for_each(|(one, two)| println!("  {one:?}\n  {two:?}"));
+    assert_eq!(found.lines().count(), text.lines().count());
+    assert!(differ.count() < 10);
+    // A line that is lost and one that is wrong are both found.
+    let mut wrong: Vec<_> = found.lines().collect();
+    wrong[300] = "wrong";
+    wrong.remove(600);
+    fill(&left, &wrong.join("\r\n"));
+    let said = check("two mistakes");
+    assert!(said.contains("Not everything matches"), "{said}");
 }
 
 #[test]

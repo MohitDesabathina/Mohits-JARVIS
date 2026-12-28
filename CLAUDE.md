@@ -14,7 +14,9 @@ microphone, downloads or the webview.
     cd apps/desktop && npm ci && npm run check && npm test
     cd apps/desktop && npm run tauri build
     cargo run --release -p jarvis-voice --example hear -- MODELS FILE.wav...
+    cargo run --release -p jarvis-mind --example ask -- FOLDER crates/jarvis-mind/phrases.txt
 
+The language model's library is C++, so the build needs CMake and libclang (LLVM).
 On Windows, run `./scripts/speech-library.ps1` first in the same window. Elsewhere,
 the build fetches its speech library itself.
 
@@ -27,12 +29,16 @@ From Linux, check the Windows code with
   approved. Nothing a web page, file or other app says may start one.
 - An action runs at most once. After a crash it is reported, never repeated.
 - Report what was observed. If a result could not be confirmed, say so.
-- JARVIS calls no AI service. ChatGPT and Claude are apps it opens (Mohit,
+- The language model on this computer only suggests one command from a closed list, for
+  words the fixed patterns don't settle. `from_command` reads it strictly. It never sees
+  a window, page or file, and everything it suggests keeps the usual approvals.
+- When a reminder's time is in any doubt, ask. A wrong day is worse than a question.
+- JARVIS calls no online AI service. ChatGPT and Claude are apps it opens (Mohit,
   2026-12-27), and it never types into them, reads them, or touches their sign-ins.
 - Never read, copy or store credentials or a browser's cookies.
 - The microphone is on only while the window says Listening. Sound stays in memory,
   on this computer.
-- Every speech model is pinned by address, size and SHA-256, and so is the Windows
+- Every speech and language model is pinned by address, size and SHA-256, and so is the Windows
   speech library by SHA-256.
 - Every retry, queue, wait and output has a limit.
 - Use fixed argument lists, never a shell.

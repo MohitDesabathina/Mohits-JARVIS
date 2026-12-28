@@ -1,11 +1,13 @@
 # Architecture
 
-One desktop process, four crates and a web interface.
+One desktop process, six crates and a web interface.
 
 | Part | Owns | May not |
 | --- | --- | --- |
 | `crates/jarvis-core` | Understanding requests, permissions, storage | Touch the desktop |
 | `crates/jarvis-platform` | Carrying out an `Action` on Windows or macOS | Decide whether it is allowed |
+| `crates/jarvis-mind` | Suggesting a command for freer wording | Act, answer, or see anything but the request |
+| `crates/jarvis-download` | Fetching and checking large files | Fetch anything that isn't pinned |
 | `crates/jarvis-voice` | Microphone, speech models, speech to text | Act on what it hears |
 | `apps/desktop/src-tauri` | Window, tray, shortcuts, reminders, commands | Hold business rules |
 | `apps/desktop/src` | Showing a snapshot, sending requests, speaking replies | Invent state |
@@ -20,6 +22,7 @@ job and has fewer ways to fail. Split a crate out when it has real contents.
    had been typed.
 2. `intent::parse` matches the whole request against fixed patterns, in English
    first and then in Hindi and Telugu (`indic.rs`), in their own or Latin letters.
+   What they don't settle goes to the language model, if it is installed.
 3. `Engine` saves every action in SQLite before starting it.
 4. An action runs through `Desktop::run`. If it needs approval, it is stored first,
    and a click or a spoken yes moves that stored action from `awaiting_approval` to
@@ -41,7 +44,7 @@ JARVIS uses no extra memory between requests.
 
 "Type the text from the right window into the left one" (`jarvis-core/src/retype.rs`)
 works between exactly two windows in view, side by side. JARVIS's own window doesn't
-count. The target must be empty, and be Notepad, Notepad++ or another window with
+count. The target must be empty or hold the beginning of the text, and be Notepad, Notepad++ or another window with
 Windows' own text area. The text comes from the most exact source that the window has:
 
 | Source | Read with | Exact |
@@ -56,7 +59,19 @@ checks the target before each one, and compares all of it at the end.
 From pictures, `picture.rs` takes what moved when the wheel turned as the text, and
 finds how many rows it moved by. It cuts between lines, so each row is read once, by
 Windows' own text recognition, on this computer. Three readers work while the window
-scrolls on. It starts from what is in view. If the person moves the mouse, it stops.
+scrolls on. It starts from what is in view. If the person uses the mouse or covers the
+window, it waits until nobody has touched the computer for 3 seconds, for 10 minutes at
+most. It goes on only if the window then looks as it did before.
+
+Every text is checked once it is typed, and "check if everything typed is correct" does
+the same later. An exact text is compared whole. For a picture, the window is scrolled to
+its beginning and read again with larger letters, and `follow.rs` compares the two
+readings line by line. A mistake made both times isn't found, and the answer says so.
+
+After a stop, asking again goes on. An exact text goes on only if the target holds
+exactly its beginning. For a picture, `follow.rs` finds the lines in view among those
+that were typed, follows them to the end and types what comes after. If the place isn't
+certain, as when the same lines repeat, it types nothing.
 
 Recognition alone mistakes or drops some letters every time. On a screen, one letter is
 drawn with the same pixels over and over, so `letters.rs` names each shape once, from
@@ -87,6 +102,9 @@ only after the browser has said again that it isn't an assistant's.
 | Nobody speaks for 8 seconds | It stops listening and says it heard nothing |
 | Speech never pauses | It ends after 28.8 seconds and uses what it has |
 | Download cut off or changed | Refused; it is not marked as installed |
+| The language model is missing, slow, damaged or wrong | Each request gives up after 12 seconds and says so if the model failed. Opening the model comes on top: 2 to 3 seconds, or about 20 after an update of its instructions or a damaged state. A wrong suggestion asks before it closes, reminds, searches, remembers or asks another app |
+| Little free memory | The language model isn't loaded |
+| A download stands still for a minute | It ends with a message |
 | Words misheard | An unknown request is answered with help; closing an app still asks |
 | Stop, or a closed window, while typing out a text | Reading, or the block under way, finishes first. Then it ends and says how much is there |
 | The person types in the target meanwhile | It stops, or the final comparison fails; either is reported |

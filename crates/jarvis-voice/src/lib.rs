@@ -6,11 +6,11 @@ mod microphone;
 mod model;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use endpoint::{Endpoint, Turn};
 use sherpa_onnx::{OfflineRecognizer, VoiceActivityDetector};
@@ -41,6 +41,8 @@ const RATE: u32 = 16_000;
 /// The speech detector's fixed frame: 32 ms.
 const FRAME: usize = 512;
 const SILENT_MICROPHONE: Duration = Duration::from_secs(3);
+/// How often to notice a stop while no sound arrives.
+const CHECK: Duration = Duration::from_millis(200);
 
 const LISTENING: u8 = 0;
 const FINISHED: u8 = 1;
@@ -104,8 +106,14 @@ impl Voice {
         self.missing(languages).into_iter().map(model::megabytes).sum()
     }
 
-    /// Downloads what is missing. `progress` gets a percentage when it changes.
-    pub fn install(&self, languages: &[Language], progress: impl Fn(u8)) -> Result<(), String> {
+    /// Downloads what is missing. `progress` gets a percentage when it changes. Setting
+    /// `stop` ends it.
+    pub fn install(
+        &self,
+        languages: &[Language],
+        stop: &AtomicBool,
+        progress: impl Fn(u8),
+    ) -> Result<(), String> {
         let Ok(_only) = self.installing.try_lock() else {
             return Err("The speech models are already downloading.".into());
         };
@@ -113,7 +121,7 @@ impl Voice {
         let shown = AtomicU8::new(u8::MAX);
         let mut before = 0;
         for language in self.missing(languages) {
-            model::install(&self.folder, language, |done| {
+            model::install(&self.folder, language, stop, |done| {
                 let percent = u8::try_from((before + done) * 100 / total).unwrap_or(100).min(100);
                 if shown.swap(percent, Ordering::Relaxed) != percent {
                     progress(percent);
@@ -263,14 +271,19 @@ impl Voice {
         let mut endpoint = Endpoint::default();
         let mut speech: Vec<f32> = Vec::new();
         let mut done = 0;
+        let mut last_sound = Instant::now();
         loop {
             match signal.load(Ordering::SeqCst) {
                 CANCELLED => return Ok(None),
                 FINISHED => return Ok(endpoint.heard().then_some(speech)),
                 _ => {}
             }
-            match microphone.sound.recv_timeout(SILENT_MICROPHONE) {
-                Ok(sound) => speech.extend(sound?),
+            match microphone.sound.recv_timeout(CHECK) {
+                Ok(sound) => {
+                    speech.extend(sound?);
+                    last_sound = Instant::now();
+                }
+                Err(RecvTimeoutError::Timeout) if last_sound.elapsed() < SILENT_MICROPHONE => {}
                 Err(RecvTimeoutError::Timeout) => {
                     return Err("The microphone isn't sending any sound.".into());
                 }
