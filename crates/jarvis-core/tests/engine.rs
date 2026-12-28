@@ -342,10 +342,27 @@ fn it_asks_what_to_type() {
     let milk = "Buy milk and eggs".into();
     let enter = Action::Enter { text: milk, field: String::new(), app: "notepad".into() };
     assert_eq!(world.actions(), [enter]);
-    // Any other request counts as that, and ends the question.
+    // Text that sounds like a command is still the text.
+    for text in ["hello", "Open house on Sunday", "Close the deal with Ravi", "remember the milk"] {
+        world.say("type in notepad");
+        let effect = world.say(text).effect.unwrap_or_default();
+        assert_eq!(effect, format!("Type \"{text}\" in notepad"));
+        world.say("no");
+    }
+    // A stop ends the question.
     world.say("type in notepad");
-    world.say("mute");
-    assert_ne!(world.say("Buy milk and eggs").state, "awaiting_approval");
+    world.engine.stop_all().expect("stopped");
+    assert_ne!(world.say("will it rain in Delhi").state, "awaiting_approval");
+    // Words that only look like an app do nothing.
+    let done = world.actions().len();
+    for text in [
+        "type 2 diabetes in children", "write good morning in Telugu", "tap water in Hyderabad",
+        "scroll the page down", "hindi mein ek kavita likho", "తెలుగులో ఒక కథ రాయి",
+        "enter key not working in Excel", "type milk in the search box",
+    ] {
+        assert_ne!(world.say(text).state, "awaiting_approval", "{text}");
+    }
+    assert_eq!(world.actions().len(), done);
     assert!(world.say("Can you read notepad").answer.expect("one").contains("side by side"));
 }
 

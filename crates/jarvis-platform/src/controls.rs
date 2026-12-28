@@ -46,10 +46,11 @@ pub fn pick(wanted: &str, names: &[String]) -> Result<usize, String> {
 
 /// Fields that hold secrets, even where the app forgot to mark them.
 pub fn is_secret(name: &str) -> bool {
-    const SECRETS: [&str; 18] = [
+    const SECRETS: [&str; 26] = [
         "password", "passcode", "passwort", "passphrase", "pin", "cvv", "cvc", "otp", "ssn",
         "security code", "card number", "verification code", "one-time code", "social security",
-        "aadhaar", "account number", "पासवर्ड", "పాస్‌వర్డ్",
+        "aadhaar", "account number", "पासवर्ड", "పాస్‌వర్డ్", "పాస్వర్డ్", "पिन", "ओटीपी", "ఓటీపీ", "api key",
+        "token", "secret", "cvv2",
     ];
     let name = plain(name).replace(['-', '_', '(', ')', '/', ','], " ");
     let name = format!(" {} ", name.split_whitespace().collect::<Vec<_>>().join(" "));
@@ -59,12 +60,44 @@ pub fn is_secret(name: &str) -> bool {
 /// Programs that JARVIS never operates: they hold secrets, guard the computer, or would run
 /// whatever is typed.
 pub fn is_off_limits(program: &str) -> bool {
-    const PROGRAMS: [&str; 20] = [
+    const PROGRAMS: [&str; 30] = [
         "windowsterminal", "openconsole", "conhost", "cmd", "powershell", "pwsh", "powershell_ise",
         "bash", "wsl", "mintty", "regedit", "1password", "bitwarden", "keepass", "keepassxc",
-        "lastpass", "dashlane", "credentialuibroker", "consent", "securityhealthhost",
+        "lastpass", "dashlane", "credentialuibroker", "consent", "securityhealthhost", "putty",
+        "alacritty", "wezterm gui", "conemu64", "tabby", "proton pass", "protonpass", "enpass",
+        "nordpass", "roboform",
     ];
-    program.is_empty() || PROGRAMS.contains(&program)
+    program.is_empty() || PROGRAMS.contains(&program.replace('-', " ").as_str())
+}
+
+/// Whether what shows is different. `None` if one of the two looks failed.
+pub fn has_changed<T: PartialEq>(before: Option<&T>, after: Option<&T>) -> Option<bool> {
+    Some(before? != after?)
+}
+
+/// What a scroll did, from the position in percent before and after it.
+pub fn scrolled(app: &str, before: Option<f64>, after: Option<f64>, down: bool) -> String {
+    let (Some(before), Some(after)) = (before, after) else {
+        return format!("I scrolled in {app}, but it doesn't say whether it moved.");
+    };
+    let moved = if down { after - before } else { before - after };
+    let (way, end) = if down { ("down", "end") } else { ("up", "top") };
+    if moved > 0.0 {
+        format!("I scrolled {way} in {app}.")
+    } else if if down { after > 99.0 } else { after < 1.0 } {
+        format!("{app} is already at the {end}.")
+    } else {
+        format!("I tried to scroll {way} in {app}, but it didn't move.")
+    }
+}
+
+/// Why JARVIS may not use a window that shows these web pages. A side panel counts too.
+pub fn refused_pages(addresses: &[String], is_browser: bool) -> Option<&'static str> {
+    if addresses.iter().any(|address| crate::retype::is_assistant_page(address)) {
+        return Some("I don't use ChatGPT and Claude for you, only open them.");
+    }
+    let is_unknown = is_browser && addresses.is_empty() || addresses.iter().any(String::is_empty);
+    is_unknown.then_some("That window doesn't say which page it shows, so I left it alone.")
 }
 
 #[cfg(test)]
@@ -98,5 +131,38 @@ mod tests {
     fn terminals_and_unknown_programs_are_off_limits() {
         assert!(is_off_limits("cmd") && is_off_limits("windowsterminal") && is_off_limits(""));
         assert!(!is_off_limits("notepad"));
+    }
+
+    #[test]
+    fn it_only_claims_what_it_saw() {
+        assert_eq!(has_changed(Some(&1), Some(&2)), Some(true));
+        assert_eq!(has_changed(Some(&1), Some(&1)), Some(false));
+        assert_eq!(has_changed(Some(&1), None), None);
+        assert_eq!(has_changed(None, Some(&1)), None);
+        for (before, after, down, expected) in [
+            (Some(0.0), Some(20.0), true, "I scrolled down"),
+            (Some(20.0), Some(0.0), false, "I scrolled up"),
+            (Some(100.0), Some(100.0), true, "X is already at the end"),
+            (Some(0.0), Some(0.0), false, "X is already at the top"),
+            (Some(50.0), Some(50.0), true, "I tried"),
+            (Some(50.0), Some(40.0), true, "I tried"),
+            (Some(50.0), None, true, "I scrolled in X, but"),
+        ] {
+            let answer = scrolled("X", before, after, down);
+            assert!(answer.starts_with(expected), "{answer}");
+        }
+    }
+
+    #[test]
+    fn an_assistant_in_any_part_of_the_window_is_refused() {
+        let refused = |pages: &[&str], is_browser| {
+            refused_pages(&pages.iter().map(ToString::to_string).collect::<Vec<_>>(), is_browser)
+        };
+        assert!(refused(&["https://example.com", "https://claude.ai/new"], true).is_some());
+        assert!(refused(&["https://chatgpt.com/c/1"], false).is_some());
+        assert!(refused(&["https://example.com", ""], true).is_some());
+        assert!(refused(&[], true).is_some());
+        assert!(refused(&["https://example.com"], true).is_none());
+        assert!(refused(&[], false).is_none());
     }
 }

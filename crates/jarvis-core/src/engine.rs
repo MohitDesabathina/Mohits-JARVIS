@@ -8,6 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use jiff::Zoned;
 use serde::Serialize;
@@ -43,6 +44,8 @@ pub trait Interpreter: Send + Sync {
     ) -> std::result::Result<Option<String>, String>;
 }
 
+/// How long the next request counts as the text to type.
+const ANSWER_WITHIN: Duration = Duration::from_secs(120);
 /// Requests that may wait for the interpreter at once.
 const MOST_THINKING: usize = 3;
 
@@ -118,8 +121,9 @@ pub struct Engine {
     misses: AtomicUsize,
     /// Emergency stops so far. A request begun before one never starts an action.
     stops: AtomicU64,
-    /// The app that JARVIS just asked "what should I type?" about.
-    typing_in: Mutex<Option<String>>,
+    /// The app that JARVIS just asked "what should I type?" about, with the count of stops
+    /// and the time then.
+    typing_in: Mutex<Option<(String, u64, Instant)>>,
 }
 
 /// A panic elsewhere can't leave these half-changed: each holds one value that
@@ -219,8 +223,13 @@ impl Engine {
         let intent = parse(text, &Zoned::now());
         let typing_in = lock(&self.typing_in).take();
         let intent = match (typing_in, intent) {
-            // The answer to "what should I type?". It is shown before it is typed.
-            (Some(app), Intent::Unknown(_) | Intent::Act(Action::Search(_))) => {
+            // The answer to "what should I type?", even if it sounds like a command: "Close
+            // the deal with Ravi". It is shown before it is typed.
+            (Some((app, before, asked)), intent)
+                if before == stops
+                    && asked.elapsed() < ANSWER_WITHIN
+                    && !matches!(intent, Intent::Stop | Intent::No | Intent::Yes) =>
+            {
                 Intent::Act(Action::Enter { text: text.trim().into(), field: String::new(), app })
             }
             (_, intent) => self.interpret(text, intent, stops),
@@ -239,14 +248,16 @@ impl Engine {
     /// Asks the interpreter about words that the fixed patterns didn't settle.
     fn interpret(&self, text: &str, intent: Intent, stops: u64) -> Intent {
         let intent = match intent {
-            // "Switch to dark mode" isn't about an app.
+            // "Switch to dark mode" isn't about an app, nor is "write hello in Telugu".
             Intent::Act(Action::Show(name))
             | Intent::Read { app: name, .. }
             | Intent::TypeWhat { app: name }
-                if !self.is_known(&name) =>
-            {
-                Intent::Unknown(text.trim().into())
-            }
+            | Intent::Controls { app: name }
+            | Intent::Act(
+                Action::Press { app: name, .. }
+                | Action::Enter { app: name, .. }
+                | Action::Scroll { app: name, .. },
+            ) if !self.is_known(&name) => Intent::Unknown(text.trim().into()),
             other => other,
         };
         if !matches!(intent, Intent::Unknown(_)) && !may_be_a_request(text, &intent) {
@@ -321,7 +332,7 @@ impl Engine {
             Intent::TypeWhat { app } => {
                 let app = self.desktop.app_called(&app).unwrap_or(app);
                 let answer = format!("What should I type in {app}? Say or type just the text.");
-                *lock(&self.typing_in) = Some(app);
+                *lock(&self.typing_in) = Some((app, stops, Instant::now()));
                 answer
             }
             Intent::Read { app, .. } => {

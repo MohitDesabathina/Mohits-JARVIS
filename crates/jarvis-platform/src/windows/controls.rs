@@ -2,37 +2,43 @@
 //! readers do. It never moves the mouse or sends keys, so it can't hit another window.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use jarvis_core::engine::plain_title;
-use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, ExpandCollapseState_Expanded, IUIAutomation2, IUIAutomationElement,
     IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationScrollPattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
     ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
-    ToggleState_On, TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID,
-    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
+    ToggleState_Off, ToggleState_On, TreeScope_Descendants, UIA_BoundingRectanglePropertyId,
+    UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_FrameworkIdPropertyId,
     UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
-    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_ListItemControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_RadioButtonControlTypeId,
-    UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_SplitButtonControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TogglePatternId, UIA_ValuePatternId,
+    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_IsValuePatternAvailablePropertyId,
+    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PATTERN_ID,
+    UIA_PROPERTY_ID, UIA_RadioButtonControlTypeId, UIA_ScrollPatternId,
+    UIA_ScrollVerticallyScrollablePropertyId, UIA_SelectionItemPatternId,
+    UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TogglePatternId,
+    UIA_ValueIsReadOnlyPropertyId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOTOWNER, GetAncestor, GetForegroundWindow, IsIconic,
+};
 use windows::core::{BSTR, Interface};
 
-use super::{Done, Window, describe, document, panes, told, windows, windows_of};
-use crate::controls::{is_off_limits, is_secret, pick};
+use super::{Done, Window, describe, panes, told, windows, windows_of};
+use crate::controls::{has_changed, is_off_limits, is_secret, pick, refused_pages, scrolled};
 use crate::retype::is_browser;
 
 /// For one question to an app. An app that hangs must not hold JARVIS.
 const ANSWER_MS: u32 = 10_000;
+/// A browser describes its page only once something asks, which takes a moment.
+const WAKING: Duration = Duration::from_secs(5);
 /// How long to look for a change afterwards.
 const EFFECT: Duration = Duration::from_secs(3);
 /// A window with more is a web page or list that would take too long to look through.
@@ -55,6 +61,10 @@ struct Control {
     name: String,
     kind: UIA_CONTROLTYPE_ID,
     is_password: bool,
+    /// Whether it takes text now.
+    writes: bool,
+    scrolls: bool,
+    area: i64,
 }
 
 /// One window of the app, and what is needed to notice that something else happened to it.
@@ -65,18 +75,38 @@ struct Place {
     last_input: u32,
 }
 
+/// Waits for the request before, unless this one is stopped.
+fn take_turn(stop: &AtomicBool) -> Result<MutexGuard<'static, ()>, String> {
+    loop {
+        match BUSY.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(guard)) => return Ok(guard.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        if stop.load(Ordering::SeqCst) {
+            return Err(STOPPED.into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+const STOPPED: &str = "Stopped before I did anything.";
+
 /// When the person last touched the mouse or keyboard, in ticks.
-fn last_input() -> u32 {
+fn last_input() -> Result<u32, String> {
     let mut info =
         LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, ..Default::default() };
-    // SAFETY: the pointer is a live local that says its own size. On failure it stays 0.
-    let _ = unsafe { GetLastInputInfo(&raw mut info) };
-    info.dwTime
+    // SAFETY: the pointer is a live local that says its own size.
+    if unsafe { GetLastInputInfo(&raw mut info) }.as_bool() {
+        Ok(info.dwTime)
+    } else {
+        Err("I can't tell whether you are using the computer, so I did nothing.".into())
+    }
 }
 
 impl Place {
     fn new(app: &str) -> Result<Self, String> {
-        let last_input = last_input();
+        let last_input = last_input()?;
         // SAFETY: takes no pointers.
         let is_shown = |window: &Window| !unsafe { IsIconic(window.handle) }.as_bool();
         let open = windows_of(app);
@@ -99,9 +129,7 @@ impl Place {
         if is_off_limits(&window.program) {
             return Err(format!("For safety, I don't press or type anything in {app}."));
         }
-        if panes::is_an_assistant(window.handle)
-            || is_browser(&window.program) && document::may_show_assistant(window.handle)
-        {
+        if panes::is_an_assistant(window.handle) {
             return Err("I don't use ChatGPT and Claude for you, only open them.".into());
         }
         // SAFETY: COM is running on this thread, and the objects stay on it.
@@ -112,42 +140,80 @@ impl Place {
             automation.SetTransactionTimeout(ANSWER_MS).map_err(told)?;
             automation
         };
-        Ok(Self { automation, window, app: app.into(), last_input })
+        let place = Self { automation, window, app: app.into(), last_input };
+        if is_browser(&place.window.program) {
+            wait(WAKING, || place.controls().is_ok()); // If it never is, the next look says why.
+        }
+        Ok(place)
     }
 
-    /// Every enabled control that is in view, asked for in one go.
-    fn controls(&self) -> windows::core::Result<Vec<Control>> {
-        let mut found = Vec::new();
+    /// Every enabled control that is in view, asked for in one go. An error if the window
+    /// shows ChatGPT or Claude anywhere, or too much to look through.
+    fn controls(&self) -> Result<Vec<Control>, String> {
+        let (controls, pages) = self.read().map_err(silent)??;
+        match refused_pages(&pages, is_browser(&self.window.program)) {
+            Some(why) => Err(why.into()),
+            None => Ok(controls),
+        }
+    }
+
+    /// The controls, and the addresses of the web pages.
+    #[allow(clippy::type_complexity)]
+    fn read(&self) -> windows::core::Result<Result<(Vec<Control>, Vec<String>), String>> {
+        let (mut found, mut pages) = (Vec::new(), Vec::new());
         // SAFETY: every object is live and belongs to this thread.
         unsafe {
             let root = self.automation.ElementFromHandle(self.window.handle)?;
             let request = self.automation.CreateCacheRequest()?;
             for property in [
                 UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_IsPasswordPropertyId,
-                UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+                UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_FrameworkIdPropertyId,
+                UIA_BoundingRectanglePropertyId, UIA_IsValuePatternAvailablePropertyId,
+                UIA_ValueIsReadOnlyPropertyId, UIA_ScrollVerticallyScrollablePropertyId,
             ] {
                 request.AddProperty(property)?;
             }
             let all = self.automation.ControlViewCondition()?;
             let all = root.FindAllBuildCache(TreeScope_Descendants, &all, &request)?;
-            for index in 0..all.Length()?.min(MOST) {
+            if all.Length()? > MOST {
+                // A second control of the same name could be among the rest.
+                return Ok(Err(format!("{} shows too much for me to be sure.", self.app)));
+            }
+            for index in 0..all.Length()? {
                 let element = all.GetElement(index)?;
+                let is = |property: UIA_PROPERTY_ID| {
+                    let value = element.GetCachedPropertyValue(property);
+                    value.is_ok_and(|value| bool::try_from(&value).unwrap_or(false))
+                };
+                let kind = element.CachedControlType()?;
+                let framework = element.CachedFrameworkId()?.to_string();
+                let is_web = ["Chrome", "Edge", "Gecko", "WebView"].contains(&framework.as_str());
+                if kind == UIA_DocumentControlTypeId && is_web {
+                    let page: windows::core::Result<IUIAutomationValuePattern> =
+                        element.GetCurrentPatternAs(UIA_ValuePatternId);
+                    let address = page.and_then(|page| page.CurrentValue());
+                    pages.push(address.map(|text| text.to_string()).unwrap_or_default());
+                }
                 if !element.CachedIsEnabled()?.as_bool() || element.CachedIsOffscreen()?.as_bool() {
                     continue;
                 }
                 found.push(Control {
                     name: element.CachedName()?.to_string(),
-                    kind: element.CachedControlType()?,
+                    kind,
                     is_password: element.CachedIsPassword()?.as_bool(),
+                    writes: is(UIA_IsValuePatternAvailablePropertyId)
+                        && !is(UIA_ValueIsReadOnlyPropertyId),
+                    scrolls: is(UIA_ScrollVerticallyScrollablePropertyId),
+                    area: panes::area(element.CachedBoundingRectangle()?),
                     element,
                 });
             }
         }
-        Ok(found)
+        Ok(Ok((found, pages)))
     }
 
     fn of_kind(&self, kinds: &[UIA_CONTROLTYPE_ID]) -> Result<Vec<Control>, String> {
-        let mut controls = self.controls().map_err(silent)?;
+        let mut controls = self.controls()?;
         controls.retain(|control| kinds.contains(&control.kind));
         Ok(controls)
     }
@@ -155,6 +221,7 @@ impl Place {
     /// The last look before something changes: the same window of the same app, the same
     /// control, and nobody else at work in it.
     fn check(&self, control: &Control, stop: &AtomicBool) -> Result<(), String> {
+        self.controls()?; // The page may be another one by now.
         let is_same = describe(self.window.handle).is_some_and(|now| {
             now.program == self.window.program && now.title == self.window.title
         });
@@ -167,86 +234,109 @@ impl Place {
         if !is_same || !is_ready {
             return Err(format!("{} changed while I was looking, so I did nothing.", self.app));
         }
-        // SAFETY: takes nothing and returns a handle that is only compared.
-        let is_in_front = unsafe { GetForegroundWindow() } == self.window.handle;
-        if is_in_front && last_input() != self.last_input {
+        // SAFETY: neither takes pointers, and the handle is only compared. A dialog's owner is
+        // the window it belongs to.
+        let front = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) };
+        if front == self.window.handle && last_input()? != self.last_input {
             return Err(format!("You are using {} yourself, so I did nothing.", self.app));
         }
         if stop.load(Ordering::SeqCst) {
-            return Err("Stopped before I did anything.".into());
+            return Err(STOPPED.into());
         }
         Ok(())
     }
 
-    /// What shows: the app's windows, and this window's controls.
-    fn sight(&self) -> (Vec<(HWND, String)>, Option<Vec<String>>) {
+    /// What shows: the app's windows, and this window's controls. `None` if it can't tell.
+    fn sight(&self) -> Option<Sight> {
         let mut all = windows();
         all.retain(|window| window.program == self.window.program);
-        let all = all.into_iter().map(|window| (window.handle, window.title)).collect();
-        let names = self.controls().ok();
-        (all, names.map(|all| all.into_iter().map(|control| control.name).collect()))
+        let all: Vec<_> =
+            all.into_iter().map(|window| (window.handle.0 as usize, window.title)).collect();
+        if !all.iter().any(|(handle, _)| *handle == self.window.handle.0 as usize) {
+            return Some((all, Vec::new())); // It closed.
+        }
+        let names = self.controls().ok()?;
+        Some((all, names.into_iter().map(|control| control.name).collect()))
     }
 }
+
+/// Windows with their titles, and names of controls.
+type Sight = (Vec<(usize, String)>, Vec<String>);
 
 fn silent(error: windows::core::Error) -> String {
     format!("That window doesn't answer me. {}", told(error))
 }
 
-fn pattern<T: Interface>(
-    control: &Control,
-    id: windows::Win32::UI::Accessibility::UIA_PATTERN_ID,
-) -> Option<T> {
+fn pattern<T: Interface>(control: &Control, id: UIA_PATTERN_ID) -> Option<T> {
     // SAFETY: callers pair the interface with its own identifier, and the element is live.
     unsafe { control.element.GetCurrentPatternAs(id) }.ok()
 }
 
-/// Whether a check box is on, or an option is chosen. `None` for a plain button.
-fn state(control: &Control) -> Option<bool> {
-    // SAFETY: the patterns are live and belong to this thread.
-    unsafe {
-        if let Some(toggle) = pattern::<IUIAutomationTogglePattern>(control, UIA_TogglePatternId) {
-            return Some(toggle.CurrentToggleState().ok()? == ToggleState_On);
+/// The one way in which a control is used.
+enum Way {
+    Invoke(IUIAutomationInvokePattern),
+    Toggle(IUIAutomationTogglePattern),
+    Select(IUIAutomationSelectionItemPattern),
+    Expand(IUIAutomationExpandCollapsePattern),
+}
+
+impl Way {
+    fn of(control: &Control) -> Option<Self> {
+        let toggle = || pattern(control, UIA_TogglePatternId).map(Self::Toggle);
+        let select = || pattern(control, UIA_SelectionItemPatternId).map(Self::Select);
+        let invoke = || pattern(control, UIA_InvokePatternId).map(Self::Invoke);
+        let expand = || pattern(control, UIA_ExpandCollapsePatternId).map(Self::Expand);
+        if control.kind == UIA_CheckBoxControlTypeId {
+            toggle()
+        } else if [UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId].contains(&control.kind) {
+            select().or_else(invoke)
+        } else {
+            invoke().or_else(toggle).or_else(select).or_else(expand)
         }
-        let item: IUIAutomationSelectionItemPattern = pattern(control, UIA_SelectionItemPatternId)?;
-        Some(item.CurrentIsSelected().ok()?.as_bool())
+    }
+
+    /// Such as "on". `None` for a plain button, or if it can't tell.
+    fn state(&self) -> Option<&'static str> {
+        // SAFETY: the patterns are live and belong to this thread.
+        unsafe {
+            Some(match self {
+                Self::Invoke(_) => return None,
+                Self::Toggle(it) => match it.CurrentToggleState().ok()? {
+                    state if state == ToggleState_On => "on",
+                    state if state == ToggleState_Off => "off",
+                    _ => "partly on",
+                },
+                Self::Select(it) => {
+                    if it.CurrentIsSelected().ok()?.as_bool() {
+                        CHOSEN
+                    } else {
+                        "not chosen"
+                    }
+                }
+                Self::Expand(it) => {
+                    let state = it.CurrentExpandCollapseState().ok()?;
+                    if state == ExpandCollapseState_Expanded { "open" } else { "closed" }
+                }
+            })
+        }
+    }
+
+    /// Never called twice: a second try could repeat what the first one did.
+    fn take(&self) -> windows::core::Result<()> {
+        // SAFETY: the patterns are live and belong to this thread.
+        unsafe {
+            match self {
+                Self::Invoke(it) => it.Invoke(),
+                Self::Toggle(it) => it.Toggle(),
+                Self::Select(it) => it.Select(),
+                Self::Expand(it) if self.state() == Some("open") => it.Collapse(),
+                Self::Expand(it) => it.Expand(),
+            }
+        }
     }
 }
 
-/// Uses a control once, in the way that it offers. Never twice: a second try could repeat
-/// what the first one did.
-fn use_once(control: &Control) -> Result<(), String> {
-    // SAFETY: the patterns are live and belong to this thread.
-    let used = unsafe {
-        if let Some(it) = pattern::<IUIAutomationInvokePattern>(control, UIA_InvokePatternId) {
-            it.Invoke()
-        } else if let Some(it) = pattern::<IUIAutomationTogglePattern>(control, UIA_TogglePatternId)
-        {
-            it.Toggle()
-        } else if let Some(it) =
-            pattern::<IUIAutomationSelectionItemPattern>(control, UIA_SelectionItemPatternId)
-        {
-            it.Select()
-        } else if let Some(it) =
-            pattern::<IUIAutomationExpandCollapsePattern>(control, UIA_ExpandCollapsePatternId)
-        {
-            if it.CurrentExpandCollapseState().map_err(told)? == ExpandCollapseState_Expanded {
-                it.Collapse()
-            } else {
-                it.Expand()
-            }
-        } else {
-            return Err(format!("\"{}\" can't be pressed this way.", plain_title(&control.name)));
-        }
-    };
-    used.map_err(|error| {
-        format!(
-            "I pressed \"{}\", but the app didn't confirm it, so please look. I won't press it \
-             again. {}",
-            plain_title(&control.name),
-            told(error)
-        )
-    })
-}
+const CHOSEN: &str = "chosen";
 
 fn wait(limit: Duration, mut is_done: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
@@ -260,51 +350,59 @@ fn wait(limit: Duration, mut is_done: impl FnMut() -> bool) -> bool {
 }
 
 pub fn press(name: &str, app: &str, stop: &AtomicBool) -> Done {
-    let _busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+    let _busy = take_turn(stop)?;
     let place = Place::new(app)?;
     let controls = place.of_kind(&PRESSABLE)?;
     let names: Vec<_> = controls.iter().map(|control| control.name.clone()).collect();
     let control = &controls[pick(name, &names)?];
     let shown = plain_title(&control.name);
-    let state_before = state(control);
+    let way = Way::of(control).ok_or_else(|| format!("\"{shown}\" can't be pressed this way."))?;
+    let was = way.state();
+    if was == Some(CHOSEN) {
+        return Ok(format!("\"{shown}\" is already chosen in {app}."));
+    }
     let before = place.sight();
     place.check(control, stop)?;
-    use_once(control)?;
-    if let Some(was) = state_before {
-        let mut is = was;
-        let changed = wait(EFFECT, || {
-            is = state(control).unwrap_or(was);
-            is != was
-        });
-        if changed {
-            return Ok(format!("\"{shown}\" is {} in {app}.", if is { "on" } else { "off" }));
-        }
-        if was && control.kind != UIA_CheckBoxControlTypeId {
-            return Ok(format!("\"{shown}\" was already chosen in {app}."));
+    way.take().map_err(|error| {
+        format!(
+            "I tried to press \"{shown}\", but the app didn't confirm it, so please look. I won't \
+             press it again. {}",
+            told(error)
+        )
+    })?;
+    if was.is_some() {
+        let mut is = None;
+        if wait(EFFECT, || {
+            is = way.state();
+            is.is_some() && is != was
+        }) {
+            return Ok(format!("\"{shown}\" is {} in {app}.", is.unwrap_or_default()));
         }
     }
-    Ok(if wait(EFFECT, || place.sight() != before) {
-        format!("I pressed \"{shown}\" in {app}, and its window changed.")
-    } else {
-        format!("I pressed \"{shown}\" in {app}, but I can't see that anything changed.")
+    let mut changed = None;
+    wait(EFFECT, || {
+        changed = has_changed(before.as_ref(), place.sight().as_ref());
+        changed == Some(true)
+    });
+    Ok(match changed {
+        Some(true) => format!("I pressed \"{shown}\" in {app}, and its window changed."),
+        Some(false) => {
+            format!("I pressed \"{shown}\" in {app}, but I can't see that anything changed.")
+        }
+        None => format!("I pressed \"{shown}\" in {app}, but I can't tell what it did."),
     })
 }
 
 /// Enters text in an empty field, and reads it back.
 pub fn enter(text: &str, field: &str, app: &str, stop: &AtomicBool) -> Done {
-    let _busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+    let _busy = take_turn(stop)?;
     if is_secret(field) {
         return Err("I leave passwords and other secrets to you.".into());
     }
     let place = Place::new(app)?;
     let mut fields = place.of_kind(&FIELDS)?;
-    let writes = |control: &Control| {
-        let value: Option<IUIAutomationValuePattern> = pattern(control, UIA_ValuePatternId);
-        // SAFETY: the pattern is live and belongs to this thread.
-        value.is_some_and(|v| unsafe { v.CurrentIsReadOnly() }.is_ok_and(|no| !no.as_bool()))
-    };
     // A password field's content is never even asked for.
-    fields.retain(|control| !control.is_password && !is_secret(&control.name) && writes(control));
+    fields.retain(|control| !control.is_password && !is_secret(&control.name) && control.writes);
     let control = if field.is_empty() {
         match &fields[..] {
             [only] => only,
@@ -318,6 +416,10 @@ pub fn enter(text: &str, field: &str, app: &str, stop: &AtomicBool) -> Done {
     } else {
         let names: Vec<_> = fields.iter().map(|control| control.name.clone()).collect();
         &fields[pick(field, &names)?]
+    };
+    let label = match plain_title(&control.name) {
+        name if name.is_empty() => String::new(),
+        name => format!(" in \"{name}\""),
     };
     let value: IUIAutomationValuePattern =
         pattern(control, UIA_ValuePatternId).ok_or("That field doesn't take text.")?;
@@ -333,50 +435,38 @@ pub fn enter(text: &str, field: &str, app: &str, stop: &AtomicBool) -> Done {
     })?;
     let same = |found: &str| found.replace("\r\n", "\n").replace('\r', "\n").trim_end() == text;
     if wait(EFFECT, || read().is_ok_and(|found| same(&found))) {
-        Ok(format!("I typed it in {app}. Nothing was sent."))
+        Ok(format!("I typed it{label} in {app}. Nothing was sent."))
     } else {
         Err(format!("I typed in {app}, but the field shows something else. Please look."))
     }
 }
 
 pub fn scroll(app: &str, down: bool, stop: &AtomicBool) -> Done {
-    let _busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+    let _busy = take_turn(stop)?;
     let place = Place::new(app)?;
-    let area = |control: &Control| {
-        // SAFETY: the element is live and belongs to this thread.
-        unsafe { control.element.CurrentBoundingRectangle() }.map_or(0, panes::area)
-    };
-    let largest = place.controls().map_err(silent)?.into_iter().filter_map(|control| {
-        let scroll: IUIAutomationScrollPattern = pattern(&control, UIA_ScrollPatternId)?;
-        // SAFETY: the pattern is live and belongs to this thread.
-        unsafe { scroll.CurrentVerticallyScrollable() }
-            .ok()?
-            .as_bool()
-            .then(|| (area(&control), control, scroll))
-    });
-    let Some((_, control, scroll)) = largest.max_by_key(|(area, ..)| *area) else {
+    let mut all = place.controls()?;
+    all.retain(|control| control.scrolls);
+    let Some(control) = all.into_iter().max_by_key(|control| control.area) else {
         return Err(format!("I can't find anything to scroll in {app}."));
     };
+    let scroll: IUIAutomationScrollPattern =
+        pattern(&control, UIA_ScrollPatternId).ok_or("That window doesn't scroll any more.")?;
     place.check(&control, stop)?;
     // SAFETY: the pattern is live and belongs to this thread.
-    let at = || unsafe { scroll.CurrentVerticalScrollPercent() }.unwrap_or(-1.0);
+    let at = || unsafe { scroll.CurrentVerticalScrollPercent() }.ok().filter(|at| *at >= 0.0);
     let before = at();
     let amount = if down { ScrollAmount_LargeIncrement } else { ScrollAmount_LargeDecrement };
     // SAFETY: as above.
     unsafe { scroll.Scroll(ScrollAmount_NoAmount, amount) }.map_err(told)?;
-    if wait(Duration::from_secs(1), || (at() - before).abs() > f64::EPSILON) {
-        Ok(format!("I scrolled {} in {app}.", if down { "down" } else { "up" }))
-    } else {
-        Ok(format!("{app} is already at the {}.", if down { "end" } else { "top" }))
-    }
+    wait(Duration::from_secs(1), || at() != before);
+    Ok(scrolled(app, before, at(), down))
 }
 
 /// The names of what can be pressed and filled in.
 pub fn list(app: &str) -> Result<Vec<String>, String> {
     let place = Place::new(app)?;
     let mut names: Vec<_> = place
-        .controls()
-        .map_err(silent)?
+        .controls()?
         .into_iter()
         .filter(|control| PRESSABLE.contains(&control.kind) || FIELDS.contains(&control.kind))
         .map(|control| control.name.trim().to_string())

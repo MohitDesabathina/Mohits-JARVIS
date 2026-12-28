@@ -799,6 +799,9 @@ const WHERE_TO_TYPE: &str = "What should I type, and in which app? For example, 
 fn use_control(short: &str) -> Option<Intent> {
     const IN: &[&str] = &[" in ", " into ", " on ", " of "];
     let short = short.trim_end_matches(['.', '\u{2026}', '?', '!', ' ']);
+    if strip(short, &["enter key "]).is_some() {
+        return None;
+    }
     let split = |text: &str| {
         let lower = text.to_ascii_lowercase();
         let (at, word) = IN.iter().filter_map(|w| Some((lower.rfind(w)?, w))).max()?;
@@ -885,6 +888,10 @@ fn use_control(short: &str) -> Option<Intent> {
                 .filter(|rest| strip(rest, &["a ", "an ", "me ", "to ", "about ", "my "]).is_none())
         })?;
     let (what, app) = split(rest)?;
+    let ends = [" box", " field", " bar"];
+    if ends.iter().any(|end| app.to_ascii_lowercase().ends_with(end)) {
+        return Some(Intent::Say(WHERE_TO_TYPE.into()));
+    }
     let field = split(&what).and_then(|(text, place)| {
         let lower = place.to_ascii_lowercase();
         let ends = [" box", " field", " bar"];
@@ -894,6 +901,14 @@ fn use_control(short: &str) -> Option<Intent> {
     let (text, field) = field.unwrap_or((what, String::new()));
     let text = text.trim_matches(['"', ' ']).to_string();
     (!text.is_empty()).then_some(Intent::Act(Action::Enter { text, field, app }))
+}
+
+/// The same words with the person's own capitals and signs, if they can be found again.
+fn as_written(plain: &str, whole: &str) -> String {
+    let words: Vec<_> = whole.split_whitespace().collect();
+    let length = plain.split(' ').count();
+    let mut runs = words.windows(length).map(|run| run.join(" "));
+    runs.find(|run| crate::indic::plain(run) == plain).unwrap_or_else(|| plain.into())
 }
 
 pub fn parse(text: &str, now: &Zoned) -> Intent {
@@ -965,7 +980,13 @@ pub fn parse(text: &str, now: &Zoned) -> Intent {
         return Intent::Act(Action::Search(query));
     }
     if let Some(intent) = crate::indic::parse(&tidy, now) {
-        return intent;
+        return match intent {
+            Intent::Act(Action::Enter { text, field, app }) => {
+                let text = as_written(&text, &tidy);
+                Intent::Act(Action::Enter { text, field, app })
+            }
+            other => other,
+        };
     }
     if let Some(app) = look(short) {
         return Intent::Look { app, question: short.into() };
@@ -1030,16 +1051,15 @@ pub(crate) fn from_command(command: &str, heard: &str, now: &Zoned) -> Option<In
     };
     // "Don't open Chrome", also in Telugu, where the verb itself says so: "teravaku". What
     // only asks the person needs no such care.
-    let lower = refusal_words(heard);
+    let lower = format!(" {} ", refusal_words(heard));
     let says = |words: &[&str]| words.iter().any(|word| lower.contains(word));
     let not = [
         "don't", "don\u{2019}t", "do not", "dont ", "never ", " mat ", "\u{092e}\u{0924}",
-        "\u{0c35}\u{0c26}\u{0c4d}\u{0c26}\u{0c41}", "vaddu", "oddu",
+        "\u{0c35}\u{0c26}\u{0c4d}\u{0c26}\u{0c41}", "vaddu", "oddu", "oddhu", " avoid ",
     ];
     let no = [" not ", " nahi", "\u{0928}\u{0939}\u{0940}", " no "];
-    let mut words = lower.split(' ').rev().skip_while(|word| is_polite(word));
-    let last = words.next().unwrap_or_default();
-    let ends_in_no = last == "mat" || is_telugu_refusal(last);
+    // The verb comes last, but for "please", "sir" or a name.
+    let ends_in_no = lower.split_whitespace().rev().take(3).any(is_telugu_refusal);
     let refuses = says(&not) || ends_in_no;
     let act = if let Some(change) = change {
         Action::Volume(change)
@@ -1099,10 +1119,6 @@ fn refusal_words(heard: &str) -> String {
     words.filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
-fn is_polite(word: &str) -> bool {
-    ["please", "plz", "pls", "ప్లీజ్", "andi", "అండి", "ra", "jarvis"].contains(&word)
-}
-
 /// "Teravaku" and the polite "teravakandi": don't open.
 fn is_telugu_refusal(word: &str) -> bool {
     // "Naaku" is "to me", and "vethakandi" is "search, please".
@@ -1111,8 +1127,9 @@ fn is_telugu_refusal(word: &str) -> bool {
         "నీకు", "మీకు", "అమ్మకు", "నాన్నకు", "manaku", "మనకు",
     ];
     let search = ["vetak", "vethak", "వెతక"].iter().any(|start| word.starts_with(start));
-    let ends = ["aku", "akandi", "kku", "\u{0c15}\u{0c41}", "\u{0c15}\u{0c02}\u{0c21}\u{0c3f}"];
-    !search && !to_someone.contains(&word) && ends.iter().any(|end| word.ends_with(end))
+    let press = ["nokku", "nokkandi", "నొక్కు", "వెతుకు", "vetuku", "vethuku"].contains(&word);
+    let ends = ["aku", "akandi", "akura", "\u{0c15}\u{0c41}", "\u{0c15}\u{0c02}\u{0c21}\u{0c3f}"];
+    !search && !press && !to_someone.contains(&word) && ends.iter().any(|end| word.ends_with(end))
 }
 
 fn suggested(action: Action) -> Option<Intent> {
@@ -1202,7 +1219,7 @@ mod tests {
         }
         for (text, app, what) in [
             ("write hello in Notepad", "Notepad", "hello"),
-            ("Notepad mein namaste type karo", "notepad", "namaste"),
+            ("Notepad mein Namaste Ravi! type karo", "notepad", "Namaste Ravi!"),
             ("నోట్‌ప్యాడ్ లో హలో టైప్ చెయ్యి", "నోట్ప్యాడ్", "హలో"),
         ] {
             let enter = Action::Enter { text: what.into(), field: String::new(), app: app.into() };
@@ -1545,6 +1562,13 @@ mod tests {
             ("open Chrome", "chrome kholna mat"),
             ("open Chrome", "chrome teravaku please"),
             ("open Chrome", "chrome open cheyakandi"),
+            ("open Chrome", "Mat kholo Chrome"),
+            ("open Chrome", "Chrome teravaku babu"),
+            ("open Chrome", "క్రోమ్ తెరవకు బాబు"),
+            ("open Chrome", "chrome ni teravakandi sir"),
+            ("open Chrome", "Chrome teravoddhu"),
+            ("open Chrome", "chrome open cheyakura"),
+            ("open Chrome", "please avoid opening chrome"),
             ("open Chrome", "मुझे क्रोम नहीं चाहिए"),
         ] {
             assert_eq!(read(command, heard), None, "{heard}");
@@ -1556,6 +1580,9 @@ mod tests {
             ("remind today 8:00 pm: x", "రాత్రి 8 గంటలకు అమ్మకి ఫోన్ చేయాలి మర్చిపోకు"),
             ("open Chrome", "chrome kavali naaku"),
             ("search x", "what is a mat made of"),
+            ("mute", "mute button nokku"),
+            ("mute", "మ్యూట్ నొక్కు"),
+            ("search x", "biryani recipe వెతుకు"),
         ] {
             assert!(read(command, heard).is_some(), "{heard}");
         }

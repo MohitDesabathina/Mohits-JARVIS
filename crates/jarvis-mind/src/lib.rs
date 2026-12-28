@@ -167,7 +167,8 @@ impl Mind {
             thread::sleep(Duration::from_millis(20));
         };
         // Around every request, because some words reach parts of the file that others don't.
-        self.prove_intact()?;
+        // Without a note on a full disk, a model that has already worked may go on.
+        self.prove_intact().or_else(|why| if loaded.is_some() { Ok(()) } else { Err(why) })?;
         let command = if loaded.is_some() {
             answer(&mut loaded, text, start, stopped)
         } else {
