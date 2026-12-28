@@ -61,7 +61,9 @@ strong hardware, or an online service that gets the screen, which Mohit doesn't 
   Which app it was isn't known. Late images and pages drawn in parts cause it in tests, and
   JARVIS gets over those now. An image that fills the window can still end a run.
   A window that pauses for more than 2 seconds in the middle of drawing a page can still
-  give wrong lines, and the check after typing is what may find them.
+  give wrong lines, and the check after typing is what may find them. One that gets slow
+  only later may end a run a few lines early, which is said. A large picture beside the text
+  that changes about once a second makes reading take many times longer.
 - From a picture, the right end of a line that is longer than all before it can be missed if
   it first shows on the last turn of the wheel: once in about 1,500 random test pages.
 - Going on after a stop, from a picture, can still mix two records of the same form where

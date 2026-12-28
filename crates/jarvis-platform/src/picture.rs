@@ -853,8 +853,8 @@ pub fn read(
                 }
                 break (next, by);
             }
-            // Something else changed, such as a clock. Keep the newer picture.
-            now = next;
+            // Something else changed, such as a clock. The newer picture isn't kept, because it
+            // may also be a new page of which only a few short lines are drawn yet.
             if turned != steps {
                 // Going part of the way back went all of it, because the end of the text had
                 // cut the turn short. So go on in the smallest steps.
