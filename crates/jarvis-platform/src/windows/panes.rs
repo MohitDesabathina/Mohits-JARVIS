@@ -280,19 +280,18 @@ pub fn retype(from: Side, stop: &AtomicBool) -> Done {
     }
     // An earlier run may have been stopped. Then this goes on after its text.
     let there = target.read()?;
-    let before = there.len();
-    let done = match text_of(&source)? {
-        Some(text) if there.is_empty() => retype::enter(&text, &target, to, stop),
-        Some(text) => retype::go_on(&text, there, &target, to, stop),
+    let before = target.length()?;
+    let exact = |done: Done| {
+        done.map_err(|why| retype::stopped(&why, target.length().is_ok_and(|now| now > before)))
+    };
+    match text_of(&source)? {
+        Some(text) if there.is_empty() => exact(retype::enter(&text, &target, to, stop)),
+        Some(text) => exact(retype::go_on(&text, there, &target, to, stop)),
         None => {
             let is_browser = retype::is_browser(&source.program);
             screen::type_what_shows(source.handle, &target, there, from, is_browser, stop)
         }
-    };
-    done.map_err(|why| {
-        let grew = target.length().is_ok_and(|now| now > before);
-        if grew { format!("{why} Ask again, and I'll go on from there.") } else { why }
-    })
+    }
 }
 
 /// Compares what was typed with the window that it came from. Changes neither.

@@ -500,7 +500,11 @@ pub fn to_beginning(view: &mut impl View) -> Result<bool, String> {
     }
     // At the beginning it still scrolls down. A window that stopped answering doesn't.
     reader.view.turn(1)?;
-    let Some(below) = reader.after(&now, whole, PATIENCE)? else {
+    let below = reader.after(&now, whole, PATIENCE)?.filter(|below| {
+        changed(&now, below, whole) > small
+            || scrolled(&now, below, None, None).is_some_and(|(_, by)| by > 0)
+    });
+    let Some(below) = below else {
         return if scrolls { Err("That window stopped answering.".into()) } else { Ok(false) };
     };
     reader.view.turn(-1)?;
@@ -1173,9 +1177,12 @@ mod tests {
             assert_eq!(to_beginning(&mut fake), Ok(true));
             assert_eq!(fake.at, 0, "{lazy} {spinner:?}");
         }
-        let mut fake = Fake::of(&lines);
-        (fake.at, fake.frozen_after) = (5000, 2);
-        assert!(to_beginning(&mut fake).is_err(), "It stopped answering on the way.");
+        // It stops answering on the way, also while something else keeps moving.
+        for (spinner, turns) in [(None, 2), (Some(60), 1), (Some(60), 2), (Some(60), 3)] {
+            let mut fake = Fake::of(&lines);
+            (fake.at, fake.frozen_after, fake.spinner) = (9000, turns, spinner);
+            assert!(to_beginning(&mut fake).is_err(), "{spinner:?} {turns}");
+        }
         let mut fake = Fake::of(&lines);
         fake.frozen_after = 0;
         assert_eq!(to_beginning(&mut fake), Ok(false));

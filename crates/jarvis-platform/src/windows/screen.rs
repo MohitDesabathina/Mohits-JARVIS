@@ -42,7 +42,7 @@ use super::told;
 use crate::follow::{Differences, Follower, Goal};
 use crate::letters::Letters;
 use crate::picture::{self, End, Picture, Strip, View, Word, Writer};
-use crate::retype::{self, Page, Typist, counted};
+use crate::retype::{self, Page, Typist};
 
 /// Longer than recognising one page can take.
 const READING: Duration = Duration::from_secs(30);
@@ -278,6 +278,8 @@ impl Wheel {
         };
         let started = Instant::now();
         let (mut last, mut since) = (last_input(), Instant::now());
+        // If the person doesn't move the mouse, its place from before still counts.
+        let mut held = true;
         let done = loop {
             if stop.load(Ordering::Relaxed) {
                 break Err(STOPPED.to_string());
@@ -289,6 +291,7 @@ impl Wheel {
             if now != last {
                 (last, since) = (now, Instant::now());
             }
+            held &= self.is_held()?;
             if since.elapsed() >= HANDS_OFF {
                 self.at = middle(self.window)?; // It may have been put elsewhere.
                 if self.is_clear() {
@@ -304,7 +307,9 @@ impl Wheel {
         done?;
         // SAFETY: the pointer is a live local.
         unsafe {
-            GetCursorPos(&raw mut self.before).map_err(told)?;
+            if !held {
+                GetCursorPos(&raw mut self.before).map_err(told)?;
+            }
             SetCursorPos(self.at.x, self.at.y).map_err(told)
         }
     }
@@ -385,6 +390,16 @@ impl<'a> Watched<'a> {
         Ok(Self { camera, wheel, started: Instant::now(), stop, asked, seen: None })
     }
 
+    /// `scrolls` is whether the window did so before.
+    fn go_to_beginning(&mut self, scrolls: bool) -> Result<(), String> {
+        // Some apps take many steps at once as one. And where the window was left doesn't
+        // matter any more.
+        (self.wheel.step_by_step, self.seen) = (true, None);
+        let moved = picture::to_beginning(self)?;
+        self.wheel.step_by_step = false;
+        if scrolls && !moved { Err("That window stopped answering.".into()) } else { Ok(()) }
+    }
+
     /// Lets the person use the computer, then goes on if the window still shows the same.
     fn pause(&mut self) -> Result<(), String> {
         self.wheel.wait_for_hands_off(self.stop)?;
@@ -434,7 +449,10 @@ impl View for Watched<'_> {
         if !self.wheel.is_held()? || !self.wheel.is_clear() {
             self.pause()?;
         }
-        self.wheel.turn(steps)
+        self.wheel.turn(steps)?;
+        // What comes next looks different, and the reader finds out how far it moved.
+        self.seen = None;
+        Ok(())
     }
     fn turn_step_by_step(&mut self) {
         self.wheel.step_by_step = true;
@@ -615,12 +633,14 @@ fn type_rest<P: Page>(
     typist.add(rest)
 }
 
+const NO_PLACE: &str =
+    "I can't tell where the text that was typed already ends in the other window";
+
 fn no_place(why: String) -> String {
     let why = if why.is_empty() { why } else { format!("{why} ") };
     format!(
-        "{why}I can't tell where the text that was typed already ends in the other window, so I \
-         typed nothing after it. Scroll that window to the place, or a little above it, then ask \
-         again."
+        "{why}{NO_PLACE}, so I typed nothing after it. Empty the window that I type into, then \
+         ask again."
     )
 }
 
@@ -733,26 +753,46 @@ pub fn type_what_shows<P: Page>(
 ) -> Result<String, String> {
     let to = from.other();
     let goes_on = !there.is_empty();
-    let text = if goes_on {
-        let follower = Follower::new(&String::from_utf16_lossy(&there), Goal::GoOn, ABOVE_TO_GO_ON);
-        if follower.is_empty() {
-            retype::check_empty(target, to)?;
-        }
-        Use::GoOn(Box::new(follower), Typist::after(there, target, to, stop)?)
-    } else {
-        Use::Type(Typist::new(target, to, stop)?)
-    };
-    let mut desk = Desk::new(text, LARGER, stop)?;
+    let before = target.length()?;
+    let known = String::from_utf16_lossy(&there);
+    let join = Follower::new(&known, Goal::GoOn, 0).known_lines();
+    if join == 0 {
+        retype::check_empty(target, to)?;
+    }
     // It also serves for the check, so the mouse is taken only once.
     let mut view = Watched::new(window, is_browser, stop)?;
-    let end = read_all(&mut view, &mut desk);
+    let mut from_start = false;
+    let (desk, end) = loop {
+        let text = if goes_on {
+            let (goal, above) = if from_start {
+                (Goal::GoOnFromStart, ABOVE)
+            } else {
+                (Goal::GoOn, ABOVE_TO_GO_ON)
+            };
+            let follower = Box::new(Follower::new(&known, goal, above));
+            Use::GoOn(follower, Typist::after(there.clone(), target, to, stop)?)
+        } else {
+            Use::Type(Typist::new(target, to, stop)?)
+        };
+        let mut desk = Desk::new(text, LARGER, stop)?;
+        let end = read_all(&mut view, &mut desk);
+        // The place may be out of view: a stop leaves what was seen but not typed yet. If
+        // nothing was typed, the text can be followed from its beginning.
+        let lost = end.as_ref().is_err_and(|why| why.contains(NO_PLACE));
+        if !lost || from_start || target.length()? != before {
+            break (desk, end);
+        }
+        from_start = true;
+        view.go_to_beginning(false)?;
+    };
     let (source, target_name) = (from.name(), to.name());
     let end = end.map_err(|why| {
         let so_far = desk.text.so_far().unwrap_or_default();
+        let grew = target.length().is_ok_and(|now| now > before);
         if why.contains(&so_far) {
-            return why; // The typist says so itself.
+            return retype::stopped(&why, grew); // The typist says so itself.
         }
-        format!("{why} The {target_name} window has {so_far}.")
+        retype::stopped(&format!("{why} The {target_name} window has {so_far}."), grew)
     })?;
     let (Use::Type(typist) | Use::GoOn(_, typist)) = desk.text else {
         return Err("Nothing was to be typed.".into());
@@ -771,21 +811,10 @@ pub fn type_what_shows<P: Page>(
         )
     };
     let typed = target.read();
-    let checked = typed.and_then(|text| check(&mut view, &text, end == End::Scrolled, stop));
-    match checked {
-        // After going on, a hole would be the worst mistake, so this isn't called done.
-        Ok(found) if goes_on && found.missing + found.extra > 0 => {
-            Err(format!("{done} But it isn't right. {}", said(&found, from)))
-        }
-        Ok(found) => Ok(format!(
-            "{done} Then I read the {source} window again to check. {}",
-            said(&found, from)
-        )),
-        Err(why) if goes_on => Err(format!(
-            "{done} But I couldn't finish checking it, so look at the place where I went on. {why}"
-        )),
-        Err(why) => Ok(format!("{done} But I couldn't finish checking them. {why}")),
-    }
+    let went_on = goes_on && target.length()? > before;
+    let join = went_on.then_some(join);
+    let found = typed.and_then(|text| check(&mut view, &text, join, end == End::Scrolled, stop));
+    retype::checked(&done, went_on, from, found)
 }
 
 /// Reads the window from its beginning and compares that with what was typed.
@@ -797,57 +826,31 @@ pub fn check_what_shows(
     stop: &AtomicBool,
 ) -> Result<String, String> {
     let mut view = Watched::new(window, is_browser, stop)?;
-    check(&mut view, typed, false, stop).map(|found| said(&found, from))
+    check(&mut view, typed, None, false, stop).map(|found| retype::compared(&found, from))
 }
 
-/// `scrolls` is whether the window did so before.
+/// `join` is after how many lines typing went on, and `scrolls` whether the window did so
+/// before.
 fn check(
     view: &mut Watched<'_>,
     typed: &[u16],
+    join: Option<usize>,
     scrolls: bool,
     stop: &AtomicBool,
 ) -> Result<Differences, String> {
-    let follower = Follower::new(&String::from_utf16_lossy(typed), Goal::Check, ABOVE);
+    let mut follower = Follower::new(&String::from_utf16_lossy(typed), Goal::Check, ABOVE);
+    if let Some(lines) = join {
+        follower.watch_join(lines);
+    }
     if follower.is_empty() {
         return Err("There are only empty lines to check.".into());
     }
     let mut desk: Desk<'_, NoPage> =
         Desk::new(Use::Check(Box::new(follower)), LARGER_TO_CHECK, stop)?;
-    // Some apps take many steps at once as one. And where the window was left doesn't
-    // matter any more.
-    (view.wheel.step_by_step, view.seen) = (true, None);
-    if !picture::to_beginning(view)? && scrolls {
-        return Err("That window stopped answering.".into());
-    }
-    view.wheel.step_by_step = false;
+    view.go_to_beginning(scrolls)?;
     read_all(view, &mut desk)?;
     let Use::Check(follower) = desk.text else { return Err("Nothing was compared.".into()) };
     Ok(follower.differences)
-}
-
-fn said(found: &Differences, from: Side) -> String {
-    const NOT_SEEN: &str = "I can't check spaces at the start of a line and empty lines this way";
-    let (source, target) = (from.name(), from.other().name());
-    let mut said = if found.none() {
-        format!(
-            "Both readings have the same words in all {}. {NOT_SEEN}, or find a mistake that I \
-             make both times, so look at what matters yourself.",
-            counted(found.same, "line")
-        )
-    } else {
-        format!(
-            "Not everything matches: {} I may have misread either time, so look at those lines. \
-             {NOT_SEEN}.",
-            found.said(target, source)
-        )
-    };
-    if found.above > 0 {
-        let above = counted(found.above, "line");
-        said += &format!(
-            " The {source} window also has {above} above the place where the typed text begins."
-        );
-    }
-    said
 }
 
 /// For a desk that types nothing.

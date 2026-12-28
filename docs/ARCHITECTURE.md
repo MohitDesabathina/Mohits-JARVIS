@@ -73,7 +73,8 @@ readings line by line. A mistake made both times isn't found, and the answer say
 After a stop, asking again goes on. An exact text goes on only if the target holds
 exactly its beginning. For a picture, `follow.rs` finds the lines in view among those
 that were typed, follows them to the end and types what comes after. If the place isn't
-certain, as when the same lines repeat, it types nothing.
+certain, as when the same lines repeat or it is out of view, it reads once more from the
+beginning of the window, and if that doesn't settle it, it types nothing.
 
 Recognition alone mistakes or drops some letters every time. On a screen, one letter is
 drawn with the same pixels over and over, so `letters.rs` names each shape once, from

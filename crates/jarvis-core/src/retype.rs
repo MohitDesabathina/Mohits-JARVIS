@@ -344,6 +344,13 @@ const CHECKS: [Check; 3] = [
     },
 ];
 
+/// Words that only ask, where the others say to check.
+const QUESTIONS: &[&str] = &["kya", "क्या", "unda", "unnaya", "ayinda", "ఉందా", "ఉన్నాయా", "అయిందా"];
+const TYPING: &[&str] =
+    &["typed", "types", "typing", "copied", "copy", "टाइप", "टाइपिंग", "कॉपी", "టైప్", "టైపింగ్", "కాపీ"];
+/// "Is the left window the same as the right one" is about both windows.
+const COMPARED: [&str; 4] = ["same", "match", "matches", "different"];
+
 /// The side with the text that was typed from, if the request is to check the typing.
 pub fn parse_check(text: &str) -> Option<Side> {
     let text = crate::indic::plain(text);
@@ -359,6 +366,9 @@ pub fn parse_check(text: &str) -> Option<Side> {
     // "Check what you typed" is enough, but "is typing work" asks something else.
     let typing = matches!(words[0], "check" | "recheck" | "verify" | "double" | "double-check")
         && has(&["typed", "types", "typing", "copied"]);
+    // "Make both sides the same" and "double the typing" ask for a change.
+    let next = words.get(1).copied().unwrap_or_default();
+    let wishes = words[0] == "make" && next != "sure" || words[0] == "double" && next != "check";
     // "Windows" alone may be the system.
     let system = words.iter().enumerate().any(|(at, word)| {
         *word == "windows" && (at == 0 || !["the", "both", "two"].contains(&words[at - 1]))
@@ -369,10 +379,16 @@ pub fn parse_check(text: &str) -> Option<Side> {
             || is(check.asks, words[0])
             || matches!(words[0], "look" | "see") && has(check.asks);
         let sides = [&["left", "ఎడమ", "edama"][..], &["right", "కుడి", "kudi"]];
+        // "Kya window sahi hai" and "is the type correct" may be about anything.
+        let only_asks = words[0] == "is"
+            || number > 0 && !words.iter().any(|word| is(check.asks, word) && !is(QUESTIONS, word));
+        let names_typing = has(TYPING) || !["is", "are"].contains(&words[0]) && has(&["type"]);
+        let names_typing = names_typing || number == 0 && words[0] == "is" && has(&COMPARED);
         begins
             && has(check.asks)
             && (has(check.whether) || number == 0 && typing)
-            && !(number == 0 && system)
+            && !(number == 0 && (system || wishes))
+            && (names_typing || !only_asks)
             && (has(check.about) || sides.iter().all(|side| has(side)))
             && words.iter().all(|word| known.iter().any(|list| is(list, word)))
     });
@@ -494,10 +510,13 @@ mod tests {
         for text in [
             "check", "check the weather", "check windows for errors",
             "check for errors in windows", "is typing work", "are windows the same",
-            "is a typed letter different from a page", "make sure", "check my email",
-            "check the right window", "check notepad", "is notepad open", "is it correct",
-            "is the earth the same as the moon", "compare iPhone and Android", "verify my account",
-            "look at the right window", "check if my essay is correct",
+            "is a typed letter different from a page", "make sure", "make both sides the same",
+            "make the windows match", "make everything typed correctly",
+            "make the left the same as the right", "double the typing", "is the type correct",
+            "kya window sahi hai", "window theek hai kya", "notepad correct ga unda",
+            "check my email", "check the right window", "check notepad", "is notepad open",
+            "is it correct", "is the earth the same as the moon", "compare iPhone and Android",
+            "verify my account", "look at the right window", "check if my essay is correct",
             "type everything correctly", "चेक करो", "मौसम देखो", "window dekho", "చెక్ చెయ్యి", "",
         ] {
             assert_eq!(parse_check(text), None, "{text}");
