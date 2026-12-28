@@ -888,7 +888,7 @@ pub fn type_what_shows<P: Page>(
         if let Err(also) = view.go_to_beginning(desk.taken > 1) {
             break (desk, end.map_err(|why| format!("{why} {also}")));
         }
-        begin = next;
+        (begin, searches) = (next, 0);
     };
     let goes_on = begin != Begin::AtCursor;
     let (source, target_name) = (from.name(), to.name());
@@ -916,17 +916,21 @@ pub fn type_what_shows<P: Page>(
     let done = if goes_on && !grew {
         format!("The {target_name} window has all of it already.")
     } else if goes_on {
-        format!("I went on where the text ended. The {target_name} window now has {count}.")
+        let after = if earlier.has_new_after {
+            " There was new text after that place. If you had typed on there yourself, it is there \
+             twice now."
+        } else {
+            ""
+        };
+        format!(
+            "I went on where the typed text ended. The {target_name} window now has {count}.{after}"
+        )
     } else {
         format!(
             "I read {count} from the picture of the {source} window and typed them into the \
              {target_name} one{place}.{how}{twice}",
             place = spot.said(),
-            twice = if has_lines {
-                " If some of it was there already, it is there twice now."
-            } else {
-                ""
-            }
+            twice = if has_lines { retype::TWICE } else { "" }
         )
     };
     let done = match searches {

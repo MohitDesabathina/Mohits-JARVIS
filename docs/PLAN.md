@@ -78,6 +78,8 @@ strong hardware, or an online service that gets the screen, which Mohit doesn't 
   misread, everything is typed again at the cursor, so lines can be there twice. The answer says
   so. The same happens after a restart if the target has text of one's own after the typed one,
   or if typing began below the source's first 3,000 lines and the place is out of view. Typing at the cursor hasn't run on Windows yet.
+- Typing begins exactly at the cursor, also when that is at the end of a line that has text. Then
+  the first line joins that one.
 - From a picture, the right end of a line that is longer than all before it can be missed if
   it first shows on the last turn of the wheel: once in about 1,500 random test pages.
 - Going on after a stop, from a picture, can still mix two records of the same form where

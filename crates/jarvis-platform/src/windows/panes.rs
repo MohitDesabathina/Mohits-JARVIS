@@ -34,6 +34,9 @@ static BUSY: Mutex<()> = Mutex::new(());
 static LAST: Mutex<Option<(usize, Mark)>> = Mutex::new(None);
 
 /// Messages of Scintilla, the text area in Notepad++. They pass only numbers.
+const SCI_GETLENGTH: u32 = 2006;
+const SCI_GETSELECTIONEND: u32 = 2145;
+const SCI_SETEMPTYSELECTION: u32 = 2556;
 const SCI_GETCODEPAGE: u32 = 2137;
 const SCI_GETREADONLY: u32 = 2140;
 const UTF_8: usize = 65001;
@@ -69,11 +72,21 @@ impl Pane {
         Ok(result)
     }
 
+    /// Puts the cursor there, with nothing selected.
     fn select(&self, place: usize) -> Result<(), String> {
+        if self.scintilla {
+            // Here `EM_SETSEL` would keep a column or other parts selected, and typing would
+            // replace those.
+            return self.send(SCI_SETEMPTYSELECTION, place, 0).map(drop);
+        }
         self.send(EM_SETSEL, place, place as isize).map(drop)
     }
 
     fn go_to_end(&self) -> Result<usize, String> {
+        if self.scintilla {
+            let end = self.send(SCI_GETLENGTH, 0, 0)?;
+            return self.select(end).map(|()| end);
+        }
         self.select(i32::MAX as usize)?; // Past the end means at the end.
         self.selection().map(|(_, end)| end)
     }
@@ -111,10 +124,16 @@ impl Page for Pane {
     }
 
     fn cursor(&self) -> Result<usize, String> {
+        if self.scintilla {
+            return self.send(SCI_GETSELECTIONEND, 0, 0);
+        }
         self.selection().map(|(_, end)| end)
     }
 
     fn end(&self) -> Result<usize, String> {
+        if self.scintilla {
+            return self.send(SCI_GETLENGTH, 0, 0);
+        }
         // The person's cursor stays where it is.
         let (from, to) = self.selection()?;
         let end = self.go_to_end()?;

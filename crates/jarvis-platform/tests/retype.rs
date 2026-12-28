@@ -436,6 +436,47 @@ fn from_notepad_to_notepad_plus_plus() {
 
 #[test]
 #[ignore = "opens and ends apps"]
+fn a_column_or_parts_selected_in_notepad_plus_plus_stay() {
+    // Scintilla's messages, which pass only numbers.
+    const SET_MULTIPLE_SELECTION: u32 = 2563;
+    const SET_SELECTION: u32 = 2572;
+    const ADD_SELECTION: u32 = 2573;
+    const SET_RECTANGULAR_CARET: u32 = 2588;
+    const SET_RECTANGULAR_ANCHOR: u32 = 2590;
+    let folder = TempDir::new().expect("a folder");
+    let (source, own) = (folder.path().join("source.txt"), folder.path().join("own.txt"));
+    fs::write(&source, "one\r\ntwo\r\n").expect("a file");
+    let _right = open(NOTEPAD, &[source.to_str().expect("a path")], "source.txt - Notepad", RIGHT);
+    for column in [true, false] {
+        fs::write(&own, "abcd\r\nefgh\r\n").expect("a file");
+        let own = own.to_str().expect("a path");
+        let left = open(NOTEPAD_PLUS, &["-multiInst", "-nosession", own], "- Notepad++", LEFT);
+        let visible = |area: &HWND| {
+            // SAFETY: takes no pointers.
+            unsafe { IsWindowVisible(*area) }.as_bool()
+        };
+        let area = text_areas(left.window).into_iter().find(visible).expect("a text area");
+        // SAFETY: these pass only numbers.
+        unsafe {
+            if column {
+                send(area, SET_RECTANGULAR_ANCHOR, 1, 0);
+                send(area, SET_RECTANGULAR_CARET, 9, 0);
+            } else {
+                send(area, SET_MULTIPLE_SELECTION, 1, 0);
+                send(area, SET_SELECTION, 3, 1);
+                send(area, ADD_SELECTION, 9, 7);
+            }
+        }
+        let said = retype("beside a selection", 2, &left).expect("typed");
+        let now = typed(&left);
+        assert_eq!(now.replacen("one\ntwo\n", "", 1), "abcd\nefgh\n", "{said}");
+        // Unsaved text would make Notepad++ ask when it ends.
+        left.holds.replace(now);
+    }
+}
+
+#[test]
+#[ignore = "opens and ends apps"]
 fn from_a_chrome_page_to_notepad() {
     const LINES: usize = 20_000;
     let (folder, text) = (TempDir::new().expect("a folder"), sample(LINES));
