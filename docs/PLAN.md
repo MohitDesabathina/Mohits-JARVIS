@@ -10,12 +10,12 @@ directive of 2026-12-28.
 | T2 | Windows apps, folders, close, volume, search | 1 | BUILT | Each works on Windows |
 | T2b | What is open, and switching to a window | 1 | BUILT | `tests/apps.rs` on Windows; Mohit's own question works |
 | T3 | Interface, tray, shortcuts, reminders, staying awake | 1 | BUILT | Works on Windows |
-| T4 | Windows installer | 1 | BUILT for 0.3.0 | Installs, updates, starts, uninstalls |
+| T4 | Windows installer | 1 | BUILT for 0.4.0 | Installs, updates, starts, uninstalls |
 | T5 | Hand questions to the ChatGPT and Claude apps | 1 | BUILT | Opens the app with the question copied |
 | T6 | Independent review of T1 to T7 | 1 | PARTIAL | No open high findings. The third review confirmed 9 of 13 fixes and left 1 high and 4 medium; those are fixed with its own examples as tests |
 | T7 | Voice: push to talk in English, Hindi and Telugu | 4 | BUILT | Mohit speaks 20 commands per language; 18 work, none does the wrong thing |
 | T14 | Language model on the computer | 1 | BUILT | 85% of new phrases in each language; under 3 s on Mohit's PC |
-| T8 | UI Automation: read and use controls, takeover detection | 2 | PLANNED | Fixture app; every action verified |
+| T8 | UI Automation: read and use controls, takeover detection | 2 | PARTIAL: names, press, fill in and scroll are written; Hindi, Telugu and free wording for them, and Escape twice, are not | Fixture app; every action verified |
 | T9 | Workflow executor with approved steps, checks and limits | 3 | PLANNED | Never repeats an uncertain step; needs T8 |
 | T7d | Type one window's text into another | 5 | BUILT | 1 million lines on Mohit's PC in Windows 11 Notepad, every character checked |
 | T7b | Wake word | 4 | PLANNED | Hears "Hey Jarvis" reliably; under 1% CPU |

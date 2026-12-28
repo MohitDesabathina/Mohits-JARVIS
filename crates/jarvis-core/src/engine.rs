@@ -25,6 +25,9 @@ pub trait Desktop: Send + Sync {
     /// The windows a person can see, front to back, of one app or of all.
     fn open_windows(&self, app: Option<&str>) -> std::result::Result<Vec<OpenWindow>, String>;
 
+    /// The names of the buttons and fields in an app's window, written by that app.
+    fn controls(&self, app: &str) -> std::result::Result<Vec<String>, String>;
+
     /// The proper name of the one installed app that a spoken or misspelled name
     /// means, if there is exactly one.
     fn app_called(&self, name: &str) -> Option<String>;
@@ -54,7 +57,7 @@ pub struct OpenWindow {
 const LISTED: usize = 12;
 
 /// A title as plain text: an answer is shown as Markdown, and a title mustn't add links.
-fn plain_title(title: &str) -> String {
+pub fn plain_title(title: &str) -> String {
     let title = title.replace("://", " ").replace("www.", "www ");
     let kept = title.chars().filter(|c| !c.is_control() && !"[]<>`*_|\\~#".contains(*c));
     let short: String = kept.take(80).collect();
@@ -115,6 +118,8 @@ pub struct Engine {
     misses: AtomicUsize,
     /// Emergency stops so far. A request begun before one never starts an action.
     stops: AtomicU64,
+    /// The app that JARVIS just asked "what should I type?" about.
+    typing_in: Mutex<Option<String>>,
 }
 
 /// A panic elsewhere can't leave these half-changed: each holds one value that
@@ -152,6 +157,7 @@ impl Engine {
             changed: Box::new(changed),
             misses: AtomicUsize::new(0),
             stops: AtomicU64::new(0),
+            typing_in: Mutex::default(),
         })
     }
 
@@ -210,7 +216,15 @@ impl Engine {
     /// a spoken one. A stop since then wins.
     pub fn submit_since(self: &Arc<Self>, text: &str, stops: u64) -> Result<()> {
         check_prompt(text)?;
-        let intent = self.interpret(text, parse(text, &Zoned::now()), stops);
+        let intent = parse(text, &Zoned::now());
+        let typing_in = lock(&self.typing_in).take();
+        let intent = match (typing_in, intent) {
+            // The answer to "what should I type?". It is shown before it is typed.
+            (Some(app), Intent::Unknown(_) | Intent::Act(Action::Search(_))) => {
+                Intent::Act(Action::Enter { text: text.trim().into(), field: String::new(), app })
+            }
+            (_, intent) => self.interpret(text, intent, stops),
+        };
         let result = self.dispatch(text, intent, stops);
         (self.changed)();
         result
@@ -226,7 +240,11 @@ impl Engine {
     fn interpret(&self, text: &str, intent: Intent, stops: u64) -> Intent {
         let intent = match intent {
             // "Switch to dark mode" isn't about an app.
-            Intent::Act(Action::Show(name)) if !self.is_known(&name) => {
+            Intent::Act(Action::Show(name))
+            | Intent::Read { app: name, .. }
+            | Intent::TypeWhat { app: name }
+                if !self.is_known(&name) =>
+            {
                 Intent::Unknown(text.trim().into())
             }
             other => other,
@@ -299,6 +317,39 @@ impl Engine {
             Intent::Remind { text, at } => {
                 let due = at.timestamp().as_millisecond();
                 self.remind(&text, due)?
+            }
+            Intent::TypeWhat { app } => {
+                let app = self.desktop.app_called(&app).unwrap_or(app);
+                let answer = format!("What should I type in {app}? Say or type just the text.");
+                *lock(&self.typing_in) = Some(app);
+                answer
+            }
+            Intent::Read { app, .. } => {
+                let app = self.desktop.app_called(&app).unwrap_or(app);
+                match self.desktop.open_windows(Some(&app)) {
+                    Ok(windows) if windows.is_empty() => {
+                        format!("{app} isn't open. Say \"open {app}\" first.")
+                    }
+                    Ok(_) => format!(
+                        "I can read {app} to type its text into Notepad or Notepad++. Put {app} \
+                         and an empty Notepad side by side. Then say \"type the text from the \
+                         right window into the left one\", or the other way around."
+                    ),
+                    Err(reason) => reason,
+                }
+            }
+            Intent::Controls { app } => {
+                let app = self.desktop.app_called(&app).unwrap_or(app);
+                match self.desktop.controls(&app) {
+                    Ok(names) if names.is_empty() => {
+                        format!("I can't see any buttons or fields with a name in {app}.")
+                    }
+                    Ok(names) => {
+                        let names: Vec<_> = names.iter().map(|name| plain_title(name)).collect();
+                        format!("In {app} I can see:\n- {}", names.join("\n- "))
+                    }
+                    Err(reason) => reason,
+                }
             }
             Intent::Look { app: None, .. } => match self.desktop.open_windows(None) {
                 Ok(windows) if windows.is_empty() => "No other windows are open.".into(),
@@ -382,6 +433,9 @@ impl Engine {
             Action::Open(name) => Action::Open(proper(name)),
             Action::Close(name) => Action::Close(proper(name)),
             Action::Show(name) => Action::Show(proper(name)),
+            Action::Press { control, app } => Action::Press { control, app: proper(app) },
+            Action::Enter { text, field, app } => Action::Enter { text, field, app: proper(app) },
+            Action::Scroll { app, down } => Action::Scroll { app: proper(app), down },
             other => other,
         }
     }

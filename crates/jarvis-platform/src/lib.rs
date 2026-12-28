@@ -1,6 +1,7 @@
 //! Carries out [`Action`]s on the computer and reports what it then observed.
 
 mod awake;
+mod controls;
 mod letters;
 mod names;
 mod picture;
@@ -46,6 +47,16 @@ impl Desktop for ThisComputer {
     #[cfg(not(windows))]
     fn open_windows(&self, _: Option<&str>) -> Result<Vec<OpenWindow>, String> {
         Err("I can't see which windows are open on this system yet.".into())
+    }
+
+    #[cfg(windows)]
+    fn controls(&self, app: &str) -> Result<Vec<String>, String> {
+        windows::controls_of(app)
+    }
+
+    #[cfg(not(windows))]
+    fn controls(&self, _: &str) -> Result<Vec<String>, String> {
+        Err("I can't see into other apps on this system yet.".into())
     }
 
     #[cfg(windows)]

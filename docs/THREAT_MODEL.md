@@ -15,6 +15,7 @@ Malware already running as Mohit is out of scope: it can do anything JARVIS can.
 | Speech is recorded or leaked | Sound is held in memory and dropped; no code saves or sends it | By reading |
 | A changed model or library | Fixed address, size and SHA-256 | `only_the_expected_file_is_accepted` |
 | A damaged model or saved state ends the app each time | Hashes are checked after any opening that didn't finish; it gives up after three | `a_model_that_ended_the_app…`, `a_damaged_state…` (with the real model) |
+| JARVIS presses or fills in the wrong thing | A yes for each; the exact name in one window; checked again right before; never twice; no password or secret fields, terminals or password managers | `controls_are_found…` on Windows, `pressing_and_typing…` |
 | A model archive writes elsewhere | Only three known names are taken, into one folder | `unpacks_by_name…` |
 | Script or tracking in text on screen | No raw HTML, no images, https links only, strict content security policy | `an answer can't run script…` |
 | Command injection | No shell; web searches are percent-escaped | Platform tests |

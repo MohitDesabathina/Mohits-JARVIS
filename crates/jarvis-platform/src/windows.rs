@@ -38,6 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, GUID, HSTRING, PCWSTR, PWSTR, w};
 
+mod controls;
 mod document;
 mod fonts;
 mod panes;
@@ -79,6 +80,9 @@ pub fn run(action: &Action, stop: &AtomicBool) -> Done {
         Action::Open(name) => open(name),
         Action::Close(name) => close(name),
         Action::Show(name) => show(name),
+        Action::Press { control, app } => controls::press(control, app, stop),
+        Action::Enter { text, field, app } => controls::enter(text, field, app, stop),
+        Action::Scroll { app, down } => controls::scroll(app, *down, stop),
         Action::Volume(change) => volume(*change),
         Action::Search(query) => search(query),
         Action::Ask { assistant, question } => ask(*assistant, question),
@@ -87,6 +91,12 @@ pub fn run(action: &Action, stop: &AtomicBool) -> Done {
         }
         Action::Retype(from) => panes::retype(*from, stop),
     }
+}
+
+/// The names of an app's buttons and fields.
+pub fn controls_of(app: &str) -> Result<Vec<String>, String> {
+    let _com = Com::start()?;
+    controls::list(app)
 }
 
 /// Copies and frees a string that the shell allocated.

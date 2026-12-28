@@ -51,6 +51,21 @@ pub enum Action {
         assistant: Assistant,
         question: String,
     },
+    /// Presses the button, link, tab or box with this name.
+    Press {
+        control: String,
+        app: String,
+    },
+    /// Enters text in an empty field. Without a field's name, in the only one there is.
+    Enter {
+        text: String,
+        field: String,
+        app: String,
+    },
+    Scroll {
+        app: String,
+        down: bool,
+    },
     /// Reads the text of the window on this side and enters it in the other one.
     Retype(Side),
     /// A reminder whose wording left a doubt about the time. A clear one is set at once.
@@ -81,12 +96,19 @@ pub(crate) fn local_time(ms: i64) -> String {
 }
 
 impl Action {
-    /// Closing can lose unsaved work, and a doubtful time can be wrong, so both wait for a yes.
+    /// Closing can lose unsaved work, a button can send or delete something, and a doubtful
+    /// time can be wrong, so they wait for a yes.
     pub fn needs_approval(&self) -> bool {
         match self {
-            Self::Close(_) | Self::Remind { .. } | Self::Remember(_) | Self::Suggested(_) => true,
+            Self::Close(_)
+            | Self::Press { .. }
+            | Self::Enter { .. }
+            | Self::Remind { .. }
+            | Self::Remember(_)
+            | Self::Suggested(_) => true,
             Self::Open(_)
             | Self::Show(_)
+            | Self::Scroll { .. }
             | Self::Volume(_)
             | Self::Search(_)
             | Self::Ask { .. }
@@ -102,6 +124,16 @@ impl Action {
             Self::Search(query) => format!("Search the web for {query}"),
             Self::Ask { assistant, .. } => {
                 format!("Open {} with your question copied", assistant.app())
+            }
+            Self::Press { control, app } => format!("Press \"{control}\" in {app}"),
+            Self::Enter { text, field, app } if field.is_empty() => {
+                format!("Type \"{text}\" in {app}")
+            }
+            Self::Enter { text, field, app } => {
+                format!("Type \"{text}\" in the {field} field in {app}")
+            }
+            Self::Scroll { app, down } => {
+                format!("Scroll {} in {app}", if *down { "down" } else { "up" })
             }
             Self::Retype(from) => format!(
                 "Type the text of the {} window into the {} one",
@@ -130,6 +162,19 @@ pub enum Intent {
     Remind {
         text: String,
         at: Zoned,
+    },
+    /// Typing in an app, without saying what. The next request may be the text.
+    TypeWhat {
+        app: String,
+    },
+    /// Reading an app's window.
+    Read {
+        app: String,
+        question: String,
+    },
+    /// What can be pressed and filled in.
+    Controls {
+        app: String,
     },
     /// What is open on the screen, or whether one app is.
     Look {
@@ -204,6 +249,28 @@ fn search(text: &str) -> Option<String> {
         })
     };
     strip(text, &prefixes).or_else(google).map(Into::into)
+}
+
+/// Whether a question that nothing matched may be a request, as in "can u move my mouse". Its
+/// words must not go to a web search unless the person says so.
+fn is_for_jarvis(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let words: Vec<_> = text.split(|c: char| !c.is_alphanumeric() && c != '\'').collect();
+    let has = |list: &[&str]| words.iter().any(|word| list.contains(word));
+    let asks_for_facts = [
+        "what ", "what's ", "who ", "who's ", "whose ", "when ", "where ", "where's ", "why ",
+        "how ", "which ", "explain ", "tell me about ", "define ",
+    ];
+    if strip(without_manners(&text), &asks_for_facts).is_some() {
+        // "How do you make tea" isn't about JARVIS.
+        return has(&["screen", "desktop", "jarvis"]) && has(&["my", "you", "u", "this"])
+            || ["are you", "are u", "you doing", "u doing", "your name", "you see", "you hear"]
+                .iter()
+                .any(|part| text.contains(part));
+    }
+    has(&["you", "u", "ur", "your", "my", "me", "i", "we", "this", "it", "jarvis"])
+        && !text.starts_with("is it ")
+        && !text.starts_with("will it ")
 }
 
 fn is_question(text: &str) -> bool {
@@ -618,10 +685,24 @@ fn asks_what_is_open(words: &[&str]) -> bool {
             || words[0] == "list" && words.last().is_some_and(|word| *word == "windows"))
 }
 
+/// "see my screen", as what is left of "can you see my screen": every word has to fit.
+fn looks_at_the_screen(words: &[&str]) -> bool {
+    const FITS: &str = " do are you u see seeing look looking at view read reading check watch \
+        watching show tell me what's what is on my the this whole entire full screen desktop \
+        display monitor laptop computer's pc's ";
+    const SEES: &str = " see seeing look looking view read reading check watch watching ";
+    const SCREEN: &str = " screen desktop display monitor ";
+    let any = |list: &str| words.iter().any(|word| list.contains(&format!(" {word} ")));
+    any(SEES) && any(SCREEN) && words.iter().all(|word| FITS.contains(&format!(" {word} ")))
+}
+
 /// "is Notepad open", "do you see Chrome on my screen". The app, or `None` for all.
 fn look(short: &str) -> Option<Option<String>> {
     let lower = short.to_ascii_lowercase();
     let lower = lower.trim_end_matches(['?', '.', ' ']);
+    if looks_at_the_screen(&lower.split_whitespace().collect::<Vec<_>>()) {
+        return Some(None);
+    }
     if asks_what_is_open(&lower.split_whitespace().collect::<Vec<_>>()) {
         return Some(None);
     }
@@ -678,7 +759,8 @@ fn show(short: &str) -> Option<String> {
 fn without_manners(text: &str) -> &str {
     let mut text = without_name(text);
     let starts = [
-        "can you ", "could you ", "would you ", "will you ", "i want you to ", "i need you to ",
+        "can you ", "could you ", "would you ", "will you ", "can u ", "could u ", "would u ",
+        "will u ", "are you able to ", "are u able to ", "i want you to ", "i need you to ",
         "i would like you to ", "i'd like you to ", "please ", "just ", "go ahead and ", "kindly ",
         "now ",
     ];
@@ -707,6 +789,111 @@ fn app(name: &str, longest: usize) -> Option<String> {
     let starts_a_sentence =
         strip(name, &["with ", "a ", "an ", "by ", "over ", "to ", "from ", "it "]).is_some();
     (name.split_whitespace().count() <= longest && !starts_a_sentence).then(|| name.into())
+}
+
+const WHERE_TO_TYPE: &str = "What should I type, and in which app? For example, say \"type hello \
+    in Notepad\".";
+
+/// "click Save in Notepad", "type milk in the search box in Chrome", "scroll Chrome down",
+/// "what can I press in Excel". The app is always named: JARVIS doesn't guess which one.
+fn use_control(short: &str) -> Option<Intent> {
+    const IN: &[&str] = &[" in ", " into ", " on ", " of "];
+    let short = short.trim_end_matches(['.', '\u{2026}', '?', '!', ' ']);
+    let split = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        let (at, word) = IN.iter().filter_map(|w| Some((lower.rfind(w)?, w))).max()?;
+        let named = app(text[at + word.len()..].trim(), 4)?;
+        let named = named.strip_suffix(" window").unwrap_or(&named).to_string();
+        Some((text[..at].trim().to_string(), named))
+    };
+    let lists = [
+        "what can i press", "what can i click", "what buttons are there", "what buttons are",
+        "which buttons are", "show the buttons", "show me the buttons", "list the buttons",
+        "list the controls",
+    ];
+    if let Some((what, app)) = split(short)
+        && lists.iter().any(|list| what.eq_ignore_ascii_case(list))
+    {
+        return Some(Intent::Controls { app });
+    }
+    if let Some(rest) = strip(short, &["scroll "]) {
+        let lower = rest.to_ascii_lowercase();
+        let words: Vec<_> = lower.split(' ').collect();
+        let (down, name) = match words[..] {
+            [way @ ("up" | "down"), "in" | "on", ..] if words.len() > 2 => {
+                (way == "down", rest.splitn(3, ' ').nth(2)?)
+            }
+            [.., way @ ("up" | "down")] if words.len() > 1 => {
+                (way == "down", rest.rsplit_once(' ')?.0)
+            }
+            _ => return None,
+        };
+        return Some(Intent::Act(Action::Scroll { app: app(name, 4)?, down }));
+    }
+    if let Some(rest) =
+        strip(short, &["click on ", "click ", "press on ", "press ", "tap on ", "tap "])
+    {
+        let trim = |control: &str| {
+            let control = strip(control, &["the "]).unwrap_or(control);
+            let ends = [" button", " link", " tab", " checkbox", " check box", " menu", " icon"];
+            let found = ends.iter().find_map(|end| {
+                let at = control.len().checked_sub(end.len())?;
+                control.get(at..)?.eq_ignore_ascii_case(end).then(|| &control[..at])
+            });
+            found.unwrap_or(control).trim_matches(['"', '\'', ' ']).to_string()
+        };
+        return match split(rest) {
+            Some((control, app)) if !trim(&control).is_empty() => {
+                Some(Intent::Act(Action::Press { control: trim(&control), app }))
+            }
+            _ if strip(short, &["click "]).is_some() || rest.ends_with(" button") => {
+                Some(Intent::Say(format!(
+                    "In which app? Say it with the name, such as \"click {} in Notepad\".",
+                    trim(rest)
+                )))
+            }
+            _ => None,
+        };
+    }
+    if let Some(rest) = strip(short, &["read out ", "read aloud ", "read "]) {
+        let name = ["what's in ", "what is in ", "the text in ", "the text of ", "text in "];
+        let name = strip(rest, &name).unwrap_or(rest);
+        let name = [" window", " screen"].iter().find_map(|end| name.strip_suffix(end));
+        let app = app(name.unwrap_or(rest), 3)?;
+        return Some(Intent::Read { app, question: short.into() });
+    }
+    // "Start typing on my notepad" lacks only the text.
+    let nothing = [
+        "type", "typing", "write", "writing", "start typing", "start writing", "begin typing",
+        "begin writing", "start to type", "type something", "write something", "type a text",
+        "type some text", "write some text", "type it", "type here", "type for me", "type text",
+        "do some typing", "help me type", "help me write",
+    ];
+    let is_nothing = |what: &str| nothing.iter().any(|each| what.eq_ignore_ascii_case(each));
+    if is_nothing(short) {
+        return Some(Intent::Say(WHERE_TO_TYPE.into()));
+    }
+    if let Some((what, app)) = split(short)
+        && is_nothing(&what)
+    {
+        return Some(Intent::TypeWhat { app });
+    }
+    let rest = strip(short, &["type ", "enter "])
+        // "Write a poem" is a wish for a poem, not for these words.
+        .or_else(|| {
+            strip(short, &["write "])
+                .filter(|rest| strip(rest, &["a ", "an ", "me ", "to ", "about ", "my "]).is_none())
+        })?;
+    let (what, app) = split(rest)?;
+    let field = split(&what).and_then(|(text, place)| {
+        let lower = place.to_ascii_lowercase();
+        let ends = [" box", " field", " bar"];
+        let end = ends.iter().find(|end| lower.ends_with(**end))?;
+        Some((text, place[..place.len() - end.len()].to_string()))
+    });
+    let (text, field) = field.unwrap_or((what, String::new()));
+    let text = text.trim_matches(['"', ' ']).to_string();
+    (!text.is_empty()).then_some(Intent::Act(Action::Enter { text, field, app }))
 }
 
 pub fn parse(text: &str, now: &Zoned) -> Intent {
@@ -758,6 +945,12 @@ pub fn parse(text: &str, now: &Zoned) -> Intent {
     if let Some(from) = crate::retype::parse(short) {
         return Intent::Act(Action::Retype(from));
     }
+    if looks_at_the_screen(&lower.split_whitespace().collect::<Vec<_>>()) {
+        return Intent::Look { app: None, question: short.into() };
+    }
+    if let Some(intent) = use_control(short) {
+        return intent;
+    }
     if let Some(action) = ask(short) {
         return Intent::Act(action);
     }
@@ -794,7 +987,7 @@ pub fn parse(text: &str, now: &Zoned) -> Intent {
             return Intent::Act(Action::Close(name));
         }
     }
-    if is_question(short) || asks {
+    if is_question(short) && !is_for_jarvis(full) {
         return Intent::Act(Action::Search(short.into()));
     }
     Intent::Unknown(full.into())
@@ -959,6 +1152,112 @@ mod tests {
         Intent::Act(Action::Search(query.into()))
     }
 
+    /// Mohit's own words, from screenshots, and others like them.
+    #[test]
+    fn requests_that_once_failed() {
+        let all = |text: &str| matches!(parse(text, &now()), Intent::Look { app: None, .. });
+        for text in [
+            "Can u see my screen",
+            "can you see my screen?",
+            "Do you see my screen",
+            "are you able to see my screen?",
+            "look at my screen",
+            "see the screen",
+            "Can you read my screen?",
+            "क्या तुम मेरी स्क्रीन देख सकते हो?",
+            "मेरी स्क्रीन देखो",
+            "meri screen dekho",
+            "kya tum meri screen dekh sakte ho",
+            "naa screen chudagalava",
+            "నా స్క్రీన్ చూడగలవా?",
+            "నా స్క్రీన్ కనిపిస్తోందా",
+            "na screen kanipistunda",
+        ] {
+            assert!(all(text), "{text}: {:?}", parse(text, &now()));
+        }
+        for (text, app) in [
+            ("Can you start typing on my notepad?", "notepad"),
+            ("type in Notepad", "Notepad"),
+            ("start typing in the Notepad window", "Notepad"),
+            ("write something in Word", "Word"),
+            ("Notepad mein type karo", "notepad"),
+            ("नोटपैड में टाइप करो", "नोटपैड"),
+            ("notepad me likhna shuru karo", "notepad"),
+            ("Notepad lo type cheyyi", "notepad"),
+            ("నోట్‌ప్యాడ్‌లో టైప్ చెయ్యి", "నోట్ప్యాడ్"),
+            ("నోట్‌ప్యాడ్ లో టైప్ చేయగలవా", "నోట్ప్యాడ్"),
+        ] {
+            assert_eq!(parse(text, &now()), Intent::TypeWhat { app: app.into() }, "{text}");
+        }
+        for (text, app) in [
+            ("Can you read Citrix Workspace", "Citrix Workspace"),
+            ("read Notepad", "Notepad"),
+            ("Citrix Workspace padho", "citrix workspace"),
+            ("सिट्रिक्स पढ़ सकते हो", "सिट्रिक्स"),
+            ("Citrix chaduvu", "citrix"),
+            ("సిట్రిక్స్ చదవగలవా", "సిట్రిక్స్"),
+        ] {
+            let read = parse(text, &now());
+            assert!(matches!(&read, Intent::Read { app: a, .. } if a == app), "{text}: {read:?}");
+        }
+        for (text, app, what) in [
+            ("write hello in Notepad", "Notepad", "hello"),
+            ("Notepad mein namaste type karo", "notepad", "namaste"),
+            ("నోట్‌ప్యాడ్ లో హలో టైప్ చెయ్యి", "నోట్ప్యాడ్", "హలో"),
+        ] {
+            let enter = Action::Enter { text: what.into(), field: String::new(), app: app.into() };
+            assert_eq!(parse(text, &now()), Intent::Act(enter), "{text}");
+        }
+        // Never a web search that nobody asked for.
+        for text in [
+            "Can u move my mouse", "can you fix this?", "will you help me", "do you like me",
+            "are you there?", "could u make it bigger", "what are you doing",
+            "is my screen locked", "kya tum meri madad kar sakte ho", "क्या तुम मेरा काम कर सकते हो",
+            "నువ్వు నాకు సహాయం చేయగలవా", "write a poem in Notepad", "Something else?",
+        ] {
+            let intent = parse(text, &now());
+            assert!(!matches!(intent, Intent::Act(_)), "{text}: {intent:?}");
+        }
+    }
+
+    #[test]
+    fn using_buttons_and_fields() {
+        let act = Intent::Act;
+        let press = |control: &str, app: &str| {
+            act(Action::Press { control: control.into(), app: app.into() })
+        };
+        let enter = |text: &str, field: &str, app: &str| {
+            act(Action::Enter { text: text.into(), field: field.into(), app: app.into() })
+        };
+        let scroll = |app: &str, down| act(Action::Scroll { app: app.into(), down });
+        for (text, expected) in [
+            ("Click Save in Notepad.", press("Save", "Notepad")),
+            ("press the OK button in the Settings window", press("OK", "Settings")),
+            ("please click on \"Sign in\" in Chrome", press("Sign in", "Chrome")),
+            ("type Hello, Ravi in Notepad", enter("Hello, Ravi", "", "Notepad")),
+            ("type milk in the search box in Chrome", enter("milk", "search", "Chrome")),
+            ("enter \"a in b\" into the Name field in Excel", enter("a in b", "Name", "Excel")),
+            ("scroll down in Chrome", scroll("Chrome", true)),
+            ("scroll Chrome up", scroll("Chrome", false)),
+            ("What can I press in Excel?", Intent::Controls { app: "Excel".into() }),
+            ("don't click Save in Notepad", Intent::No),
+            (
+                "Type the text from the right window into the left one",
+                act(Action::Retype(Side::Right)),
+            ),
+        ] {
+            assert_eq!(parse(text, &now()), expected, "{text}");
+        }
+        assert!(
+            matches!(parse("click save", &now()), Intent::Say(why) if why.contains("which app"))
+        );
+        for text in ["press releases from Apple?", "type 2 diabetes?", "scroll"] {
+            let intent = parse(text, &now());
+            let uses = matches!(intent, Intent::Act(Action::Press { .. } | Action::Enter { .. }));
+            assert!(!uses, "{text}: {intent:?}");
+        }
+    }
+
     #[test]
     fn commands() {
         let open = |name: &str| Intent::Act(Action::Open(name.into()));
@@ -1067,10 +1366,16 @@ mod tests {
     fn a_question_that_mentions_a_command_only_searches() {
         for text in [
             "how do I turn the volume up on a Mac?", "why does my program close itself?",
-            "close enough?", "open source vs closed source?", "use local variables in bash?",
-            "remember the Titans plot?", "what is 9/11?", "remind me how photosynthesis works?",
+            "what is 9/11?", "do penguins fly?",
         ] {
             assert_eq!(parse(text, &now()), search(text.trim_end_matches('?')), "{text}");
+        }
+        // Not plainly a question about facts, so it isn't searched for unasked.
+        for text in [
+            "close enough?", "open source vs closed source?", "use local variables in bash?",
+            "remember the Titans plot?", "remind me how photosynthesis works?",
+        ] {
+            assert!(matches!(parse(text, &now()), Intent::Unknown(_)), "{text}");
         }
     }
 
@@ -1282,7 +1587,7 @@ mod tests {
     #[test]
     fn only_an_implied_search_may_be_a_request() {
         for (text, expected) in [
-            ("could anyone see to it that chrome closes?", true),
+            ("could anyone see that chrome closes?", true),
             ("is it possible to have chrome", true),
             ("who won the match?", false),
             ("what is recursion", false),

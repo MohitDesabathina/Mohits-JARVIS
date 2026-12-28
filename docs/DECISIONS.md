@@ -55,6 +55,15 @@ when the time has passed today and no day was said, JARVIS shows the day it woul
 asks. Words that look like a date or a repeat make it ask too. What remains is a reminder
 for another day that comes too early, today, and its answer names that day.
 
+**Only plain questions about facts are searched for unasked.** "Can u see my screen" once
+went to Google. A question with "you", "my" and the like may be a request, so it goes to
+the language model, and what that wants to search for asks first.
+
+**Buttons and fields are used through UI Automation, never with simulated clicks or
+keys.** So nothing can land in another window. Pressing and typing always ask, because a
+button can send or delete. Only the exact name counts, in one window, once, and text goes
+only into an empty field. Terminals, password managers, ChatGPT and Claude are off limits.
+
 **Closing an app always asks.** It can lose work. Opening one never does.
 
 **A window's text is read and entered directly where it can be**, not by screenshots

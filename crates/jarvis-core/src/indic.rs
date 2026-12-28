@@ -47,6 +47,35 @@ const ON_SCREEN: &[&str] = &[
     "स्क्रीन पर", "स्क्रीन पे", "screen par", "screen pe", "screen pr", "స్క్రీన్ మీద", "స్క్రీన్ పై", "స్క్రీన్‌పై",
     "స్క్రీన్ లో", "screen meeda", "screen mida", "screen pai", "screen lo",
 ];
+/// "See my screen", after "my".
+const SEE_SCREEN: &[&str] = &[
+    "स्क्रीन देखो", "स्क्रीन देखिए", "स्क्रीन देख सकते हो", "स्क्रीन देख सकते हैं", "स्क्रीन देख पा रहे हो",
+    "स्क्रीन दिख रही है", "स्क्रीन दिख रहा है", "स्क्रीन दिखती है", "screen dekho", "screen dekh sakte ho",
+    "screen dekh sakte hain", "screen dekh pa rahe ho", "screen dikh rahi hai",
+    "screen dikh raha hai", "screen dikhti hai", "స్క్రీన్ చూడు", "స్క్రీన్ చూడగలవా", "స్క్రీన్ చూడగలరా",
+    "స్క్రీన్ కనిపిస్తోందా", "స్క్రీన్ కనిపిస్తుందా", "స్క్రీన్ చూస్తున్నావా", "screen chudu", "screen choodu",
+    "screen chudagalava", "screen choodagalava", "screen chudagalara", "screen kanipistonda",
+    "screen kanipistunda", "screen chustunnava",
+];
+const TYPE: &[&str] = &[
+    "टाइप करो", "टाइप कर दो", "टाइप करना", "टाइप कर सकते हो", "टाइप करना शुरू करो", "लिखो", "लिख दो",
+    "लिखना शुरू करो", "लिख सकते हो", "type karo", "type kar do", "type kar sakte ho",
+    "type karna shuru karo", "likho", "likh do", "likhna shuru karo", "likh sakte ho", "టైప్ చెయ్యి",
+    "టైప్ చేయి", "టైప్ చేయండి", "టైప్ చేయగలవా", "టైప్ చెయ్యగలవా", "టైప్ చేయడం మొదలుపెట్టు", "రాయి", "రాయగలవా", "type cheyyi",
+    "type cheyi", "type chey", "type cheyagalava", "type cheyyagalava",
+    "type cheyadam start cheyyi", "type cheyyadam start cheyyi", "rayi", "raayi",
+];
+const READ: &[&str] = &[
+    "पढ़ो", "पढ़ दो", "पढ़िए", "पढ़ सकते हो", "पढ़ सकते हैं", "padho", "padh do", "padh sakte ho", "చదువు",
+    "చదవండి", "చదవగలవా", "chaduvu", "chadavandi", "chadavagalava",
+];
+/// "In", between an app and what to type there.
+const INSIDE: &[&str] = &["में", "मे", "पर", "mein", "me", "main", "par", "pe", "లో", "lo"];
+/// Whom a request is for, which a question about facts doesn't name.
+const YOU_AND_ME: &[&str] = &[
+    "तुम", "आप", "तू", "मेरा", "मेरी", "मेरे", "मुझे", "tum", "aap", "mera", "meri", "mere", "mujhe",
+    "నువ్వు", "మీరు", "నా", "నాకు", "nuvvu", "meeru", "naa", "na", "naku", "naaku",
+];
 const GO_TO: &[&str] = &[
     "पर जाओ", "पर वापस जाओ", "को सामने लाओ", "par jao", "pe jao", "par wapas jao", "ko saamne lao",
     "కి వెళ్ళు", "కి వెళ్లు", "కి వెళ్ళండి", "ki vellu", "ki velu", "ki vellandi",
@@ -184,6 +213,16 @@ fn before<'a>(text: &'a str, list: &[&str]) -> Option<&'a str> {
 
 /// "क्या क्रोम खुला है", "chrome open lo unda", "screen par kya hai".
 fn look(text: &str) -> Option<Option<String>> {
+    let you = ["क्या तुम ", "क्या आप ", "क्या ", "kya tum ", "kya aap ", "kya ", "నువ్వు ", "nuvvu "];
+    let whole = text;
+    let text = you.iter().find_map(|word| text.strip_prefix(word)).unwrap_or(text);
+    let mine = ["मेरी ", "मेरा ", "meri ", "mera ", "నా ", "naa ", "na "];
+    let text = mine.iter().find_map(|word| text.strip_prefix(word)).unwrap_or(text);
+    if is(text, SEE_SCREEN) || before(text, &["क्या", "kya"]).is_some_and(|t| is(t, SEE_SCREEN))
+    {
+        return Some(None);
+    }
+    let text = whole;
     let mine = ["मेरी ", "मेरे ", "meri ", "mere ", "నా ", "naa "];
     let text = mine.iter().find_map(|word| text.strip_prefix(word)).unwrap_or(text);
     let place = ON_SCREEN.iter().find_map(|place| {
@@ -802,6 +841,9 @@ pub fn parse(text: &str, now: &Zoned) -> Option<Intent> {
     if let Some(app) = look(text) {
         return Some(Intent::Look { app, question: text.clone() });
     }
+    if let Some(intent) = type_or_read(text) {
+        return Some(intent);
+    }
     let app = |rest: &str| {
         let name = object(rest);
         (name.split(' ').count() <= 4).then(|| name.to_string())
@@ -816,7 +858,36 @@ pub fn parse(text: &str, now: &Zoned) -> Option<Intent> {
         return Some(Intent::Act(Action::Open(name)));
     }
     let is_question = text.split(' ').count() > 1 && text.split(' ').any(|word| is(word, QUESTION));
-    is_question.then(|| Intent::Act(Action::Search(text.clone())))
+    // "Kya tum meri madad kar sakte ho" is no question for a web search.
+    let is_for_jarvis = text.split(' ').any(|word| is(word, YOU_AND_ME));
+    (is_question && !is_for_jarvis).then(|| Intent::Act(Action::Search(text.clone())))
+}
+
+/// "Notepad mein type karo", "నోట్‌ప్యాడ్‌లో హలో టైప్ చెయ్యి", "Citrix padho".
+fn type_or_read(text: &str) -> Option<Intent> {
+    let you = ["क्या तुम ", "क्या आप ", "क्या ", "kya tum ", "kya aap ", "kya ", "నువ్వు ", "nuvvu "];
+    let text = you.iter().find_map(|word| text.strip_prefix(word)).unwrap_or(text);
+    if let Some(rest) = before(text, READ) {
+        let app = before(rest, INSIDE).unwrap_or_else(|| object(rest));
+        let is_name = app.split(' ').count() <= 3;
+        return is_name.then(|| Intent::Read { app: app.into(), question: text.into() });
+    }
+    let rest = before(text, TYPE)?;
+    let words: Vec<_> = rest.split(' ').collect();
+    // The app is one to three words, and then comes "in", often as an ending in Telugu.
+    let (app, what) = (0..words.len().min(4)).find_map(|index| {
+        if index > 0 && is(words[index], INSIDE) {
+            return Some((words[..index].join(" "), words[index + 1..].join(" ")));
+        }
+        let name =
+            words[index].strip_suffix(plain("లో").as_str()).filter(|name| !name.is_empty())?;
+        let app = [&words[..index], &[name]].concat().join(" ");
+        Some((app, words[index + 1..].join(" ")))
+    })?;
+    if what.is_empty() || is(&what, &["कुछ", "kuch", "ఏదైనా", "edaina"]) {
+        return Some(Intent::TypeWhat { app });
+    }
+    Some(Intent::Act(Action::Enter { text: what, field: String::new(), app }))
 }
 
 #[cfg(test)]

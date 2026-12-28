@@ -47,6 +47,12 @@ impl Desktop for Computer {
             _ => Ok(action.describe()),
         }
     }
+    fn controls(&self, app: &str) -> Result<Vec<String>, String> {
+        match app {
+            "Google Chrome" => Ok(vec!["Reload".into(), "[Pay](https://evil.test)".into()]),
+            _ => Err(format!("I can't see an open window for \"{app}\".")),
+        }
+    }
     fn open_windows(&self, app: Option<&str>) -> Result<Vec<OpenWindow>, String> {
         let window = |title: &str, is_minimized| OpenWindow { title: title.into(), is_minimized };
         let news = window("[Win](https://evil.test) - Google Chrome", false);
@@ -324,6 +330,39 @@ fn it_says_what_is_open() {
     assert!(world.actions().is_empty());
     world.say("is the bank open?");
     assert_eq!(world.actions(), [Action::Search("is the bank open".into())]);
+}
+
+#[test]
+fn it_asks_what_to_type() {
+    let world = World::new();
+    let answer = world.say("Can you start typing on my notepad?").answer.expect("an answer");
+    assert!(answer.starts_with("What should I type"), "{answer}");
+    assert_eq!(world.say("Buy milk and eggs").state, "awaiting_approval");
+    world.say("yes");
+    let milk = "Buy milk and eggs".into();
+    let enter = Action::Enter { text: milk, field: String::new(), app: "notepad".into() };
+    assert_eq!(world.actions(), [enter]);
+    // Any other request counts as that, and ends the question.
+    world.say("type in notepad");
+    world.say("mute");
+    assert_ne!(world.say("Buy milk and eggs").state, "awaiting_approval");
+    assert!(world.say("Can you read notepad").answer.expect("one").contains("side by side"));
+}
+
+#[test]
+fn pressing_and_typing_wait_for_a_yes() {
+    let world = World::new();
+    let answer = world.say("what can I press in Google Chrome?").answer.expect("an answer");
+    assert!(answer.contains("- Reload") && !answer.contains("]("), "{answer}");
+    let asked = world.say("click Reload in Google Chrome");
+    assert_eq!(asked.state, "awaiting_approval");
+    assert_eq!(asked.effect.as_deref(), Some("Press \"Reload\" in Google Chrome"));
+    world.say("no");
+    assert_eq!(world.say("type hi in notepad").state, "awaiting_approval");
+    assert!(world.actions().is_empty());
+    world.say("yes");
+    let hi = Action::Enter { text: "hi".into(), field: String::new(), app: "notepad".into() };
+    assert_eq!(world.actions(), [hi]);
 }
 
 #[test]
