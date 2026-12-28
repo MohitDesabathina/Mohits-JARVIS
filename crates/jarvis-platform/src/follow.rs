@@ -495,89 +495,157 @@ fn is_misread(known: &str, came: &str) -> bool {
     distance(&known, &came) <= most
 }
 
-/// Whether two lines may be readings of the same one: the words are the same or nearly so.
-/// "IMG_2015.jpg" and "IMG_2016.jpg", "Option J" and "Option K", or "Allergies: none" and
-/// "Allergies: latex" are different things, even in a long line.
+/// Whether two lines may be readings of the same one: all words are the same or nearly so.
+/// "IMG_2015.jpg" and "IMG_2016.jpg", "Option J" and "Option K", or "Test: positive" and
+/// "Test: negative" are different things, even in a long line.
 fn is_alike(known: &str, came: &str) -> bool {
-    let words = |line: &str| line.split_whitespace().map(Word::new).collect::<Vec<_>>();
-    let (known, came) = (words(known), words(came));
-    let (mut a, mut b) = (&known[..], &came[..]);
-    loop {
-        (a, b) = match (a, b) {
-            ([], []) => break,
-            ([one, a @ ..], [other, b @ ..]) if one.shape == other.shape => (a, b),
-            // A sign, such as a bullet, may be read as a letter or not at all.
-            ([sign, letter, ..], [other, ..]) if sign.is_sign() && letter.shape == other.shape => {
-                (&a[1..], b)
-            }
-            ([other, ..], [sign, letter, ..]) if sign.is_sign() && letter.shape == other.shape => {
-                (a, &b[1..])
-            }
-            ([one, a @ ..], [other, b @ ..])
-                if one.is_sign() && other.shape.len() == 1
-                    || other.is_sign() && one.shape.len() == 1 =>
-            {
-                (a, b)
-            }
-            ([sign, a @ ..], b) if sign.is_sign() => (a, b),
-            (a, [sign, b @ ..]) if sign.is_sign() => (a, b),
-            // A space may be lost or added.
-            ([one, two, a @ ..], [other, b @ ..]) if one.is_with(two, other) => (a, b),
-            ([other, a @ ..], [one, two, b @ ..]) if one.is_with(two, other) => (a, b),
-            ([one, a @ ..], [other, b @ ..]) if one.is_like(other) => (a, b),
-            _ => return false,
-        };
-    }
-    let letters = |words: &[Word]| -> Vec<char> {
-        words.iter().flat_map(|word| word.shape.iter().copied()).collect()
+    // A bullet may be read as a letter.
+    let bullet = |one: &str, other: &str| {
+        let ((sign, one), (letter, other)) =
+            (one.split_once(char::is_whitespace)?, other.split_once(char::is_whitespace)?);
+        let is_bullet = !sign.contains(char::is_alphanumeric)
+            && letter.chars().count() == 1
+            && letter.contains(char::is_alphabetic);
+        is_bullet.then(|| is_near(&letters(one), &letters(other)))
     };
-    let (known, came) = (letters(&known), letters(&came));
-    let long = known.len().max(came.len());
-    known == came || long <= 2_000 && distance(&known, &came) * 4 <= long
+    is_near(&letters(known), &letters(came))
+        || bullet(known, came) == Some(true)
+        || bullet(came, known) == Some(true)
 }
 
-struct Word {
-    /// Letters and digits, where those that look the same on a screen are the same.
-    shape: Vec<char>,
-    digits: String,
+#[derive(Clone, Copy)]
+struct Letter {
+    /// The same for letters that look the same on a screen.
+    shape: char,
+    /// Digits, and what is between them. No mistake is allowed in a number.
+    number: bool,
+    word: usize,
 }
 
-impl Word {
-    fn new(word: &str) -> Self {
-        let shape = |letter: char| match letter {
-            'I' | 'i' | 'l' | '|' => Some('1'),
-            'O' | 'o' => Some('0'),
-            'B' => Some('8'),
-            _ if letter.is_alphanumeric() => letter.to_lowercase().next(),
+/// The letters and digits of a line. Spaces and signs matter only between two digits,
+/// because recognition often loses or adds others.
+fn letters(line: &str) -> Vec<Letter> {
+    let mut letters: Vec<Letter> = Vec::new();
+    let (mut between, mut spaced, mut word) = (Vec::new(), false, 0);
+    for letter in line.chars() {
+        if letter.is_whitespace() || letter.is_ascii_punctuation() && letter != '|' {
+            word += 1;
+        }
+        if letter.is_whitespace() {
+            spaced = true;
+            continue;
+        }
+        if !letter.is_alphanumeric() && letter != '|' {
+            between.push(match letter {
+                ',' => '.',
+                '–' | '—' => '-',
+                _ => letter,
+            });
+            continue;
+        }
+        let number = letter.is_numeric();
+        if number && letters.last().is_some_and(|last| last.number) {
+            if between.is_empty() && spaced {
+                between.push(' ');
+            }
+            letters.extend(between.iter().map(|sign| Letter { shape: *sign, number, word }));
+        }
+        between.clear();
+        spaced = false;
+        let shape = match letter {
+            'I' | 'i' | 'l' | '|' => '1',
+            'O' | 'o' => '0',
+            'B' => '8',
+            _ => letter.to_lowercase().next().unwrap_or(letter),
+        };
+        // "rn" looks like "m", and "vv" like "w".
+        let two = match (letters.last(), shape) {
+            (Some(last), 'n') if last.word == word && last.shape == 'r' => Some('m'),
+            (Some(last), 'v') if last.word == word && last.shape == 'v' => Some('w'),
             _ => None,
         };
-        Self {
-            shape: word.chars().filter_map(shape).collect(),
-            digits: word.chars().filter(char::is_ascii_digit).collect(),
+        if two.is_some() {
+            letters.pop();
+        }
+        letters.push(Letter { shape: two.unwrap_or(shape), number, word });
+    }
+    letters
+}
+
+/// Whether few enough letters differ in each word. In a word of one letter none may.
+fn is_near(known: &[Letter], came: &[Letter]) -> bool {
+    /// How far apart the same letter may be in both, where some were lost.
+    const APART: usize = 32;
+    if known.iter().map(|one| one.shape).eq(came.iter().map(|one| one.shape)) {
+        return true;
+    }
+    if known.len().max(came.len()) > 2_000 || known.len().abs_diff(came.len()) > APART {
+        return false;
+    }
+    // The fewest changes from here to the end, in a band around the diagonal.
+    let width = 2 * APART + 3;
+    let mut fewest = vec![u16::MAX / 2; (known.len() + 1) * width];
+    let index = |a: usize, b: usize| a * width + b + APART + 1 - a;
+    let in_band = |a: usize, b: usize| a.abs_diff(b) <= APART;
+    for a in (0..=known.len()).rev() {
+        for b in (a.saturating_sub(APART)..=came.len().min(a + APART)).rev() {
+            let (more_a, more_b) = (a < known.len(), b < came.len());
+            let mut least = if more_a || more_b { u16::MAX / 2 } else { 0 };
+            if more_a && more_b {
+                let changed = u16::from(known[a].shape != came[b].shape);
+                least = fewest[index(a + 1, b + 1)] + changed;
+            }
+            if more_a && in_band(a + 1, b) {
+                least = least.min(fewest[index(a + 1, b)] + 1);
+            }
+            if more_b && in_band(a, b + 1) {
+                least = least.min(fewest[index(a, b + 1)] + 1);
+            }
+            fewest[index(a, b)] = least;
         }
     }
-
-    fn is_sign(&self) -> bool {
-        self.shape.is_empty()
+    // How many letters of each word were changed, and how many only one of them has.
+    let words = |text: &[Letter]| vec![(0usize, 0usize); text.last().map_or(0, |one| one.word + 1)];
+    let (mut known_words, mut came_words) = (words(known), words(came));
+    let (mut a, mut b) = (0, 0);
+    while a < known.len() || b < came.len() {
+        let left = fewest[index(a, b)];
+        let (one, other) = (known.get(a), came.get(b));
+        if let (Some(one), Some(other)) = (one, other)
+            && fewest[index(a + 1, b + 1)] + u16::from(one.shape != other.shape) == left
+        {
+            if one.shape != other.shape {
+                if one.number || other.number {
+                    return false;
+                }
+                known_words[one.word].0 += 1;
+                came_words[other.word].0 += 1;
+            }
+            (a, b) = (a + 1, b + 1);
+            continue;
+        }
+        let from_known = one.filter(|_| in_band(a + 1, b) && fewest[index(a + 1, b)] + 1 == left);
+        let Some(alone) = from_known.or(other) else { return false };
+        if alone.number {
+            return false;
+        }
+        if from_known.is_some() {
+            known_words[alone.word].1 += 1;
+            a += 1;
+        } else {
+            came_words[alone.word].1 += 1;
+            b += 1;
+        }
     }
-
-    /// Whether it and the next one together are the other.
-    fn is_with(&self, next: &Self, other: &Self) -> bool {
-        other.shape.strip_prefix(&self.shape[..]) == Some(&next.shape[..])
-    }
-
-    /// Whether it may be the other one misread. A number or a lone letter is a name.
-    fn is_like(&self, other: &Self) -> bool {
-        let is_name =
-            |word: &Self| word.shape.len() == 1 || word.digits.len() * 2 >= word.shape.len();
-        let numbered = !self.digits.is_empty() && !other.digits.is_empty();
-        let long = self.shape.len().max(other.shape.len());
-        !is_name(self)
-            && !is_name(other)
-            && !(numbered && self.digits != other.digits)
-            && long <= 2_000
-            && distance(&self.shape, &other.shape) * 2 <= long
-    }
+    let good = |text: &[Letter], words: &[(usize, usize)]| {
+        let mut sizes = vec![0; words.len()];
+        text.iter().for_each(|one| sizes[one.word] += 1);
+        words.iter().zip(sizes).all(|((changed, alone), size)| {
+            let most = if size < 2 { 0 } else { (size / 4).max(1) };
+            *alone <= 1 && changed + alone <= most
+        })
+    };
+    good(known, &known_words) && good(came, &came_words)
 }
 
 /// How many letters must change to turn one line into the other.
@@ -780,6 +848,13 @@ mod tests {
             ("Total 1,234", "Total 1.234"),
             ("Room 10", "Room l0"),
             ("turn the corner", "turn the comer"),
+            ("turn the corner", "turn thecomer"),
+            ("This is a test", "Thisisa test"),
+            ("Monday - Friday", "Monday-Friday"),
+            ("Smith & Sons", "Smith&Sons"),
+            ("10 - 20", "10-20"),
+            ("wind and weather", "vvind and weathcr"),
+            ("यह एक परीक्षा है", "यह एकपरीक्षा है"),
             ("words", "w0rds"),
         ] {
             assert!(is_alike(one, other) && is_alike(other, one), "{one}");
@@ -792,6 +867,18 @@ mod tests {
             ("Emergency contact name: Tom", "Emergency contact name:"),
             ("Option J", "Option K"),
             ("Item 30", "Item 31"),
+            ("Result of the second sample: positive", "Result of the second sample: negative"),
+            ("Your application was accepted", "Your application was rejected"),
+            ("Sex of the patient: male", "Sex of the patient: female"),
+            ("The order is complete", "The order is incomplete"),
+            ("Place of birth: Denver", "Place of birth: Dover"),
+            ("Next visit on Monday", "Next visit on Sunday"),
+            ("Dose 1.5 mg", "Dose 15 mg"),
+            ("Born 3/11/1984", "Born 31/1/1984"),
+            ("Rows 3 14", "Rows 31 4"),
+            ("Children: -", "Children: 7"),
+            ("जन्म १९६१", "जन्म १९८४"),
+            ("పుట్టిన ౧౯౬౧", "పుట్టిన ౧౯౮౪"),
             ("IMG_2015.jpg", "IMG_2016.jpg"),
         ] {
             assert!(!is_alike(one, other) && !is_alike(other, one), "{one}");
@@ -800,7 +887,11 @@ mod tests {
 
     #[test]
     fn a_misread_line_does_not_stop_going_on() {
-        for (one, other) in [("This is a test", "Thisis a test"), ("When I", "When l")] {
+        for (one, other) in [
+            ("This is a test", "Thisisa test"),
+            ("When I", "When l"),
+            ("Monday - Friday", "Monday-Friday"),
+        ] {
             let mut text = numbered(1, 400);
             text[50] = one.into();
             let mut view = text.clone();
@@ -973,6 +1064,12 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn any_lines_can_be_compared(one in "\\PC{0,60}", other in "\\PC{0,60}") {
+            prop_assert!(is_alike(&one, &one));
+            is_alike(&one, &other);
+        }
+
         #[test]
         fn exact_comparison_finds_any_difference(
             left in "([ab] ?|\n|\r\n){0,30}", right in "([ab] ?|\n|\r\n){0,30}", size in 1usize..6
