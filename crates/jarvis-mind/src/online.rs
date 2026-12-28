@@ -326,4 +326,16 @@ mod tests {
         assert_eq!(Online::new(None).command("hello there", GO), None);
         assert_eq!(Online::new(None).state(), State::NoKey);
     }
+
+    /// Needs the internet and a key: `JARVIS_NVIDIA_KEY=... cargo test -- --ignored`.
+    #[test]
+    #[ignore = "needs a key"]
+    fn the_real_service_answers() {
+        let online = Online::new(std::env::var("JARVIS_NVIDIA_KEY").ok());
+        let line = online.command("could you get chrome going for me", GO);
+        assert_eq!(line.as_deref().map(str::to_lowercase).as_deref(), Some("open chrome"));
+        let wrong = Online::new(Some("nvapi-made-up".into()));
+        assert_eq!(wrong.command("could you get chrome going for me", GO), None);
+        assert_eq!(wrong.state(), State::Refused);
+    }
 }
