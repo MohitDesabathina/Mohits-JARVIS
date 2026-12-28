@@ -385,13 +385,126 @@ const LEAPS: usize = 200;
 /// How many views to remember, to know what is new.
 const SHOWN: usize = 8;
 
+/// How long a window may take to draw the rest of a page after a part of it.
+const PARTS: Duration = Duration::from_secs(2);
+/// A longer pause between two parts of a page means that any page may take so long.
+const SLOW: Duration = Duration::from_millis(400);
+/// The same once waiting for it was in vain a few times.
+const PARTS_IN_VAIN: Duration = Duration::from_millis(200);
+const IN_VAIN: usize = 3;
+const NEVER: usize = 10;
+
+/// When the text that was read before isn't found again.
+pub const NO_PLACE: &str =
+    "I can't tell where the text that was typed already ends in the other window";
+pub const LOST: &str = "I lost my place in that window.";
+/// How often in a row to look for the place again when that leads to nothing new.
+const SEARCHES: usize = 3;
+/// How often in all.
+const MOST_SEARCHES: usize = 100;
+/// How far to go back to find it, in steps of the wheel. More each time.
+const BACK: i32 = 40;
+
 struct Reader<'a, V> {
     view: &'a mut V,
     /// How long the window usually takes to answer.
     answer: Duration,
+    /// How long it is known to pause between the parts of one page.
+    pause: Duration,
+    /// Whether it was seen to draw a page in parts with a long pause between them.
+    is_slow: bool,
+    /// How often waiting for the rest of a page changed nothing.
+    in_vain: usize,
 }
 
-impl<V: View> Reader<'_, V> {
+/// Whether some lines stayed in their place while the text moved up, as when only a part of
+/// the window was drawn again. `by` is how far it moved, or 0 if that isn't known.
+fn is_torn(before: &Picture, after: &Picture, area: Area, by: usize) -> bool {
+    /// Part of one line has.
+    const ROWS: usize = 4;
+    let paper = background(&after.crop(area).pixels);
+    // In a row: how many rows with ink stayed, and whether an empty one is between them.
+    let (mut stayed, mut parted, mut empty) = (0, false, false);
+    for y in area.top..area.bottom {
+        let row = &after.row(y)[area.left..area.right];
+        if row.iter().all(|pixel| pixel.abs_diff(paper) < CONTRAST) {
+            empty = true;
+            continue;
+        }
+        let was = |y: usize| row == &before.row(y)[area.left..area.right];
+        let moved = by > 0 && y + by < area.bottom && was(y + by);
+        if was(y) && !moved {
+            (stayed, parted) = (stayed + 1, parted || empty && stayed > 0);
+        } else {
+            (stayed, parted) = (0, false);
+        }
+        empty = false;
+        // One new line may be the same as the one before by chance, but hardly two.
+        let is_new = by > 0 && y + by >= area.bottom;
+        if stayed >= ROWS && (parted || !is_new) {
+            return true;
+        }
+    }
+    stayed >= ROWS
+}
+
+impl<'a, V: View> Reader<'a, V> {
+    fn new(view: &'a mut V, answer: u64) -> Self {
+        let answer = Duration::from_millis(answer);
+        Self { view, answer, pause: Duration::ZERO, is_slow: false, in_vain: 0 }
+    }
+
+    /// How far the text moved up from one picture to the next, once all of the next one is
+    /// drawn. If it can't be told, `wait` is whether waiting may help.
+    fn joined(
+        &mut self,
+        now: &Picture,
+        next: &mut Picture,
+        area: Area,
+        expected: usize,
+        wait: bool,
+    ) -> Result<Option<(Area, usize)>, String> {
+        let asked = self.view.now();
+        let limit = match self.in_vain {
+            0..IN_VAIN => PARTS,
+            // It never drew a page in parts, so lines are the same by chance.
+            NEVER.. if self.pause.is_zero() => Duration::ZERO,
+            _ => PARTS_IN_VAIN,
+        };
+        let mut changed = false;
+        loop {
+            let found = scrolled(now, next, Some(area), Some(expected));
+            let is_whole = match found {
+                // The first part of a new page may be too small to tell that the text moved.
+                Some((_, 0)) => is_one_spot(&changed_areas(now, next), area),
+                None if wait => false,
+                Some((_, by)) => !is_torn(now, next, area, by),
+                None => !is_torn(now, next, area, 0),
+            };
+            let waited = self.view.now() - asked;
+            if is_whole && changed {
+                self.is_slow |= waited >= SLOW;
+                self.pause = if self.is_slow { PARTS } else { self.pause.max(waited * 3 / 2) };
+            }
+            if is_whole {
+                return Ok(found);
+            }
+            // The next look counts only if it shows something else.
+            loop {
+                if self.view.now() - asked > limit {
+                    self.in_vain += 1;
+                    return Ok(found);
+                }
+                self.view.wait(LOOK * 2);
+                let look = self.view.look()?;
+                if look != *next {
+                    (*next, changed) = (look, true);
+                    break;
+                }
+            }
+        }
+    }
+
     /// The window once it has answered and come to rest, or `None` if it didn't change.
     fn after(
         &mut self,
@@ -420,10 +533,14 @@ impl<V: View> Reader<'_, V> {
             let next = self.view.look()?;
             let time = self.view.now();
             if moved(&now, &next, area) {
+                // A clock or a turning wheel is no part of the page.
+                if time - changed >= SLOW && !is_one_spot(&changed_areas(&now, &next), area) {
+                    (self.is_slow, self.pause) = (true, PARTS);
+                }
                 changed = time;
             }
             now = next;
-            if time - changed >= rest || time - answered > RESTLESS {
+            if time - changed >= rest.max(self.pause) || time - answered > RESTLESS + self.pause {
                 return Ok(Some(now));
             }
         }
@@ -457,6 +574,56 @@ impl<V: View> Reader<'_, V> {
         last.map(|(_, by)| by == 0).ok_or_else(|| "That window stopped answering.".into())
     }
 
+    /// The window once even a slow one has drawn all of it.
+    fn whole_page(&mut self) -> Result<Picture, String> {
+        for _ in 0..20 {
+            self.view.wait(PARTS / 20);
+            self.view.look()?;
+        }
+        self.view.look()
+    }
+
+    /// At the end, makes sure that the text wasn't larger than `area`: then what is above or
+    /// below it scrolls too, and the last lines weren't read.
+    fn at_end(&mut self, first: &Picture, area: Area) -> Result<End, String> {
+        let last = self.view.look()?;
+        let above = Area { bottom: area.top, ..first.whole() };
+        let below = Area { top: area.bottom, ..first.whole() };
+        // Large enough for a few lines, unlike a clock.
+        let changed_outside = |from: &Picture, to: &Picture| -> Vec<Area> {
+            let in_part = |part: Area| {
+                let areas = changed_areas(&from.crop(part), &to.crop(part));
+                let large = areas.into_iter().filter(|one| {
+                    (one.right - one.left) * 4 >= area.right - area.left
+                        && one.bottom - one.top >= 3 * TILE
+                });
+                let place = |one: Area| Area {
+                    top: one.top + part.top,
+                    bottom: one.bottom + part.top,
+                    ..one
+                };
+                large.map(place).collect::<Vec<_>>()
+            };
+            [above, below].into_iter().filter(|part| part.size() > 0).flat_map(in_part).collect()
+        };
+        let parts = changed_outside(first, &last);
+        if parts.is_empty() {
+            return Ok(End::Scrolled);
+        }
+        // It may be a moving picture instead, which doesn't follow the wheel.
+        let last = self.whole_page()?;
+        self.view.turn(-1)?;
+        let back = self.whole_page()?;
+        self.view.turn(1)?;
+        let again = self.whole_page()?;
+        let by = scrolled(&back, &last, Some(area), None).map_or(0, |(_, by)| by);
+        let follows = |part: &Area| {
+            let is_still = !moved(&last, &again, *part);
+            is_still && by > 0 && moves_by(&back, &last, *part, by) == Some(true)
+        };
+        if parts.iter().any(follows) { Err(LOST.into()) } else { Ok(End::Scrolled) }
+    }
+
     /// Tells the end of the text from a window that stopped answering: at the end, it
     /// still scrolls back.
     fn is_at_end(&mut self, now: &Picture, area: Area) -> Result<bool, String> {
@@ -478,7 +645,7 @@ const AT_TOP: usize = 3;
 /// Scrolls up until nothing moves any more. `false` if the window doesn't scroll at all.
 pub fn to_beginning(view: &mut impl View) -> Result<bool, String> {
     let mut now = view.look()?;
-    let mut reader = Reader { view, answer: Duration::from_millis(100) };
+    let mut reader = Reader::new(view, 100);
     let whole = now.whole();
     // Something that keeps turning by itself is small.
     let small = (now.pixels.len() / 200).min(2_000);
@@ -512,21 +679,71 @@ pub fn to_beginning(view: &mut impl View) -> Result<bool, String> {
     Ok(true)
 }
 
+/// What to say when the window ended the reading, and what was seen before that couldn't
+/// be typed either. Looking for the place helps only if it was lost, not after a stop.
+pub fn ended(window: String, typing: Option<String>) -> String {
+    match typing {
+        Some(typing) if window.contains(LOST) || !typing.contains(NO_PLACE) => {
+            format!("{window} {typing}")
+        }
+        _ => window,
+    }
+}
+
+/// Reads with `go`, and when that lost its place, goes back a little and reads on. `go` is
+/// told whether to look for the place where it was, and `length` how much was read so far.
+pub fn read_on<V: View>(
+    view: &mut V,
+    mut go: impl FnMut(&mut V, bool) -> Result<End, String>,
+    mut length: impl FnMut() -> Result<usize, String>,
+) -> Result<End, String> {
+    let mut before = length()?;
+    let mut end = go(view, false);
+    let mut in_vain = 0;
+    for _ in 0..MOST_SEARCHES {
+        let Err(why) = &end else { break };
+        let now = length()?;
+        if !why.contains(LOST) || now == 0 {
+            break;
+        }
+        in_vain = if now > before { 0 } else { in_vain + 1 };
+        before = now;
+        if in_vain == SEARCHES {
+            break;
+        }
+        let from = view.look()?;
+        view.turn(-(BACK << in_vain))?;
+        Reader::new(view, 100).after(&from, from.whole(), PATIENCE)?;
+        end = match go(view, true) {
+            // It is still lost. Any other trouble ends it.
+            Err(other) if other.contains(NO_PLACE) => Err(why.clone()),
+            other => other,
+        };
+    }
+    end
+}
+
 /// Scrolls from what is in view to the end, and hands over every row once.
 pub fn read(
     view: &mut impl View,
     mut take: impl FnMut(Strip) -> Result<(), String>,
 ) -> Result<End, String> {
     let mut now = view.look()?;
-    let mut reader = Reader { view, answer: Duration::from_millis(50) };
+    let mut reader = Reader::new(view, 50);
     let whole = now.whole();
+    let beginning = now.clone();
     // The first turn is one step, to learn where the text is and how far a step goes.
     reader.view.turn(1)?;
+    // What that shows is right only if the whole page is drawn.
+    reader.pause = PARTS;
     let Some(mut next) = reader.after(&now, whole, PATIENCE)? else {
         take(Strip { picture: now, left: 0, down: 0 })?;
         return Ok(End::Still);
     };
     let unclear = "I can't tell where the text in that window is.";
+    if !reader.is_slow {
+        reader.pause = Duration::ZERO;
+    }
     let (mut area, mut by) = scrolled(&now, &next, None, None).ok_or(unclear)?;
     if by == 0 {
         return Err(unclear.into());
@@ -578,7 +795,7 @@ pub fn read(
                     if area.bottom > first.max(area.top) {
                         take(strip(&now, area, first, area.bottom, down))?;
                     }
-                    return Ok(End::Scrolled);
+                    return reader.at_end(&beginning, area);
                 }
                 late += 1;
                 if late > LATE {
@@ -591,7 +808,7 @@ pub fn read(
             let mut found = if guessed {
                 Some((area, expected.min(most)))
             } else {
-                scrolled(&now, &next, Some(area), Some(expected))
+                reader.joined(&now, &mut next, area, expected, turned == 1)?
             };
             while found.is_none() && turned > 1 {
                 if end_of_ink(&next, area) == 0 {
@@ -606,9 +823,10 @@ pub fn read(
                 if let Some(nearer) = reader.after(&next, area, PATIENCE)? {
                     next = nearer;
                 }
-                found = scrolled(&now, &next, Some(area), Some(turned as usize * step));
+                let expected = turned as usize * step;
+                found = reader.joined(&now, &mut next, area, expected, turned == 1)?;
             }
-            let (wider, by) = found.ok_or("I lost my place in that window.")?;
+            let (wider, by) = found.ok_or(LOST)?;
             if by > 0 {
                 if guessed {
                     (guesses, leaps) = (guesses + 1, leaps + 1);
@@ -624,7 +842,7 @@ pub fn read(
                     shown.clear();
                 }
                 if guesses > GUESSES || leaps > LEAPS {
-                    return Err("I lost my place in that window.".into());
+                    return Err(LOST.into());
                 }
                 area = wider;
                 // Only a whole turn that didn't meet the end tells how far a step goes.
@@ -635,14 +853,14 @@ pub fn read(
                 }
                 break (next, by);
             }
-            // Something else changed, such as a clock. Keep the newer picture.
-            now = next;
+            // Something else changed, such as a clock. The newer picture isn't kept, because it
+            // may also be a new page of which only a few short lines are drawn yet.
             if turned != steps {
                 // Going part of the way back went all of it, because the end of the text had
                 // cut the turn short. So go on in the smallest steps.
                 again += 1;
                 if again > AGAIN {
-                    return Err("I lost my place in that window.".into());
+                    return Err(LOST.into());
                 }
                 turned = 1;
                 reader.view.turn(turned)?;
@@ -661,7 +879,7 @@ pub fn read(
                 if area.bottom > first.max(area.top) {
                     take(strip(&now, area, first, area.bottom, down))?;
                 }
-                return Ok(End::Scrolled);
+                return reader.at_end(&beginning, area);
             }
         };
     }
@@ -795,6 +1013,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::follow::{Follower, Goal};
 
     const PITCH: usize = 16;
 
@@ -831,6 +1050,15 @@ mod tests {
         spinner: Option<usize>,
         /// Something that comes and goes, by its width, in so many places.
         blinking: Option<(usize, usize)>,
+        /// Whether a moving picture is below the text.
+        film: bool,
+        /// Rows with an image that shows only this long after they came into view.
+        image: Option<(std::ops::Range<usize>, Duration)>,
+        image_since: Option<Duration>,
+        /// Rows from this one in view are drawn so much later than the others.
+        torn: Option<(usize, Duration)>,
+        was: Option<(usize, Duration)>,
+        before_that: usize,
     }
 
     impl Fake {
@@ -850,6 +1078,12 @@ mod tests {
                 step_by_step: false,
                 spinner: None,
                 blinking: None,
+                film: false,
+                image: None,
+                image_since: None,
+                torn: None,
+                was: None,
+                before_that: 0,
             }
         }
         fn of(lines: &[Vec<bool>]) -> Self {
@@ -878,9 +1112,44 @@ mod tests {
             let mut pixels = vec![250; width * 24];
             pixels[width * 6..width * 9].fill(20);
             pixels.extend(&self.page.pixels[self.at * width..][..self.seen * width]);
+            if self.was.is_none_or(|(at, _)| at != self.at) {
+                // Two halves of one turn are one change.
+                if self.was.is_none_or(|(_, since)| self.time - since > Duration::from_millis(35)) {
+                    self.before_that = self.was.map_or(self.at, |(at, _)| at);
+                }
+                self.was = Some((self.at, self.time));
+            }
+            if let (Some((from, late)), Some((_, since))) = (self.torn, self.was)
+                && self.time - since < late
+            {
+                let old = &self.page.pixels[(self.before_that + from) * width..];
+                pixels[(24 + from) * width..].copy_from_slice(&old[..(self.seen - from) * width]);
+            }
+            if let Some((rows, late)) = self.image.clone() {
+                if rows.start < self.at + self.seen && rows.end > self.at {
+                    self.image_since.get_or_insert(self.time);
+                }
+                let shows = self.image_since.is_some_and(|since| self.time - since >= late);
+                for y in rows.start.max(self.at)..rows.end.min(self.at + self.seen) {
+                    for x in 8..200 {
+                        let ink = shows && (x * 31 + y * 17 + x * y / 7) % 5 < 3;
+                        pixels[(24 + y - self.at) * width + x] = if ink { 20 } else { 250 };
+                    }
+                }
+            }
             let mut clock = vec![250; width * 40];
             clock[width * 36 + self.time.as_secs() as usize % 50..][..20].fill(20);
             pixels.extend(clock);
+            if self.film {
+                let frame = self.time.as_millis() as usize / 40;
+                pixels.extend((0..width * 60).map(|i| {
+                    if (i / 5 * frame + i / width / 5 * (frame / 3 + 7)).is_multiple_of(7) {
+                        20
+                    } else {
+                        250
+                    }
+                }));
+            }
             if let Some(top) = self.spinner {
                 let turn = self.time.as_millis() as usize / 8;
                 for i in 0..400 {
@@ -893,7 +1162,7 @@ mod tests {
                 let left = 8 + turn / 2 % places * 40;
                 (0..16).for_each(|y| pixels[(174 + y) * width + left..][..wide].fill(20));
             }
-            Ok(Picture { width, height: 64 + self.seen, pixels })
+            Ok(Picture { width, height: pixels.len() / width, pixels })
         }
         fn turn(&mut self, steps: i32) -> Result<(), String> {
             let steps = if self.lazy && !self.step_by_step { steps.signum() } else { steps };
@@ -1014,6 +1283,186 @@ mod tests {
         fake.spinner = Some(120);
         fake.frozen_after = 2;
         assert_eq!(read_all(&mut fake).0, Err("That window stopped answering.".into()));
+    }
+
+    /// Reads the letters of a strip as recognition would. A line that is cut in two gives
+    /// other letters.
+    fn letters(strip: &Picture) -> String {
+        let is_ink = |y: usize, x: usize| strip.row(y).get(x).is_some_and(|pixel| *pixel < 100);
+        let has_ink = |y: &usize| (0..strip.width).any(|x| is_ink(*y, x));
+        let mut lines: Vec<(usize, usize)> = Vec::new();
+        for y in (0..strip.height).filter(has_ink) {
+            match lines.last_mut() {
+                Some((_, last)) if y - *last < 5 => *last = y,
+                _ => lines.push((y, y)),
+            }
+        }
+        let line = |&(from, to): &(usize, usize)| {
+            let dark =
+                |cell: usize| (from..=to).any(|y| (cell * 8..cell * 8 + 8).any(|x| is_ink(y, x)));
+            let letter = |four: usize| {
+                let bits = (0..4).map(|i| usize::from(dark(four * 4 + i)) << i).sum::<usize>();
+                char::from(b"abcdefghkmnpstuv"[bits])
+            };
+            (0..12).map(letter).collect::<String>() + "\r\n"
+        };
+        lines.iter().map(line).collect()
+    }
+
+    /// Reads the fake window as typing does, and returns what was typed.
+    fn typed(fake: &mut Fake) -> (Result<End, String>, String) {
+        let typed = std::cell::RefCell::new(String::new());
+        let go = |view: &mut Fake, again: bool| {
+            let known = typed.borrow().clone();
+            let mut follower = again.then(|| Follower::new(&known, Goal::GoOn, 400));
+            let add = |follower: &Follower, rest: String| {
+                if rest.is_empty() || follower.reached_end() {
+                    typed.borrow_mut().push_str(&rest);
+                    return Ok(());
+                }
+                Err(NO_PLACE.to_string())
+            };
+            let end = read(view, |strip| {
+                let text = letters(&strip.picture);
+                let Some(follower) = &mut follower else {
+                    typed.borrow_mut().push_str(&text);
+                    return Ok(());
+                };
+                let rest = follower.add(&text).map_err(|_| NO_PLACE)?;
+                add(follower, rest)
+            });
+            if let Some(follower) = &mut follower {
+                let rest = follower.finish().map_err(|_| NO_PLACE)?;
+                add(follower, rest)?;
+                if !follower.reached_end() {
+                    return Err(NO_PLACE.into());
+                }
+            }
+            end
+        };
+        let end = read_on(fake, go, || Ok(typed.borrow().len()));
+        (end, typed.into_inner())
+    }
+
+    #[test]
+    fn a_page_that_is_drawn_in_parts_is_read_whole() {
+        for (late, places) in [(50, [40, 140, 240]), (200, [40, 100, 200])] {
+            for from in places {
+                let mut fake = Fake::of(&text(9, 120));
+                fake.torn = Some((from, Duration::from_millis(late)));
+                let (end, typed) = typed(&mut fake);
+                assert_eq!(end, Ok(End::Scrolled), "{late} {from}");
+                assert!(typed == letters(&fake.page), "{late} {from}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_that_is_very_late_with_a_part_is_read_whole() {
+        let mut lost = Vec::new();
+        for late in [500, 1100, 1800] {
+            for from in [36, 52, 100, 200, 244] {
+                for lines in [22, 30, 60] {
+                    let mut fake = Fake::of(&text(9, lines));
+                    fake.torn = Some((from, Duration::from_millis(late)));
+                    let (end, typed) = typed(&mut fake);
+                    let whole = letters(&fake.page);
+                    let count = typed.lines().count();
+                    if end.is_err() {
+                        lost.push((late, from, lines));
+                    } else {
+                        assert!(typed == whole, "{late} {from} {lines}: {count}");
+                    }
+                }
+            }
+        }
+        assert!(lost.is_empty(), "{lost:?}");
+    }
+
+    #[test]
+    fn a_moving_picture_below_is_no_part_of_the_text() {
+        let mut fake = Fake::of(&text(9, 60));
+        fake.film = true;
+        let (end, all) = read_all(&mut fake);
+        assert_eq!(end, Ok(End::Scrolled));
+        assert!(all == fake.page);
+    }
+
+    #[test]
+    fn the_place_is_found_again_after_an_image_that_came_late() {
+        let mut searched = 0;
+        for late in [100, 200, 800] {
+            for rows in [320..560, 320..700, 1000..1300] {
+                let mut fake = Fake::of(&text(9, 120));
+                let whole = letters(&fake.page);
+                let whole: Vec<_> = whole.lines().collect();
+                fake.image = Some((rows.clone(), Duration::from_millis(late)));
+                searched += usize::from(read_all(&mut fake).0.is_err());
+                (fake.at, fake.image_since) = (0, None);
+                let (end, typed) = typed(&mut fake);
+                // Next to an image that fills the window, the typed lines were read without
+                // what the image covers now, so the place can't be certain.
+                let filled = rows.len() > fake.seen && end == Err(LOST.into());
+                assert!(filled || end == Ok(End::Scrolled), "{late} {rows:?}: {end:?}");
+                // Text behind the image is lost, but every other line is there once.
+                let once = |line: &&str| whole.iter().filter(|one| *one == line).count() == 1;
+                let clear: Vec<_> = whole.iter().copied().filter(once).collect();
+                let read: Vec<_> = typed.lines().filter(|line| clear.contains(line)).collect();
+                assert!(read.is_sorted_by_key(|line| clear.iter().position(|one| one == line)));
+                let count = read.len();
+                let hidden = rows.len().div_ceil(PITCH) + 1;
+                assert!(
+                    (filled || count + hidden >= clear.len()) && count <= clear.len(),
+                    "{late} {rows:?}: {count}"
+                );
+                assert!(typed.lines().count() <= whole.len() + hidden, "{late} {rows:?}");
+            }
+        }
+        assert!(searched >= 3, "{searched}");
+    }
+
+    #[test]
+    fn looking_for_the_place_ends() {
+        let mut fake = Fake::of(&text(9, 120));
+        let mut length = 0;
+        let mut go = |more: usize, others: &str| {
+            let (mut runs, mut again) = (0, 0);
+            let end = read_on(
+                &mut fake,
+                |_, is_again| {
+                    (runs, again) = (runs + 1, again + usize::from(is_again));
+                    let why = if is_again { others } else { LOST };
+                    Err(why.into())
+                },
+                || {
+                    length += more;
+                    Ok(length)
+                },
+            );
+            (end, runs, again)
+        };
+        // Nothing was read, so there is no place to look for.
+        assert_eq!(go(0, LOST), (Err(LOST.into()), 1, 0));
+        // It never gets anywhere, or always loses its place again.
+        assert_eq!(go(1, LOST), (Err(LOST.into()), MOST_SEARCHES + 1, MOST_SEARCHES));
+        assert_eq!(go(0, LOST), (Err(LOST.into()), SEARCHES, SEARCHES - 1));
+        assert_eq!(go(0, NO_PLACE), (Err(LOST.into()), SEARCHES, SEARCHES - 1));
+        // A stop isn't followed by another try, also if the place wasn't found before it.
+        let covered = ended("Something covers it.".into(), Some(NO_PLACE.into()));
+        assert_eq!(go(0, &covered), (Err("Something covers it.".into()), 2, 1));
+        let lost = ended(LOST.into(), Some(NO_PLACE.into()));
+        assert_eq!(go(0, &lost).1, SEARCHES);
+        assert_eq!(go(0, "You stopped this."), (Err("You stopped this.".into()), 2, 1));
+    }
+
+    #[test]
+    fn many_lines_that_stay_alike_take_little_longer() {
+        // Every third line is a rule, so some always seem to stay where they were.
+        let mut lines = text(9, 300);
+        lines.iter_mut().step_by(3).for_each(|line| *line = vec![true; 40]);
+        let mut fake = Fake::of(&lines);
+        assert_eq!(read_all(&mut fake).0, Ok(End::Scrolled));
+        assert!(fake.time < Duration::from_secs(20), "{:?}", fake.time);
     }
 
     #[test]
@@ -1160,9 +1609,10 @@ mod tests {
                 strips < 40 && fake.time < Duration::from_secs(60),
                 "{wide} {places}: {strips}"
             );
-            // The text above was read, and it says that it couldn't tell where that ends.
+            // The text above was read. It is at the end, or says that it couldn't tell.
             assert!(bottom >= 24 + LINES * PITCH, "{wide} {places}: {bottom}");
-            assert_eq!(end, Err("I lost my place in that window.".into()), "{wide} {places}");
+            let at_end = end == Ok(End::Scrolled) && fake.at == fake.page.height - fake.seen;
+            assert!(at_end || end == Err(LOST.into()), "{wide} {places}: {end:?}");
         }
     }
 

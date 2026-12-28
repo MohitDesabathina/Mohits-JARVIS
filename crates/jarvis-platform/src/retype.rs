@@ -300,6 +300,15 @@ impl<'a, P: Page> Typist<'a, P> {
         self.stop.load(Ordering::Relaxed)
     }
 
+    /// What was typed, if that is still all there is.
+    pub fn held(&self) -> Result<Vec<u16>, String> {
+        if plain(&self.target.read()?).eq(plain(&self.typed)) {
+            return Ok(self.typed.clone());
+        }
+        let (to, so_far) = (self.to.name(), self.so_far());
+        Err(format!("The {to} window changed, so I stopped after {so_far}."))
+    }
+
     pub fn so_far(&self) -> String {
         counted(finished_lines(&self.typed), "line")
     }
