@@ -4,4 +4,4 @@
 #
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
-cc 00bac1f06787819bcc9baa17ff3854832d50232d65787f24b4706010faf5e86c # shrinks to lines = [0, 0, 2, 3, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 5, 9, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 8, 0, 0, 0, 0, 0, 1, 9, 0, 3, 1, 0, 0, 5], cut = 58, from = 79, missed = 8
+cc 203e08f2bb8e6175ec85ccc6cad26960fcbdbaaa54d9f6a4e378dd80e16dd9fa # shrinks to cut = 6, from = 1

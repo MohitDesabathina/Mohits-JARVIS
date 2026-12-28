@@ -652,6 +652,8 @@ struct Desk<'a, P> {
     texts: Receiver<Read<String>>,
     /// How many texts are still to come.
     coming: usize,
+    /// How many strips there were. A window that doesn't scroll gives one.
+    taken: usize,
     text: Use<'a, P>,
     stop: &'a AtomicBool,
 }
@@ -673,7 +675,15 @@ impl<'a, P: Page> Desk<'a, P> {
         correct
             .spawn(move || correct_strips(&strips, &texts))
             .map_err(|error| error.to_string())?;
-        Ok(Self { readers, corrector: Some(corrector), texts: ready, coming: 0, text, stop })
+        Ok(Self {
+            readers,
+            corrector: Some(corrector),
+            texts: ready,
+            coming: 0,
+            taken: 0,
+            text,
+            stop,
+        })
     }
 
     fn take(&mut self, strip: Strip) -> Result<(), String> {
@@ -689,6 +699,7 @@ impl<'a, P: Page> Desk<'a, P> {
             return Err(why.unwrap_or("Windows' text recognition didn't start.".into()));
         }
         self.coming += 1;
+        self.taken += 1;
         Ok(())
     }
 
@@ -755,8 +766,7 @@ pub fn type_what_shows<P: Page>(
     let goes_on = !there.is_empty();
     let before = target.length()?;
     let known = String::from_utf16_lossy(&there);
-    let join = Follower::new(&known, Goal::GoOn, 0).known_lines();
-    if join == 0 {
+    if Follower::new(&known, Goal::GoOn, 0).is_empty() {
         retype::check_empty(target, to)?;
     }
     // It also serves for the check, so the mouse is taken only once.
@@ -783,7 +793,7 @@ pub fn type_what_shows<P: Page>(
             break (desk, end);
         }
         from_start = true;
-        view.go_to_beginning(false)?;
+        view.go_to_beginning(desk.taken > 1)?;
     };
     let (source, target_name) = (from.name(), to.name());
     let end = end.map_err(|why| {
@@ -812,8 +822,7 @@ pub fn type_what_shows<P: Page>(
     };
     let typed = target.read();
     let went_on = goes_on && target.length()? > before;
-    let join = went_on.then_some(join);
-    let found = typed.and_then(|text| check(&mut view, &text, join, end == End::Scrolled, stop));
+    let found = typed.and_then(|text| check(&mut view, &text, end == End::Scrolled, stop));
     retype::checked(&done, went_on, from, found)
 }
 
@@ -826,22 +835,17 @@ pub fn check_what_shows(
     stop: &AtomicBool,
 ) -> Result<String, String> {
     let mut view = Watched::new(window, is_browser, stop)?;
-    check(&mut view, typed, None, false, stop).map(|found| retype::compared(&found, from))
+    check(&mut view, typed, false, stop).map(|found| retype::compared(&found, from))
 }
 
-/// `join` is after how many lines typing went on, and `scrolls` whether the window did so
-/// before.
+/// `scrolls` is whether the window did so before.
 fn check(
     view: &mut Watched<'_>,
     typed: &[u16],
-    join: Option<usize>,
     scrolls: bool,
     stop: &AtomicBool,
 ) -> Result<Differences, String> {
-    let mut follower = Follower::new(&String::from_utf16_lossy(typed), Goal::Check, ABOVE);
-    if let Some(lines) = join {
-        follower.watch_join(lines);
-    }
+    let follower = Follower::new(&String::from_utf16_lossy(typed), Goal::Check, ABOVE);
     if follower.is_empty() {
         return Err("There are only empty lines to check.".into());
     }

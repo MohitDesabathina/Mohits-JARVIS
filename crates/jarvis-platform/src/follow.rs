@@ -16,8 +16,9 @@ const START: usize = 60;
 const MOST_DIFFERENT: usize = 10_000;
 /// How many places to name.
 const NAMED: usize = 5;
-/// How many lines before and after the place where typing went on must be right.
-const NEAR: usize = 3;
+/// How many lines must be seen again before typing goes on after them, unless there are
+/// fewer. The end of the text may be a heading or a signature that comes elsewhere too.
+const ENOUGH: usize = 8;
 /// How many places are looked at closely.
 const MOST_PLACES: usize = 200;
 /// How many of the last lines tell whether the end of the known text was really reached.
@@ -70,11 +71,6 @@ pub struct Differences {
     pub extra_at: Vec<usize>,
     /// Lines that came before the known text begins.
     pub above: usize,
-    /// How the lines went around the place where typing went on after a stop.
-    before_join: Vec<Went>,
-    after_join: Vec<Went>,
-    /// Whether the known text could also have begun further up.
-    begins_above: bool,
 }
 
 fn note(places: &mut Vec<usize>, place: usize) {
@@ -95,10 +91,11 @@ impl Differences {
         self.changed + self.missing + self.extra == 0
     }
 
-    /// Whether what was typed after a stop follows right after what was there before.
-    pub fn joined(&self) -> bool {
-        let good = |went: &[Went]| went.contains(&Went::Same) && !went.contains(&Went::Gap);
-        good(&self.before_join) && good(&self.after_join) && !self.begins_above
+    /// Whether both texts begin at the same line and have as many lines. After typing at a
+    /// wrong place they can't, because that leaves a hole or types lines twice.
+    pub fn same_lines(&self) -> bool {
+        let off = self.missing + self.extra + self.above;
+        off == 0 && self.same > 0 && self.changed < MOST_DIFFERENT
     }
 
     /// In plain words, for the window that holds the known text and the other one.
@@ -150,8 +147,6 @@ pub struct Follower {
     last: VecDeque<Went>,
     /// Whether the very last known line was seen, even if with a mistake.
     end_seen: bool,
-    /// How many known lines there were before typing went on.
-    join: Option<usize>,
     /// How many lines may come before the known text begins.
     most_above: usize,
     pub differences: Differences,
@@ -192,7 +187,6 @@ impl Follower {
             at: exact.then_some(0),
             last: VecDeque::new(),
             end_seen: false,
-            join: None,
             most_above,
             differences: Differences::default(),
         };
@@ -207,26 +201,6 @@ impl Follower {
             follower.known_end = 0;
         }
         follower
-    }
-
-    /// How many lines the known text has, without empty ones unless they matter.
-    pub fn known_lines(&self) -> usize {
-        self.known.len()
-    }
-
-    /// To find out in `Differences::joined` whether typing went on at the right place
-    /// after this many lines.
-    pub fn watch_join(&mut self, lines: usize) {
-        self.join = Some(lines);
-    }
-
-    /// Whether the first known lines are among the next `count` ones that came.
-    fn begins_in(&self, count: usize) -> bool {
-        let first = self.join.unwrap_or(0).clamp(1, 3);
-        (0..count).any(|skip| {
-            let came = self.lines.iter().skip(skip);
-            came.zip(&self.known).take(first).filter(|(a, b)| a.key == b.key).count() == first
-        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -277,7 +251,6 @@ impl Follower {
                 return Ok(String::new());
             }
             if let Some((skip, at)) = self.place()? {
-                self.differences.begins_above |= self.begins_in(skip);
                 self.lines.drain(..skip);
                 self.differences.above += skip;
                 if at > 0 {
@@ -291,7 +264,6 @@ impl Follower {
                 if self.lines.len() <= START / 2 || self.differences.above > self.most_above {
                     return Err("I can't find the text of one window in the other.".into());
                 }
-                self.differences.begins_above |= self.begins_in(START / 2);
                 self.lines.drain(..START / 2);
             }
         }
@@ -335,7 +307,6 @@ impl Follower {
             self.lines.pop_front();
             self.differences.same += 1;
             self.remember(Went::Same, 1);
-            self.note_join(at, Went::Same);
             return 1;
         }
         let (came, known) = self.next_same(at).unwrap_or((1, 1));
@@ -349,31 +320,17 @@ impl Follower {
         }
         self.differences.changed += changed;
         self.remember(Went::Changed, changed);
-        (at..at + changed).for_each(|line| self.note_join(line, Went::Changed));
         if came > known {
             let after = if at + changed == 0 { 0 } else { self.numbers[at + changed - 1] };
             note(&mut self.differences.missing_after, after);
             self.differences.missing += came - known;
             self.remember(Went::Gap, 1);
-            self.note_join(at + changed, Went::Gap);
         } else if known > came {
             note(&mut self.differences.extra_at, self.numbers[at + changed]);
             self.differences.extra += known - came;
             self.remember(Went::Gap, 1);
-            (at + changed..at + known).for_each(|line| self.note_join(line, Went::Gap));
         }
         known
-    }
-
-    fn note_join(&mut self, line: usize, went: Went) {
-        let Some(join) = self.join else { return };
-        // Where lines are alike, a hole may seem to be a little before or after its place.
-        let near = if went == Went::Gap { AHEAD } else { NEAR };
-        if (join.saturating_sub(near)..join).contains(&line) {
-            self.differences.before_join.push(went);
-        } else if (join..join + near).contains(&line) {
-            self.differences.after_join.push(went);
-        }
     }
 
     fn remember(&mut self, went: Went, count: usize) {
@@ -483,7 +440,11 @@ impl Follower {
         };
         let unsure = match self.goal {
             Goal::GoOn | Goal::GoOnFromStart => {
-                same < 3 && shift != 0 || places[1..].iter().any(|one| !is_part(one))
+                // What is read from its very beginning can't begin further on.
+                let is_late = self.goal == Goal::GoOnFromStart && shift > 0;
+                is_late
+                    || shift != 0 && same < ENOUGH.min(self.known.len())
+                    || places[1..].iter().any(|one| !is_part(one))
             }
             _ => places[1..].iter().any(|one| one.1 * 5 >= same * 4 && !is_part(one)),
         };
@@ -497,17 +458,30 @@ impl Follower {
 /// Whether two lines differ by no more than recognition may get wrong. A line that goes on
 /// after the known one isn't that: its rest would be lost.
 fn is_misread(known: &str, came: &str) -> bool {
-    let same_numbers = numbers(known) == numbers(came);
+    let is_other = names_other(known, came);
     let (known, came): (Vec<_>, Vec<_>) = (known.chars().collect(), came.chars().collect());
     let most = (known.len() / 10).max(1);
     if known.len() < 4 || known.len() > 2_000 || known.len().abs_diff(came.len()) > most {
         return false;
     }
     // "Item 31" isn't "item 30" misread, though "w0rds" is "words" misread.
-    if came.starts_with(&known) || !same_numbers {
+    if came.starts_with(&known) || is_other {
         return false;
     }
     distance(&known, &came) <= most
+}
+
+/// Whether two lines have different numbers or single letters, as "IMG_2015.jpg" and
+/// "IMG_2016.jpg" or "Option J" and "Option K" do. Those are names of different things.
+fn names_other(known: &str, came: &str) -> bool {
+    let digits = |word: &str| word.chars().filter(char::is_ascii_digit).collect::<String>();
+    let differ = |(known, came): (&str, &str)| {
+        let (one, other) = (digits(known), digits(came));
+        let short = known.chars().count() == 1 || came.chars().count() == 1;
+        known != came && (short || !one.is_empty() && !other.is_empty() && one != other)
+    };
+    numbers(known) != numbers(came)
+        || known.split_whitespace().zip(came.split_whitespace()).any(differ)
 }
 
 /// The words of a line that are mostly digits.
@@ -610,13 +584,15 @@ mod tests {
         let text = numbered(1, 400).join("\r\n");
         let known = numbered(1, 200).join("\r\n");
         // From the beginning, from the last view, and from a little before the end.
-        for from in [1, 100, 170, 196] {
+        for from in [1, 100, 170, 193] {
             let view = numbered(from, 400).join("\r\n");
             let mut follower = Follower::new(&known, Goal::GoOn, 0);
             let rest = follow(&mut follower, &view, 23).expect("found");
             assert_eq!(known.clone() + &rest, text, "{from}");
             assert!(follower.reached_end());
         }
+        // So few lines could be a heading that comes elsewhere too.
+        assert_eq!(typed_after(&numbered(1, 200), &numbered(195, 400)), None);
     }
 
     #[test]
@@ -654,7 +630,11 @@ mod tests {
 
     /// What would be typed, or `None` if it is refused.
     fn typed_after(known: &[String], view: &[String]) -> Option<String> {
-        let mut follower = Follower::new(&known.join("\r\n"), Goal::GoOn, 300);
+        typed_after_for(Goal::GoOn, known, view)
+    }
+
+    fn typed_after_for(goal: Goal, known: &[String], view: &[String]) -> Option<String> {
+        let mut follower = Follower::new(&known.join("\r\n"), goal, 300);
         let rest = follow(&mut follower, &view.join("\r\n"), 29).ok()?;
         follower.reached_end().then_some(rest)
     }
@@ -693,20 +673,21 @@ mod tests {
 
     #[test]
     fn a_numbered_line_that_was_missed_is_not_the_next_one() {
-        for name in ["item N", "Order 00N shipped"] {
+        for name in ["item N", "Order 00N shipped", "IMG_20N.jpg"] {
             let text: Vec<_> = (1..=80).map(|n| name.replace('N', &n.to_string())).collect();
             let mut view = text.clone();
             view.remove(29);
             assert_eq!(typed_after(&text[..30], &view), None, "{name}");
         }
+        assert!(!is_misread("Option J", "Option K"));
+        assert!(is_misread("Option words", "Option w0rds"));
     }
 
-    /// Whether the check finds that typing went on at the right place.
-    fn joined(source: &[String], typed: &str, before: usize) -> bool {
+    /// Whether the check says that both have the same lines.
+    fn same_lines(source: &[String], typed: &str) -> bool {
         let mut follower = Follower::new(typed, Goal::Check, usize::MAX);
-        follower.watch_join(before);
         let read = follow(&mut follower, &source.join("\r\n"), 29);
-        read.is_ok() && follower.differences.joined()
+        read.is_ok() && follower.differences.same_lines()
     }
 
     #[test]
@@ -715,22 +696,41 @@ mod tests {
         let header = ["Name of person", "Date of birth", "Address line"].map(String::from);
         let form = [&header[..], &numbered(1, 70), &header, &numbered(71, 370)].concat();
         let hole = [&header[..], &form[76..]].concat().join("\r\n");
-        assert!(!joined(&form, &hole, 3));
-        assert!(joined(&form, &form.join("\r\n"), 3));
+        assert!(!same_lines(&form, &hole));
+        assert!(same_lines(&form, &form.join("\r\n")));
+        // The check reads one letter of each header wrong.
+        let misread: Vec<_> = form.iter().map(|line| line.replace("birth", "blrth")).collect();
+        assert!(!same_lines(&misread, &hole));
+        assert!(same_lines(&misread, &form.join("\r\n")));
         // A long section comes again.
         let section = numbered(1, 100);
         let text = [&section[..], &numbered(201, 300), &section, &numbered(1001, 13_000)].concat();
         let hole = [&text[..100], &text[300..]].concat().join("\r\n");
-        assert!(!joined(&text, &hole, 100));
-        // A run that began in the middle is right.
-        let text = numbered(1, 400);
-        assert!(joined(&text, &text[150..].join("\r\n"), 100));
-        // One wrong letter at the join is no hole.
-        let mut typed = text.clone();
-        typed[200].push('x');
-        assert!(joined(&text, &typed.join("\r\n"), 200));
-        typed.remove(200);
-        assert!(!joined(&text, &typed.join("\r\n"), 200));
+        assert!(!same_lines(&text, &hole));
+        // Every second line is the same.
+        for (first, second) in [(40, 40), (40, 300), (100, 100)] {
+            let records = |from: usize, to: usize| -> Vec<_> {
+                (from..to).flat_map(|n| [format!("Customer {n}"), "Country India".into()]).collect()
+            };
+            let rest = records(first, first + second);
+            let text = [&header[..], &records(0, first), &header, &rest].concat();
+            let hole = [&header[..], &rest].concat().join("\r\n");
+            assert!(!same_lines(&text, &hole), "{first} {second}");
+        }
+    }
+
+    #[test]
+    fn the_beginning_is_not_taken_for_the_end_of_the_typed_text() {
+        let header = ["Name of person", "Date of birth", "Address line"].map(String::from);
+        let text = [&header[..], &numbered(1, 100), &header, &numbered(101, 400)].concat();
+        let known = &text[73..106]; // Typing began in the middle, and ended after a header.
+        for goal in [Goal::GoOn, Goal::GoOnFromStart] {
+            let mut follower = Follower::new(&known.join("\r\n"), goal, 0);
+            let went = follow(&mut follower, &text.join("\r\n"), 29);
+            assert!(went.is_err() || !follower.reached_end());
+        }
+        let twice = [known, &text[3..]].concat().join("\r\n");
+        assert!(!same_lines(&text, &twice));
     }
 
     #[test]
@@ -819,27 +819,31 @@ mod tests {
         #[test]
         fn going_on_never_leaves_a_hole_unsaid(
             lines in proptest::collection::vec(0usize..12, 20..200), cut in 1usize..200,
-            from in 0usize..200, missed in 0usize..400
+            from in 0usize..200, missed in proptest::collection::vec(0usize..400, 0..3),
+            begin in 0usize..100, from_start in any::<bool>()
         ) {
             let text: Vec<_> = lines.iter().map(|n| format!("line {}", n * n)).collect();
             let cut = cut.min(text.len());
-            let mut view = text[from.min(text.len() - 1)..].to_vec();
-            if missed < view.len() && view.len() > 1 {
-                view.remove(missed); // Recognition missed a line.
+            let begin = if begin < cut { begin } else { 0 };
+            let from = if from_start { 0 } else { from.min(text.len() - 1) };
+            let mut view = text[from..].to_vec();
+            for line in missed {
+                if line < view.len() && view.len() > 1 {
+                    view.remove(line); // Recognition missed a line.
+                }
             }
-            let rest = typed_after(&text[..cut], &view).filter(|rest| !rest.is_empty());
-            if let Some(rest) = rest {
-                let typed = text[..cut].join("\r\n") + &rest;
-                let good = typed == text.join("\r\n");
-                let missing = text.len() - split(&typed).count().min(text.len());
-                // One missed line further on is found by the check, but isn't the join.
-                prop_assert!(good || missing <= 1 || !joined(&text, &typed, cut), "{typed}");
+            let goal = if from_start { Goal::GoOnFromStart } else { Goal::GoOn };
+            let rest = typed_after_for(goal, &text[begin..cut], &view);
+            if let Some(rest) = rest.filter(|rest| !rest.is_empty()) {
+                let typed = text[begin..cut].join("\r\n") + &rest;
+                let count = split(&typed).count();
+                prop_assert!(count == text.len() || !same_lines(&text, &typed), "{typed}");
             }
         }
         #[test]
-        fn any_split_of_a_text_goes_on_whole(cut in 5usize..300, from in 0usize..250) {
+        fn any_split_of_a_text_goes_on_whole(cut in ENOUGH..300, from in 0usize..250) {
             let text = numbered(1, 300);
-            let from = from.min(cut - 5);
+            let from = from.min(cut - ENOUGH);
             let known = text[..cut].join("\r\n");
             let mut follower = Follower::new(&known, Goal::GoOn, 0);
             let rest = follow(&mut follower, &text[from..].join("\r\n"), 31).expect("found");

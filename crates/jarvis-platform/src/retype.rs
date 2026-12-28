@@ -127,7 +127,8 @@ pub fn stopped(why: &str, grew: bool) -> String {
 }
 
 /// The result of typing from a picture and then checking it. `done` says what was typed.
-/// Going on at a wrong place would leave a hole, so then it must be known to be right.
+/// Going on at a wrong place would leave a hole or type lines twice, so then every line must
+/// be there once.
 pub fn checked(
     done: &str,
     went_on: bool,
@@ -136,9 +137,9 @@ pub fn checked(
 ) -> Result<String, String> {
     let source = from.name();
     match found {
-        Ok(found) if went_on && !found.joined() => Err(format!(
+        Ok(found) if went_on && !found.same_lines() => Err(format!(
             "{done} But I'm not sure that I went on at the right place, so some lines may be \
-             missing. {} To be safe, empty that window and ask again.",
+             missing or there twice. {} To be safe, empty that window and ask again.",
             compared(&found, from)
         )),
         Ok(found) => Ok(format!(
@@ -457,14 +458,13 @@ mod tests {
     fn a_check_that_failed_does_not_say_to_go_on() {
         let found = || {
             let mut follower = Follower::new("one line\ntwo lines\nthree", Goal::Check, 0);
-            follower.watch_join(1);
             follower.add("one line\ntwo lines\nthree").expect("compared");
             follower.finish().expect("compared");
             follower.differences
         };
         let said = checked("Typed.", true, Side::Right, Ok(found())).expect("right");
         assert!(said.contains("the same words in all 3 lines"), "{said}");
-        // Nothing is known about the join, so it isn't called done.
+        // Nothing was seen again, so it isn't called done.
         let unsure = checked("Typed.", true, Side::Right, Ok(Differences::default()));
         assert!(unsure.is_err_and(|why| why.contains("not sure") && !why.contains("go on from")));
         assert!(checked("Typed.", false, Side::Right, Ok(Differences::default())).is_ok());
