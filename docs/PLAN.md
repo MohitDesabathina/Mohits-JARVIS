@@ -57,6 +57,11 @@ strong hardware, or an online service that gets the screen, which Mohit doesn't 
 - Text read from a picture can have wrong letters: on Windows, none to 0.8% in most tests,
   1.2% in a serif font with bold headings. It says so each time. Colours, bold and
   compressed pictures aren't corrected.
+- "I lost my place in that window" stopped Mohit's run at 1,048 lines (2026-12-28, 657deb8).
+  Which app it was isn't known. Late images and pages drawn in parts cause it in tests, and
+  JARVIS gets over those now. An image that fills the window can still end a run.
+- From a picture, the right end of a line that is longer than all before it can be missed if
+  it first shows on the last turn of the wheel: once in about 1,500 random test pages.
 - Going on after a stop, from a picture, can still mix two records of the same form where
   their values differ by one letter in a word ("Jun" and "Jul", "5 mg" and "5 kg"), or in a
   sign or code ("(A+)" and "(A-)", "SW1A 1AA" and "SW1A 1AB"). Those can't be told from

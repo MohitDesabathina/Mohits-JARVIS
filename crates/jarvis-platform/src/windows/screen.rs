@@ -753,7 +753,7 @@ fn read_all<P: Page>(view: &mut Watched<'_>, desk: &mut Desk<'_, P>) -> Result<E
             } else {
                 why
             };
-            Err(desk.finish().err().map_or(why.clone(), |other| format!("{why} {other}")))
+            Err(picture::ended(why, desk.finish().err()))
         }
     }
 }

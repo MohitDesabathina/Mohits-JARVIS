@@ -70,6 +70,12 @@ the same later. An exact text is compared whole. For a picture, the window is sc
 its beginning and read again with larger letters, and `follow.rs` compares the two
 readings line by line. A mistake made both times isn't found, and the answer says so.
 
+If a part of the page is still as it was, the window hasn't drawn all of it, so JARVIS
+waits for the rest, up to 2 seconds. If the next page can't be joined to the last one, as
+when an image loads late, it scrolls back, finds the last lines that it typed and goes on
+in the same run (`picture::read_on`). It gives up after 3 tries in a row that lead to
+nothing new. Such a run is checked as strictly as one that goes on after a stop.
+
 After a stop, asking again goes on. An exact text goes on only if the target holds
 exactly its beginning. For a picture, `follow.rs` finds the lines in view among those
 that were typed, follows them to the end and types what comes after. If the place isn't
