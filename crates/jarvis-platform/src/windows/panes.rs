@@ -5,12 +5,12 @@
 //! window is read from its picture.
 
 use std::sync::atomic::AtomicBool;
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
 use jarvis_core::retype::Side;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETSEL};
+use windows::Win32::UI::Controls::{EM_GETSEL, EM_REPLACESEL, EM_SETSEL};
 use windows::Win32::UI::WindowsAndMessaging::{
     ES_MULTILINE, ES_PASSWORD, ES_READONLY, EnumChildWindows, GA_ROOT, GWL_STYLE, GetAncestor,
     GetClassNameW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
@@ -22,13 +22,16 @@ use windows::core::BOOL;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 
 use super::{Done, document, screen, windows};
-use crate::retype::{self, Page, Place};
+use crate::retype::{self, Mark, Page, Place};
 
 /// For one message. Windows waits inside it while the app takes in a whole block.
 const PATIENCE: Duration = Duration::from_secs(60);
 
 /// One at a time, so two requests can't mix their text in one window.
 static BUSY: Mutex<()> = Mutex::new(());
+
+/// What was typed last and into which text area, to go on there.
+static LAST: Mutex<Option<(usize, Mark)>> = Mutex::new(None);
 
 /// Messages of Scintilla, the text area in Notepad++. They pass only numbers.
 const SCI_GETCODEPAGE: u32 = 2137;
@@ -65,6 +68,29 @@ impl Pane {
         Ok(result)
     }
 
+    fn select(&self, place: usize) -> Result<(), String> {
+        self.send(EM_SETSEL, place, place as isize).map(drop)
+    }
+
+    /// Where the selection begins and ends, as the text area counts.
+    fn selection(&self) -> Result<(usize, usize), String> {
+        let (mut from, mut to) = (0u32, 0u32);
+        // Windows carries the two numbers between the programs.
+        self.send(EM_GETSEL, &raw mut from as usize, &raw mut to as isize)?;
+        Ok((from as usize, to as usize))
+    }
+
+    /// Goes to the end and tells where that is.
+    fn end(&self) -> Result<usize, String> {
+        self.select(i32::MAX as usize)?; // Past the end means at the end.
+        self.selection().map(|(_, end)| end)
+    }
+
+    /// Which unit of `there` is at a place, if all of it has `all` places.
+    fn index(&self, there: &[u16], place: usize, all: usize) -> Option<usize> {
+        retype::index(there, place, all, self.scintilla)
+    }
+
     fn has_style(&self, style: i32) -> bool {
         // SAFETY: takes no pointers. A closed window has no style.
         unsafe { GetWindowLongW(self.handle, GWL_STYLE) & style != 0 }
@@ -89,7 +115,24 @@ impl Page for Pane {
         Ok(text)
     }
 
-    fn append(&self, text: &[u16]) -> Result<(), String> {
+    fn cursor(&self, there: &[u16]) -> Result<Option<(usize, usize)>, String> {
+        let ((_, cursor), all) = (self.selection()?, self.end()?);
+        // Some selected text stays, and typing begins after it.
+        self.select(cursor)?;
+        Ok(self.index(there, cursor, all).map(|at| (at, all - cursor)))
+    }
+
+    fn remember(&self, mark: Mark) {
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        *last = Some((self.handle.0 as usize, mark));
+    }
+
+    fn remembered(&self) -> Option<Mark> {
+        let last = *LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        last.filter(|(handle, _)| *handle == self.handle.0 as usize).map(|(_, mark)| mark)
+    }
+
+    fn insert(&self, text: &[u16], tail: usize) -> Result<(), String> {
         let text: Vec<u16> = if self.scintilla {
             // Scintilla takes this message's text as UTF-8. Windows carries whole units
             // up to a zero one, so the bytes travel in pairs.
@@ -99,8 +142,11 @@ impl Page for Pane {
         } else {
             text.iter().copied().chain([0]).collect()
         };
-        let end = i32::MAX as usize; // Past the end means at the end.
-        self.send(EM_SETSEL, end, end as isize)?;
+        let end = self.end()?;
+        if tail > 0 {
+            let place = end.checked_sub(tail).ok_or("The text there became shorter.")?;
+            self.select(place)?;
+        }
         self.send(EM_REPLACESEL, 1, text.as_ptr() as isize).map(drop)
     }
 }
@@ -278,18 +324,17 @@ pub fn retype(from: Side, stop: &AtomicBool) -> Done {
     if read_only {
         return Err(format!("The {} window doesn't allow typing.", to.name()));
     }
-    // An earlier run may have been stopped. Then this goes on after its text.
-    let there = target.read()?;
+    // An earlier run may have been stopped. Then this goes on after its text. Any other
+    // text stays, and typing begins at the cursor.
     let before = target.length()?;
     let exact = |done: Done| {
         done.map_err(|why| retype::stopped(&why, target.length().is_ok_and(|now| now > before)))
     };
     match text_of(&source)? {
-        Some(text) if there.is_empty() => exact(retype::enter(&text, &target, to, stop)),
-        Some(text) => exact(retype::go_on(&text, there, &target, to, stop)),
+        Some(text) => exact(retype::enter(&text, &target, to, stop)),
         None => {
             let is_browser = retype::is_browser(&source.program);
-            screen::type_what_shows(source.handle, &target, there, from, is_browser, stop)
+            screen::type_what_shows(source.handle, &target, from, is_browser, stop)
         }
     }
 }

@@ -20,7 +20,7 @@ use jarvis_core::retype::Side;
 use jarvis_platform::ThisComputer;
 use tempfile::TempDir;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETSEL};
+use windows::Win32::UI::Controls::{EM_GETSEL, EM_REPLACESEL, EM_SETSEL};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetClassNameW, GetWindowTextW, IsWindow, IsWindowVisible,
     PostMessageW, SMTO_NORMAL, SW_SHOWNOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SetCursorPos,
@@ -379,7 +379,7 @@ fn many() -> usize {
 
 #[test]
 #[ignore = "opens and ends apps"]
-fn from_notepad_to_notepad_and_only_when_empty() {
+fn from_notepad_to_notepad_and_after_other_text() {
     let (folder, text) = (TempDir::new().expect("a folder"), sample(many()));
     let file = folder.path().join("long.txt");
     fs::write(&file, text.replace('\n', "\r\n")).expect("a file");
@@ -394,16 +394,32 @@ fn from_notepad_to_notepad_and_only_when_empty() {
     assert!(typed(&left) == text);
     let same = check("the same");
     assert!(same.starts_with("Everything is correct."), "{same}");
-    // Text that isn't the beginning of the other one stays as it is.
+    // With text of one's own after it, there is still nothing to do.
     type_by_hand(&left, "mine");
-    let text = text + "mine";
-    let refused = retype("other text", 0, &left).expect_err("refused");
-    assert!(refused.contains("already has text"), "{refused}");
-    assert!(typed(&left) == text);
+    let all = text.clone() + "mine";
+    let again = retype("and more", 0, &left).expect("nothing to do");
+    assert!(again.contains("Your own text comes after them"), "{again}");
+    assert!(typed(&left) == all);
     let differs = check("another line");
     assert!(differs.contains("Not everything matches."), "{differs}");
+    // Other text stays, and typing begins at the cursor.
+    let area = left.notepad.expect("Notepad");
+    let units: Vec<u16> = "one\r\ntwo".encode_utf16().chain([0]).collect();
+    // SAFETY: the text outlives the calls.
+    unsafe {
+        send(area, EM_SETSEL, 0, 0);
+        send(area, EM_REPLACESEL, 1, units.as_ptr() as isize);
+        // Between the last two letters, however this Notepad counts a line ending.
+        let mut end = 0u32;
+        send(area, EM_GETSEL, 0, &raw mut end as isize);
+        send(area, EM_SETSEL, end as usize - 2, end as isize - 2);
+    }
+    let said = retype("at the cursor", many(), &left).expect("typed");
+    assert!(said.contains("where your cursor was"), "{said}");
+    let now = typed(&left);
+    assert!(now.starts_with(&format!("one\nt{text}")) && now.ends_with(&format!("wo{all}")));
     // For the end of the test.
-    left.holds.replace(text);
+    left.holds.replace(now);
 }
 
 #[test]

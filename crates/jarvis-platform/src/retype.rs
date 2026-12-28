@@ -1,6 +1,7 @@
 //! Enters a long text in a page block by block, and checks the result.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use std::hash::{DefaultHasher, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use jarvis_core::retype::Side;
@@ -47,8 +48,120 @@ pub fn side_by_side(places: &[Place], names: &[String]) -> Result<(usize, usize)
 pub trait Page {
     fn length(&self) -> Result<usize, String>;
     fn read(&self) -> Result<Vec<u16>, String>;
-    /// Adds text at the end.
-    fn append(&self, text: &[u16]) -> Result<(), String>;
+    /// Adds text where this many places, as the text area counts them, come after it.
+    fn insert(&self, text: &[u16], tail: usize) -> Result<(), String>;
+    /// Where the cursor is: how much of `there`, which is all of the text, comes before it,
+    /// and how many places after it. `None` if that can't be told.
+    fn cursor(&self, there: &[u16]) -> Result<Option<(usize, usize)>, String>;
+    fn remember(&self, mark: Mark);
+    fn remembered(&self) -> Option<Mark>;
+}
+
+/// Which part of a text area JARVIS typed, to go on there. It holds none of the text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark {
+    /// How much comes before it and how much it is, with each line ending as one.
+    head: usize,
+    typed: usize,
+    tail: usize,
+    /// Of the whole text. If that changed, the mark is worth nothing.
+    hash: u64,
+}
+
+fn hash(text: &[u16]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    plain(text).for_each(|unit| hasher.write_u16(unit));
+    hasher.finish()
+}
+
+/// Where the first `count` units end, with each line ending counted as one.
+pub fn cut(text: &[u16], count: usize) -> Option<usize> {
+    let mut at = 0;
+    for _ in 0..count {
+        let pair = text.get(at..at + 2) == Some(&[RETURN, NEWLINE]);
+        at += if pair { 2 } else { 1 };
+    }
+    (at <= text.len()).then_some(at)
+}
+
+/// Which unit of a text is at a place, as its text area counts them, if all of it has
+/// `all` places. Those are bytes of UTF-8, units, or units with a line ending as one.
+pub fn index(text: &[u16], place: usize, all: usize, is_bytes: bool) -> Option<usize> {
+    if is_bytes {
+        let (mut bytes, mut units) = (0, 0);
+        for letter in char::decode_utf16(text.iter().copied()) {
+            if bytes >= place {
+                break;
+            }
+            let letter = letter.ok()?;
+            (bytes, units) = (bytes + letter.len_utf8(), units + letter.len_utf16());
+        }
+        return (bytes == place).then_some(units);
+    }
+    if all == text.len() && place <= all {
+        return Some(place);
+    }
+    (all == plain(text).count()).then(|| cut(text, place)).flatten()
+}
+
+/// A place to type in a text area.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Spot {
+    /// Other text before it.
+    head: Vec<u16>,
+    /// What was typed there so far.
+    pub typed: Vec<u16>,
+    after: Vec<u16>,
+    tail: usize,
+    /// Whether JARVIS typed it and nobody changed anything since.
+    pub is_ours: bool,
+}
+
+impl Spot {
+    /// Where typing may go on: after what JARVIS typed last, or else after all of the text.
+    pub fn to_go_on(target: &impl Page) -> Result<Self, String> {
+        let there = target.read()?;
+        if let Some(mark) = target.remembered()
+            && mark.hash == hash(&there)
+            && let Some(from) = cut(&there, mark.head)
+            && let Some(to) = cut(&there, mark.head + mark.typed)
+        {
+            return Ok(Self {
+                head: there[..from].into(),
+                typed: there[from..to].into(),
+                after: there[to..].into(),
+                tail: mark.tail,
+                is_ours: true,
+            });
+        }
+        Ok(Self { typed: there, ..Self::default() })
+    }
+
+    /// At the cursor. If that isn't known, at the end.
+    pub fn at_cursor(target: &impl Page) -> Result<Self, String> {
+        let mut there = target.read()?;
+        let (at, tail) = target.cursor(&there)?.unwrap_or((there.len(), 0));
+        let after = there.split_off(at.min(there.len()));
+        Ok(Self { head: there, after, tail, ..Self::default() })
+    }
+
+    fn all(&self) -> Vec<u16> {
+        [&self.head[..], &self.typed, &self.after].concat()
+    }
+
+    /// How many lines are above what is typed here.
+    pub fn above(&self) -> usize {
+        finished_lines(&self.head)
+    }
+
+    /// For the end of "I typed 5 lines into the left window".
+    pub fn said(&self) -> &'static str {
+        match (self.head.is_empty(), self.after.is_empty()) {
+            (true, true) => "",
+            (false, true) => ", after the text that was there",
+            _ => ", where your cursor was",
+        }
+    }
 }
 
 /// The first `size` units or a little less, never half a character or line ending.
@@ -155,7 +268,7 @@ pub fn checked(
                     .into()
             };
             Err(format!(
-                "{done} {why} {} Look at that, or empty the {target} window and ask again.",
+                "{done} {why} {} Look at that place in the {target} window.",
                 compared(&found, from)
             ))
         }
@@ -204,36 +317,67 @@ pub fn compared(found: &Differences, from: Side) -> String {
     said
 }
 
-/// Types what is still missing after what is there already.
-pub fn go_on(
+/// Types a text of which every character is known: what is missing after an earlier run, or
+/// else all of it at the cursor.
+pub fn enter(
     text: &[u16],
-    there: Vec<u16>,
     target: &impl Page,
     to: Side,
     stop: &AtomicBool,
 ) -> Result<String, String> {
-    let Some(rest) = rest_after(text, &there) else {
-        return Err(format!(
-            "The {to} window already has text, and it isn't the beginning of the {from} \
-             window's. Empty it first, then ask again. Or ask me to check it, and I'll say what \
-             differs.",
-            to = to.name(),
-            from = to.other().name()
-        ));
-    };
-    let (to_name, before) = (to.name(), counted(lines(&there), "line"));
-    if rest.is_empty() {
-        return Ok(format!(
-            "The {to_name} window has all of it already: {before}, and every character matches."
-        ));
+    in_blocks(text, target, to, stop, BLOCK)
+}
+
+fn in_blocks(
+    text: &[u16],
+    target: &impl Page,
+    to: Side,
+    stop: &AtomicBool,
+    block: usize,
+) -> Result<String, String> {
+    let to_name = to.name();
+    if text.is_empty() {
+        return Err(format!("The {} window has no text.", to.other().name()));
     }
-    let mut typist = Typist::after(there, target, to, stop)?;
+    let spot = Spot::to_go_on(target)?;
+    let before = counted(lines(&spot.typed), "line");
+    // All of it, and then text of one's own.
+    let has_more = rest_after(&spot.typed, text).is_some_and(|more| {
+        lines(text) > 1 || more.first().is_some_and(|next| [RETURN, NEWLINE].contains(next))
+    });
+    let (spot, rest, goes_on) = match rest_after(text, &spot.typed) {
+        Some([]) => {
+            return Ok(format!(
+                "The {to_name} window has all of it already: {before}, and every character \
+                 matches."
+            ));
+        }
+        Some(rest) if !spot.typed.is_empty() => (spot, rest, true),
+        None if has_more => {
+            let count = counted(lines(text), "line");
+            return Ok(format!(
+                "The {to_name} window has all of it already: {count}, and every character \
+                 matches. Your own text comes after them."
+            ));
+        }
+        _ => (Spot::at_cursor(target)?, text, false),
+    };
+    let place = spot.said();
+    let mut typist = Typist::new(target, spot, to, stop)?;
+    typist.block = block;
     typist.add(rest)?;
     let count = typist.finish()?;
-    Ok(format!(
-        "I went on after the {before} that were there. The {to_name} window now has {count}, and \
-         I checked that every character matches."
-    ))
+    Ok(if goes_on {
+        format!(
+            "I went on after the {before} that were there. The {to_name} window now has {count}, \
+             and I checked that every character matches."
+        )
+    } else {
+        format!(
+            "I typed {count} into the {to_name} window{place} and checked that every character \
+             matches."
+        )
+    })
 }
 
 /// Compares two whole texts.
@@ -262,60 +406,55 @@ pub fn is_whole(text: &[u16], length: usize) -> bool {
     text.len() + finished_lines(text) - pairs >= length
 }
 
-/// An error if the target has text, which this must not mix with.
-pub fn check_empty(target: &impl Page, to: Side) -> Result<(), String> {
-    if target.length()? == 0 {
-        return Ok(());
-    }
-    Err(format!("The {} window already has text. Empty it first, then ask again.", to.name()))
-}
-
-/// Types into one empty text area, as text becomes known.
-pub struct Typist<'a, P> {
+/// Types into one place of a text area, as text becomes known.
+pub struct Typist<'a, P: Page> {
     target: &'a P,
     to: Side,
     stop: &'a AtomicBool,
     block: usize,
-    typed: Vec<u16>,
+    spot: Spot,
     length: usize,
+    grew: bool,
+}
+
+/// However it ended, the next run can go on there.
+impl<P: Page> Drop for Typist<'_, P> {
+    fn drop(&mut self) {
+        if self.grew {
+            let count = |text: &[u16]| plain(text).count();
+            let (head, typed) = (count(&self.spot.head), count(&self.spot.typed));
+            let (tail, hash) = (self.spot.tail, hash(&self.spot.all()));
+            self.target.remember(Mark { head, typed, tail, hash });
+        }
+    }
 }
 
 impl<'a, P: Page> Typist<'a, P> {
-    pub fn new(target: &'a P, to: Side, stop: &'a AtomicBool) -> Result<Self, String> {
-        check_empty(target, to)?;
-        Ok(Self { target, to, stop, block: BLOCK, typed: Vec::new(), length: 0 })
-    }
-
-    /// To type after what is there already.
-    pub fn after(
-        there: Vec<u16>,
-        target: &'a P,
-        to: Side,
-        stop: &'a AtomicBool,
-    ) -> Result<Self, String> {
-        Ok(Self { target, to, stop, block: BLOCK, typed: there, length: target.length()? })
+    pub fn new(target: &'a P, spot: Spot, to: Side, stop: &'a AtomicBool) -> Result<Self, String> {
+        let length = target.length()?;
+        Ok(Self { target, to, stop, block: BLOCK, spot, length, grew: false })
     }
 
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
 
-    /// What was typed, if that is still all there is.
-    pub fn held(&self) -> Result<Vec<u16>, String> {
-        if plain(&self.target.read()?).eq(plain(&self.typed)) {
-            return Ok(self.typed.clone());
+    /// The place with what was typed, if nothing else changed there.
+    pub fn held(&self) -> Result<Spot, String> {
+        if plain(&self.target.read()?).eq(plain(&self.spot.all())) {
+            return Ok(self.spot.clone());
         }
         let (to, so_far) = (self.to.name(), self.so_far());
         Err(format!("The {to} window changed, so I stopped after {so_far}."))
     }
 
     pub fn so_far(&self) -> String {
-        counted(finished_lines(&self.typed), "line")
+        counted(finished_lines(&self.spot.typed), "line")
     }
 
     pub fn add(&mut self, text: &[u16]) -> Result<(), String> {
         let to = self.to.name();
-        if self.typed.len() + text.len() > MOST {
+        if self.spot.typed.len() + text.len() > MOST {
             let (from, most) = (self.to.other().name(), counted(MOST, "character"));
             return Err(format!("The {from} window's text is too long. I can type up to {most}."));
         }
@@ -331,7 +470,7 @@ impl<'a, P: Page> Typist<'a, P> {
                 return Err(format!("The {to} window changed, so I stopped after {so_far}."));
             }
             let next = block(left, self.block);
-            self.target.append(next).map_err(|why| {
+            self.target.insert(next, self.spot.tail).map_err(|why| {
                 let so_far = self.so_far();
                 format!(
                     "{why} The {to} window has only part of the text: {so_far}, or a little more."
@@ -343,7 +482,8 @@ impl<'a, P: Page> Typist<'a, P> {
                 return Err(format!("The {to} window took no more text after {so_far}."));
             }
             self.length = grown;
-            self.typed.extend(next);
+            self.spot.typed.extend(next);
+            self.grew = true;
             left = &left[next.len()..];
         }
         Ok(())
@@ -352,46 +492,22 @@ impl<'a, P: Page> Typist<'a, P> {
     /// Checks all of it, and returns how many lines there are.
     pub fn finish(self) -> Result<String, String> {
         let (from, to) = (self.to.other().name(), self.to.name());
-        if self.typed.is_empty() {
+        if self.spot.typed.is_empty() {
             return Err(format!("The {from} window has no text."));
         }
-        let count = counted(lines(&self.typed), "line");
+        let count = counted(lines(&self.spot.typed), "line");
         let done = format!("I typed {count} into the {to} window");
         if self.stopped() {
             return Err(format!("{done}. You stopped me checking them."));
         }
         let written =
             self.target.read().map_err(|why| format!("{done}, but couldn't check them. {why}"))?;
-        if plain(&written).eq(plain(&self.typed)) {
+        if plain(&written).eq(plain(&self.spot.all())) {
             Ok(count)
         } else {
             Err(format!("{done}, but the text there isn't the same."))
         }
     }
-}
-
-/// Types the whole text into `target`, which must be empty.
-pub fn enter(
-    text: &[u16],
-    target: &impl Page,
-    to: Side,
-    stop: &AtomicBool,
-) -> Result<String, String> {
-    in_blocks(text, target, to, stop, BLOCK)
-}
-
-fn in_blocks(
-    text: &[u16],
-    target: &impl Page,
-    to: Side,
-    stop: &AtomicBool,
-    block: usize,
-) -> Result<String, String> {
-    let mut typist = Typist { block, ..Typist::new(target, to, stop)? };
-    typist.add(text)?;
-    let count = typist.finish()?;
-    let to = to.name();
-    Ok(format!("I typed {count} into the {to} window and checked that every character matches."))
 }
 
 #[cfg(test)]
@@ -408,6 +524,9 @@ mod tests {
     struct Paper {
         text: RefCell<Vec<u16>>,
         blocks: Cell<usize>,
+        /// How many units come after the cursor. Here each counts as one place.
+        after_cursor: Cell<usize>,
+        mark: Cell<Option<Mark>>,
         /// What goes wrong once this many blocks are in.
         trouble: Option<(usize, Trouble)>,
     }
@@ -429,7 +548,17 @@ mod tests {
         fn read(&self) -> Result<Vec<u16>, String> {
             Ok(self.text.borrow().clone())
         }
-        fn append(&self, text: &[u16]) -> Result<(), String> {
+        fn cursor(&self, there: &[u16]) -> Result<Option<(usize, usize)>, String> {
+            let tail = self.after_cursor.get();
+            Ok(there.len().checked_sub(tail).map(|at| (at, tail)))
+        }
+        fn remember(&self, mark: Mark) {
+            self.mark.set(Some(mark));
+        }
+        fn remembered(&self) -> Option<Mark> {
+            self.mark.get()
+        }
+        fn insert(&self, text: &[u16], tail: usize) -> Result<(), String> {
             String::from_utf16(text).expect("no block splits a character");
             self.blocks.set(self.blocks.get() + 1);
             if let Some((after, how)) = self.trouble
@@ -437,7 +566,8 @@ mod tests {
             {
                 return how(self);
             }
-            self.text.borrow_mut().extend(text);
+            let at = self.text.borrow().len() - tail;
+            self.text.borrow_mut().splice(at..at, text.iter().copied());
             Ok(())
         }
     }
@@ -459,12 +589,68 @@ mod tests {
     }
 
     #[test]
-    fn never_adds_to_a_window_that_has_text() {
-        let target = Paper::with("mine");
-        let said = run(&Paper::with("other"), &target).expect_err("refused");
-        assert!(said.contains("already has text"), "{said}");
-        assert_eq!(target.text(), "mine");
+    fn text_of_ones_own_stays_and_typing_begins_at_the_cursor() {
+        for (tail, all, place) in [
+            (0, "my notes\r\none\r\ntwo\r\nthree", ", after the text that was there"),
+            (5, "my \r\none\r\ntwo\r\nthreenotes", ", where your cursor was"),
+            (8, "\r\none\r\ntwo\r\nthreemy notes", ", where your cursor was"),
+        ] {
+            let target = Paper::with("my notes");
+            target.after_cursor.set(tail);
+            let said = run(&Paper::with("\r\none\r\ntwo\r\nthree"), &target).expect("typed");
+            assert_eq!(target.text(), all);
+            assert!(said.contains(&format!("window{place} and checked")), "{said}");
+        }
         assert!(run(&Paper::default(), &Paper::default()).expect_err("empty").contains("no text"));
+    }
+
+    #[test]
+    fn a_stop_in_the_middle_goes_on_there_wherever_the_cursor_is() {
+        let text = "one\r\ntwo\r\nthree\r\nfour\r\n";
+        let source = Paper::with(text);
+        let target = Paper {
+            trouble: Some((3, |_| Err("The window closed.".into()))),
+            ..Paper::with("mine\r\nand mine")
+        };
+        target.after_cursor.set(8);
+        run(&source, &target).expect_err("trouble");
+        let so_far = target.text();
+        assert!(so_far.len() > 16 && so_far.ends_with("and mine"), "{so_far}");
+        let target = Paper { trouble: None, ..target };
+        target.after_cursor.set(1);
+        let said = run(&source, &target).expect("typed");
+        assert!(said.starts_with("I went on after"), "{said}");
+        assert_eq!(target.text(), format!("mine\r\n{text}and mine"));
+        // And once more there is nothing to do.
+        let said = run(&source, &target).expect("done");
+        assert!(said.contains("has all of it already: 4 lines"), "{said}");
+        // After a change by hand the mark counts no more, and nothing is overwritten.
+        target.text.borrow_mut().push(b'!' as u16);
+        run(&source, &target).expect("typed");
+        assert_eq!(target.text(), format!("mine\r\n{text}and mine{text}!"));
+    }
+
+    #[test]
+    fn finds_the_cursor_however_a_text_area_counts() {
+        let text: Vec<u16> = "a\r\n\u{ba4}🙂b".encode_utf16().collect();
+        assert_eq!(text.len(), 7);
+        for (units, joined, bytes) in [(0, 0, 0), (1, 1, 1), (3, 2, 3), (4, 3, 6), (7, 6, 11)] {
+            assert_eq!(index(&text, units, 7, false), Some(units));
+            assert_eq!(index(&text, joined, 6, false), Some(units));
+            assert_eq!(index(&text, bytes, 11, true), Some(units));
+        }
+        // Inside a letter, past the end, or a way of counting that isn't known.
+        assert_eq!(index(&text, 4, 11, true), None);
+        assert_eq!(index(&text, 12, 11, true), None);
+        assert_eq!(index(&text, 3, 9, false), None);
+    }
+
+    #[test]
+    fn a_line_ending_counts_as_one() {
+        let text: Vec<u16> = "a\r\nb\n\rc".encode_utf16().collect();
+        let cuts: Vec<_> = (0..8).map(|count| cut(&text, count)).collect();
+        assert_eq!(cuts[..7], [0, 1, 3, 4, 5, 6, 7].map(Some));
+        assert_eq!(cuts[7], None);
     }
 
     #[test]
@@ -474,18 +660,22 @@ mod tests {
         let text = "one\r\ntwo 🙂\r\n\r\nத\r\nend";
         for there in ["one", "one\r\n", "one\r\ntwo 🙂", "o"] {
             let target = Paper::with(there);
-            go_on(&units(text), units(there), &target, Side::Left, &stop).expect("typed");
+            enter(&units(text), &target, Side::Left, &stop).expect("typed");
             assert_eq!(target.text(), text);
         }
         let target = Paper::with(text);
-        let said = go_on(&units(text), units(text), &target, Side::Left, &stop).expect("done");
+        let said = enter(&units(text), &target, Side::Left, &stop).expect("done");
         assert!(said.contains("has all of it already: 5 lines"), "{said}");
-        for other in ["two", "one\r\n\r\n", &(text.to_string() + "\r\nmore")] {
+        for other in ["two", "one\r\n\r\n", "one\r\nTwo", "\r\n"] {
             let target = Paper::with(other);
-            let said = go_on(&units(text), units(other), &target, Side::Left, &stop);
-            assert!(said.expect_err("refused").contains("already has text"));
-            assert_eq!(target.text(), other);
+            enter(&units(text), &target, Side::Left, &stop).expect("typed");
+            assert_eq!(target.text(), format!("{other}{text}"));
         }
+        let all = text.to_string() + "\r\nmore";
+        let target = Paper::with(&all);
+        let said = enter(&units(text), &target, Side::Left, &stop).expect("done");
+        assert!(said.contains("Your own text comes after them"), "{said}");
+        assert_eq!(target.text(), all);
     }
 
     #[test]

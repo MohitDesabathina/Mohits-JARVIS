@@ -44,8 +44,8 @@ JARVIS uses no extra memory between requests.
 
 "Type the text from the right window into the left one" (`jarvis-core/src/retype.rs`)
 works between exactly two windows in view, side by side. JARVIS's own window doesn't
-count. The target must be empty or hold the beginning of the text, and be Notepad, Notepad++ or another window with
-Windows' own text area. The text comes from the most exact source that the window has:
+count. The target must be Notepad, Notepad++ or another window with Windows' own text area.
+Text that is there already always stays (see "Text that is there already" below). The text comes from the most exact source that the window has:
 
 | Source | Read with | Exact |
 | --- | --- | --- |
@@ -83,11 +83,27 @@ A remote desktop can lose a turn of the wheel or answer late. So the end of the 
 if the window still scrolls back and three more turns down show nothing new. If the view isn't
 where it was after that, JARVIS brings it back, or finds the place by the text.
 
+### Text that is there already
+
+JARVIS never asks for an empty window (Mohit, 2026-12-28) and never replaces text. It tries, in
+this order:
+
+1. Go on after what it typed last. It remembers that place while it runs, as numbers and a hash
+   of the text, never the text, so it finds it even between other text. After a restart or a
+   change by hand, the whole text in the target counts as typed before.
+2. From a picture, if the target begins as the source does and then has lines of its own, go on
+   after those, again from the last line that was surely the same. A line may be there twice,
+   none is missing, and the answer says so.
+3. Type everything at the cursor, or after a selection. A picture is then read from the
+   beginning of its window, because the search for the place went there.
+
 After a stop, asking again goes on. An exact text goes on only if the target holds
 exactly its beginning. For a picture, `follow.rs` finds the lines in view among those
 that were typed, follows them to the end and types what comes after. If the place isn't
 certain, as when the same lines repeat or it is out of view, it reads once more from the
-beginning of the window, and if that doesn't settle it, it types nothing. After going on,
+beginning of the window. If that doesn't settle it, the text counts as another one and typing
+begins at the cursor. In a text that JARVIS doesn't remember typing, it looks for the place in the
+first 3,000 lines only, so that this takes minutes and not hours. After going on,
 it reports success only if the check finds the same lines on both sides: none missing, extra
 or above, and none that differ by more than a misreading, as another record of the same form
 does. Otherwise it says that it isn't sure.

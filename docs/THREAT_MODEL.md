@@ -22,7 +22,7 @@ Malware already running as Mohit is out of scope: it can do anything JARVIS can.
 | Script or tracking in text on screen | No raw HTML, no images, https links only, strict content security policy | `an answer can't run script…` |
 | Command injection | No shell; web searches are percent-escaped | Platform tests |
 | A question leaks | A web search or an "ask" goes to that site or app, as the person asked. The copied question stays on the clipboard | No |
-| Typing out a text destroys or leaks other text | Only into a text area that is empty or holds the beginning of the same text, between the only two windows in view; password boxes, ChatGPT and Claude are refused. Pictures of a window stay in memory, and one that hides its picture is left alone. The text is never logged or saved | `never_adds_to_a_window_that_has_text`, `another_text_or_a_gap_is_refused` |
+| Typing out a text destroys or leaks other text | Text that is there stays: typing only adds, after an earlier run's text or at the cursor, and never replaces a selection. Only between the only two windows in view; password boxes, ChatGPT and Claude are refused. Pictures of a window stay in memory, and one that hides its picture is left alone. The text is never logged or saved | `text_of_ones_own_stays_and_typing_begins_at_the_cursor`, `another_text_or_a_gap_is_refused` |
 | An approval is reused or altered | The stored action runs, once, within 10 minutes | `an_approval_works_once_and_expires` |
 | A secret is saved as a memory | Obvious passwords and keys are refused. This catches common forms, not all | `memories_are_found…` |
 | Someone reads the data file | Per-user folder. It is **not encrypted**; use BitLocker or FileVault | No |
