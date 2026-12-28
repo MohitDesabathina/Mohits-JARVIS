@@ -33,6 +33,22 @@ const CHROME: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
 const LEFT: i32 = 0;
 const RIGHT: i32 = 510;
 
+/// Whether a window has only the test's own tab, with only the test's text.
+fn holds_only(areas: &[HWND], area: HWND, text: Option<&str>, holds: &str) -> bool {
+    areas == [area] && text == Some(holds)
+}
+
+#[test]
+fn a_notepad_with_anything_else_stays_open() {
+    let [one, two] = [1usize, 2].map(|handle| HWND(handle as *mut _));
+    assert!(holds_only(&[one], one, Some("text"), "text"));
+    assert!(!holds_only(&[one, two], one, Some("text"), "text"));
+    assert!(!holds_only(&[two], one, Some("text"), "text"));
+    assert!(!holds_only(&[], one, Some("text"), "text"));
+    assert!(!holds_only(&[one], one, Some("text and more"), "text"));
+    assert!(!holds_only(&[one], one, None, "text"));
+}
+
 /// The Notepad windows that these tests opened. No other one may be touched.
 static OURS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
@@ -53,17 +69,21 @@ impl Drop for App {
         // One process may own every Notepad window, somebody else's too, so Notepad is never
         // killed. Its window is asked to close.
         if let Some(area) = self.notepad {
-            if content(area).as_ref() != Some(&*self.holds.borrow()) {
-                println!("a test's Notepad holds other text, so it stays open");
+            let is_ours = || {
+                let areas = text_areas(self.window);
+                holds_only(&areas, area, content(area).as_deref(), &self.holds.borrow())
+            };
+            if self.scratch && is_ours() {
+                // SAFETY: the text is a constant. A closed window makes the call fail.
+                unsafe { send(area, WM_SETTEXT, 0, w!("").0 as isize) };
+                self.holds.borrow_mut().clear();
+            }
+            if !is_ours() {
+                println!("a test's Notepad holds other text or tabs, so it stays open");
                 return;
             }
-            // SAFETY: the text is a constant. A closed window makes the calls fail.
-            unsafe {
-                if self.scratch {
-                    send(area, WM_SETTEXT, 0, w!("").0 as isize);
-                }
-                let _ = PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
+            // SAFETY: takes no pointers.
+            let _ = unsafe { PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
             let asked = Instant::now();
             // SAFETY: takes no pointers.
             while unsafe { IsWindow(Some(self.window)) }.as_bool() {
@@ -133,7 +153,10 @@ fn only_our_notepads() {
 }
 
 fn open(program: &str, arguments: &[&str], title: &str, left: i32) -> App {
-    assert!(window_titled(title).is_none(), "{title} is open already");
+    assert!(
+        window_titled(title).is_none(),
+        "{title} is open already, perhaps since a test that failed"
+    );
     let before = all_windows();
     if program == NOTEPAD {
         only_our_notepads();

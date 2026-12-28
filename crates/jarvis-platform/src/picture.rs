@@ -4,6 +4,7 @@
 //! which rows are new, so every row is read once, from a picture that shows it whole.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 /// How different a pixel must be to count as changed, or as ink.
@@ -376,6 +377,8 @@ const AGAIN: usize = 8;
 const GUESSES: usize = 10;
 /// The same, when each guess shows something new, as lone lines on long empty pages do.
 const LEAPS: usize = 200;
+/// How many views to remember, to know what is new.
+const SHOWN: usize = 8;
 
 struct Reader<'a, V> {
     view: &'a mut V,
@@ -490,8 +493,8 @@ pub fn read(
         Strip { picture: now.crop(rows), left: area.left, down: down + rows.top }
     };
     let (mut guesses, mut leaps) = (0, 0);
-    // What the last guess that didn't show an empty page led to.
-    let mut shown: Option<Picture> = None;
+    // What the last guesses that didn't show an empty page led to.
+    let mut shown: VecDeque<Picture> = VecDeque::new();
     for _ in 0..PAGES {
         let cut = if end_of_ink(&now, area) == 0 {
             area.top + by // So that all of the next view is new.
@@ -563,13 +566,15 @@ pub fn read(
                 if guessed {
                     (guesses, leaps) = (guesses + 1, leaps + 1);
                     if end_of_ink(&next, area) > 0 {
-                        if shown.as_ref().is_none_or(|shown| moved(shown, &next, area)) {
+                        if shown.iter().all(|shown| moved(shown, &next, area)) {
                             guesses = 0;
                         }
-                        shown = Some(next.clone());
+                        shown.truncate(SHOWN - 1);
+                        shown.push_front(next.clone());
                     }
                 } else {
-                    (guesses, leaps, shown) = (0, 0, None);
+                    (guesses, leaps) = (0, 0);
+                    shown.clear();
                 }
                 if guesses > GUESSES || leaps > LEAPS {
                     return Err("I lost my place in that window.".into());
@@ -777,8 +782,8 @@ mod tests {
         step_by_step: bool,
         /// Where in view something turns by itself.
         spinner: Option<usize>,
-        /// Something that comes and goes, by its width.
-        blinking: Option<usize>,
+        /// Something that comes and goes, by its width, in so many places.
+        blinking: Option<(usize, usize)>,
     }
 
     impl Fake {
@@ -836,10 +841,10 @@ mod tests {
                     pixels[(top + i / 20) * width + 340 + i % 20] = if dark { 20 } else { 250 };
                 }
             }
-            if let Some(wide) =
-                self.blinking.filter(|_| (self.time.as_millis() / 530).is_multiple_of(2))
-            {
-                (0..16).for_each(|y| pixels[(174 + y) * width + 8..][..wide].fill(20));
+            let turn = self.time.as_millis() as usize / 530;
+            if let Some((wide, places)) = self.blinking.filter(|_| turn.is_multiple_of(2)) {
+                let left = 8 + turn / 2 % places * 40;
+                (0..16).for_each(|y| pixels[(174 + y) * width + left..][..wide].fill(20));
             }
             Ok(Picture { width, height: 64 + self.seen, pixels })
         }
@@ -1093,21 +1098,24 @@ mod tests {
     #[test]
     fn something_that_blinks_on_an_empty_page_is_not_followed() {
         const LINES: usize = 40;
-        for wide in [2, 8, 24] {
+        for (wide, places) in [(2, 1), (8, 1), (24, 1), (24, 2), (24, 7)] {
             let mut lines = text(3, LINES);
             lines.extend(vec![vec![]; 25]);
             let mut fake = Fake::of(&lines);
-            fake.blinking = Some(wide);
+            fake.blinking = Some((wide, places));
             let (mut strips, mut bottom) = (0, 0);
             let end = read(&mut fake, |strip| {
                 strips += 1;
                 bottom = bottom.max(strip.down + strip.picture.height);
                 if strips < 40 { Ok(()) } else { Err("endless".into()) }
             });
-            assert!(strips < 40 && fake.time < Duration::from_secs(60), "{wide}: {strips}");
+            assert!(
+                strips < 40 && fake.time < Duration::from_secs(60),
+                "{wide} {places}: {strips}"
+            );
             // The text above was read, and it says that it couldn't tell where that ends.
-            assert!(bottom >= 24 + LINES * PITCH, "{wide}: {bottom}");
-            assert_eq!(end, Err("I lost my place in that window.".into()), "{wide}");
+            assert!(bottom >= 24 + LINES * PITCH, "{wide} {places}: {bottom}");
+            assert_eq!(end, Err("I lost my place in that window.".into()), "{wide} {places}");
         }
     }
 
