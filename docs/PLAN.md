@@ -16,7 +16,7 @@ directive of 2026-12-28.
 | T7 | Voice: push to talk in English, Hindi and Telugu | 4 | BUILT | Mohit speaks 20 commands per language; 18 work, none does the wrong thing |
 | T14 | Language model on the computer | 1 | BUILT | 85% of new phrases in each language; under 3 s on Mohit's PC |
 | T7e | Freer wording through NVIDIA first, with the model on the computer as fallback | 4 | BUILT | Mohit's key works in the installed app, and a request still works with the network off |
-| T8 | UI Automation: read and use controls, takeover detection | 2 | BUILT: names, press, fill in, replace one line and scroll, also in Hindi and Telugu and in free wording; Escape twice stops. 0.7.0 hasn't run on Windows or been reviewed | Fixture app; every action verified |
+| T8 | UI Automation: read and use controls, takeover detection | 2 | BUILT: names, press, fill in, replace one line and scroll, also in Hindi and Telugu and in free wording; Escape twice stops. 0.7.0 hasn't run on Windows. Its review found nothing critical or high, 3 medium and 5 low; fixed, not reviewed again | Fixture app; every action verified |
 | T9 | Workflow executor with approved steps, checks and limits | 3 | PLANNED | Never repeats an uncertain step; needs T8 |
 | T7d | Type one window's text into another | 5 | BUILT | 1 million lines on Mohit's PC in Windows 11 Notepad, every character checked |
 | T7b | Wake word | 4 | PLANNED | Hears "Hey Jarvis" reliably; under 1% CPU |
@@ -88,7 +88,10 @@ strong hardware, or an online service that gets the screen, which Mohit doesn't 
   (2026-12-28). The cause isn't proven. The moving circle is a likely one: it also moved while
   JARVIS waited for an answer. Since 0.7.0 it is still then, and drawing it takes 2.5% of a
   core instead of 8 to 11% in Chromium on Linux. Not measured on that PC yet.
-- `--quit` closes a running JARVIS from 0.7.0 on. Older versions only show their window.
+- `--quit` closes a running JARVIS from 0.7.0 on, tried on Linux only. Older versions only show
+  their window. JARVIS started at the moment it closes doesn't open, and has to be started again.
+- With the commands for buttons in its instructions, the model got 128 of the 147 older phrases
+  right (126 before) and 5 of 8 new ones.
 - Typing begins exactly at the cursor, also when that is at the end of a line that has text. Then
   the first line joins that one.
 - From a picture, the right end of a line that is longer than all before it can be missed if
