@@ -793,8 +793,10 @@ pub fn type_what_shows<P: Page>(
             break (desk, end);
         }
         // If nothing moves up, there is no more to see than before.
-        if !view.go_to_beginning(desk.taken > 1)? {
-            break (desk, end);
+        match view.go_to_beginning(desk.taken > 1) {
+            Ok(true) => {}
+            Ok(false) => break (desk, end),
+            Err(also) => break (desk, end.map_err(|why| format!("{why} {also}"))),
         }
         from_start = true;
     };

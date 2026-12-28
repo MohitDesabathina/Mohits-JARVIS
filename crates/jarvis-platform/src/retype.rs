@@ -139,8 +139,10 @@ pub fn checked(
     match found {
         Ok(found) if went_on && !found.same_lines() => {
             let target = from.other().name();
-            let only_above =
-                found.above > 0 && found.missing + found.extra + found.other == 0 && found.same > 0;
+            let only_above = found.above > 0
+                && found.missing + found.extra == 0
+                && !found.other
+                && found.same > 0;
             let why = if only_above {
                 format!(
                     "But the {target} window's text begins further down than the {source} \
@@ -157,10 +159,18 @@ pub fn checked(
                 compared(&found, from)
             ))
         }
-        Ok(found) => Ok(format!(
-            "{done} Then I read the {source} window again to check. {}",
-            compared(&found, from)
-        )),
+        Ok(found) => {
+            let more = if went_on && found.changed > 0 {
+                " If I went on after a similar text, such as another record of the same form, \
+                 the lines that differ may be from that one."
+            } else {
+                ""
+            };
+            Ok(format!(
+                "{done} Then I read the {source} window again to check. {}{more}",
+                compared(&found, from)
+            ))
+        }
         Err(why) if went_on => Err(format!(
             "{done} But I couldn't finish checking it, so look at the place where I went on. {why}"
         )),
@@ -483,6 +493,12 @@ mod tests {
         let unsure = checked("Typed.", true, Side::Right, Ok(Differences::default()));
         assert!(unsure.is_err_and(|why| why.contains("not sure") && !why.contains("go on from")));
         assert!(checked("Typed.", false, Side::Right, Ok(Differences::default())).is_ok());
+        // One wrong letter may also be another name.
+        let one = || Differences { same: 9, changed: 1, changed_at: vec![2], ..Default::default() };
+        let said = checked("Typed.", true, Side::Right, Ok(one())).expect("typed");
+        assert!(said.contains("line 2") && said.contains("another record"), "{said}");
+        let said = checked("Typed.", false, Side::Right, Ok(one())).expect("typed");
+        assert!(!said.contains("another record"), "{said}");
         // Typing began further down, or the check missed a line.
         let below = Differences { same: 400, above: 50, ..Differences::default() };
         let why = checked("Typed.", true, Side::Right, Ok(below)).expect_err("not sure");

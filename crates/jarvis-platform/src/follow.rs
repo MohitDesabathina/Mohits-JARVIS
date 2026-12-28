@@ -4,6 +4,7 @@
 //! end of the known text is still to be typed.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 
 use crate::retype::counted;
@@ -71,8 +72,8 @@ pub struct Differences {
     pub extra_at: Vec<usize>,
     /// Lines that came before the known text begins.
     pub above: usize,
-    /// Changed lines that are more than misread, as in another record of the same form.
-    pub other: usize,
+    /// Whether a line is more than misread, as in another record of the same form.
+    pub other: bool,
 }
 
 fn note(places: &mut Vec<usize>, place: usize) {
@@ -96,8 +97,8 @@ impl Differences {
     /// Whether both texts begin at the same line, and have the same lines except for what
     /// recognition may get wrong. After typing at a wrong place that can't be.
     pub fn same_lines(&self) -> bool {
-        let off = self.missing + self.extra + self.above + self.other;
-        off == 0 && self.same > 0 && self.changed < MOST_DIFFERENT
+        let off = self.missing + self.extra + self.above;
+        off == 0 && !self.other && self.same > 0 && self.changed < MOST_DIFFERENT
     }
 
     /// In plain words, for the window that holds the known text and the other one.
@@ -316,9 +317,9 @@ impl Follower {
             && is_last(known)
             && is_misread(&self.known[at + known - 1].key, &self.lines[came - 1].key);
         let changed = came.min(known);
-        let pairs = self.lines.iter().zip(&self.known[at..]).take(changed);
-        self.differences.other +=
-            pairs.filter(|(came, known)| !is_alike(&known.key, &came.key)).count();
+        self.differences.other |= self.goal != Goal::Exact
+            && !self.differences.other
+            && self.has_other(came, &self.known[at..at + known]);
         self.lines.drain(..came);
         for number in &self.numbers[at..at + changed] {
             note(&mut self.differences.changed_at, *number);
@@ -338,6 +339,22 @@ impl Follower {
         known
     }
 
+    /// Whether one of the next `came` lines is another one than all that it could be.
+    fn has_other(&self, came: usize, known: &[Line]) -> bool {
+        let came: Vec<_> = self.lines.iter().take(came).collect();
+        let is_alike = |came: &Line, known: &Line| is_alike(&known.key, &came.key);
+        match came.len().cmp(&known.len()) {
+            Ordering::Equal => came.iter().zip(known).any(|(came, known)| !is_alike(came, known)),
+            // Some lines were missed, so which one belongs to which isn't known.
+            Ordering::Less => {
+                came.iter().any(|came| !known.iter().any(|known| is_alike(came, known)))
+            }
+            Ordering::Greater => {
+                known.iter().any(|known| !came.iter().any(|came| is_alike(came, known)))
+            }
+        }
+    }
+
     fn remember(&mut self, went: Went, count: usize) {
         for _ in 0..count.min(LAST) {
             self.last.truncate(LAST - 1);
@@ -352,7 +369,7 @@ impl Follower {
         let same = self.last.iter().filter(|went| **went == Went::Same).count();
         self.at == Some(self.known.len())
             && self.end_seen
-            && self.differences.other == 0
+            && !self.differences.other
             && self.differences.changed < MOST_DIFFERENT
             && !self.last.contains(&Went::Gap)
             && same * 2 >= self.last.len()
@@ -465,7 +482,7 @@ impl Follower {
 /// Whether two lines differ by no more than recognition may get wrong. A line that goes on
 /// after the known one isn't that: its rest would be lost.
 fn is_misread(known: &str, came: &str) -> bool {
-    let is_other = names_other(known, came);
+    let is_other = !is_alike(known, came);
     let (known, came): (Vec<_>, Vec<_>) = (known.chars().collect(), came.chars().collect());
     let most = (known.len() / 10).max(1);
     if known.len() < 4 || known.len() > 2_000 || known.len().abs_diff(came.len()) > most {
@@ -478,35 +495,89 @@ fn is_misread(known: &str, came: &str) -> bool {
     distance(&known, &came) <= most
 }
 
-/// Whether two lines have different numbers or single letters, as "IMG_2015.jpg" and
-/// "IMG_2016.jpg" or "Option J" and "Option K" do. Those are names of different things.
-fn names_other(known: &str, came: &str) -> bool {
-    let digits = |word: &str| word.chars().filter(char::is_ascii_digit).collect::<String>();
-    let differ = |(known, came): (&str, &str)| {
-        let [known, came] =
-            [known, came].map(|word| word.trim_matches(|sign: char| !sign.is_alphanumeric()));
-        let (one, other) = (digits(known), digits(came));
-        let short = known.chars().count() == 1 || came.chars().count() == 1;
-        known != came && (short || !one.is_empty() && !other.is_empty() && one != other)
-    };
-    numbers(known) != numbers(came)
-        || known.split_whitespace().zip(came.split_whitespace()).any(differ)
-}
-
-/// The words of a line that are mostly digits.
-fn numbers(line: &str) -> Vec<&str> {
-    let is_number = |word: &&str| word.bytes().filter(u8::is_ascii_digit).count() * 2 >= word.len();
-    line.split_whitespace().filter(is_number).collect()
-}
-
-/// Whether two lines have the same numbers and three quarters of their letters in common.
+/// Whether two lines may be readings of the same one: the words are the same or nearly so.
+/// "IMG_2015.jpg" and "IMG_2016.jpg", "Option J" and "Option K", or "Allergies: none" and
+/// "Allergies: latex" are different things, even in a long line.
 fn is_alike(known: &str, came: &str) -> bool {
-    if names_other(known, came) {
-        return false;
+    let words = |line: &str| line.split_whitespace().map(Word::new).collect::<Vec<_>>();
+    let (known, came) = (words(known), words(came));
+    let (mut a, mut b) = (&known[..], &came[..]);
+    loop {
+        (a, b) = match (a, b) {
+            ([], []) => break,
+            ([one, a @ ..], [other, b @ ..]) if one.shape == other.shape => (a, b),
+            // A sign, such as a bullet, may be read as a letter or not at all.
+            ([sign, letter, ..], [other, ..]) if sign.is_sign() && letter.shape == other.shape => {
+                (&a[1..], b)
+            }
+            ([other, ..], [sign, letter, ..]) if sign.is_sign() && letter.shape == other.shape => {
+                (a, &b[1..])
+            }
+            ([one, a @ ..], [other, b @ ..])
+                if one.is_sign() && other.shape.len() == 1
+                    || other.is_sign() && one.shape.len() == 1 =>
+            {
+                (a, b)
+            }
+            ([sign, a @ ..], b) if sign.is_sign() => (a, b),
+            (a, [sign, b @ ..]) if sign.is_sign() => (a, b),
+            // A space may be lost or added.
+            ([one, two, a @ ..], [other, b @ ..]) if one.is_with(two, other) => (a, b),
+            ([other, a @ ..], [one, two, b @ ..]) if one.is_with(two, other) => (a, b),
+            ([one, a @ ..], [other, b @ ..]) if one.is_like(other) => (a, b),
+            _ => return false,
+        };
     }
-    let (known, came): (Vec<_>, Vec<_>) = (known.chars().collect(), came.chars().collect());
+    let letters = |words: &[Word]| -> Vec<char> {
+        words.iter().flat_map(|word| word.shape.iter().copied()).collect()
+    };
+    let (known, came) = (letters(&known), letters(&came));
     let long = known.len().max(came.len());
-    long <= 2_000 && distance(&known, &came) * 4 <= long
+    known == came || long <= 2_000 && distance(&known, &came) * 4 <= long
+}
+
+struct Word {
+    /// Letters and digits, where those that look the same on a screen are the same.
+    shape: Vec<char>,
+    digits: String,
+}
+
+impl Word {
+    fn new(word: &str) -> Self {
+        let shape = |letter: char| match letter {
+            'I' | 'i' | 'l' | '|' => Some('1'),
+            'O' | 'o' => Some('0'),
+            'B' => Some('8'),
+            _ if letter.is_alphanumeric() => letter.to_lowercase().next(),
+            _ => None,
+        };
+        Self {
+            shape: word.chars().filter_map(shape).collect(),
+            digits: word.chars().filter(char::is_ascii_digit).collect(),
+        }
+    }
+
+    fn is_sign(&self) -> bool {
+        self.shape.is_empty()
+    }
+
+    /// Whether it and the next one together are the other.
+    fn is_with(&self, next: &Self, other: &Self) -> bool {
+        other.shape.strip_prefix(&self.shape[..]) == Some(&next.shape[..])
+    }
+
+    /// Whether it may be the other one misread. A number or a lone letter is a name.
+    fn is_like(&self, other: &Self) -> bool {
+        let is_name =
+            |word: &Self| word.shape.len() == 1 || word.digits.len() * 2 >= word.shape.len();
+        let numbered = !self.digits.is_empty() && !other.digits.is_empty();
+        let long = self.shape.len().max(other.shape.len());
+        !is_name(self)
+            && !is_name(other)
+            && !(numbered && self.digits != other.digits)
+            && long <= 2_000
+            && distance(&self.shape, &other.shape) * 2 <= long
+    }
 }
 
 /// How many letters must change to turn one line into the other.
@@ -698,6 +769,61 @@ mod tests {
         assert!(is_misread("Option words", "Option w0rds"));
     }
 
+    #[test]
+    fn misread_lines_are_alike_and_other_ones_are_not() {
+        for (one, other) in [
+            ("This is a test", "Thisis a test"),
+            ("When I", "When l"),
+            ("• first of all", "e first of all"),
+            ("• first of all", "first of all"),
+            ("- a", "a"),
+            ("Total 1,234", "Total 1.234"),
+            ("Room 10", "Room l0"),
+            ("turn the corner", "turn the comer"),
+            ("words", "w0rds"),
+        ] {
+            assert!(is_alike(one, other) && is_alike(other, one), "{one}");
+        }
+        for (one, other) in [
+            ("Emergency contact name: Tom", "Emergency contact name: Ann"),
+            ("Known allergies to medicines: none", "Known allergies to medicines: latex"),
+            ("Patient takes blood thinners: yes", "Patient takes blood thinners: no"),
+            ("Emergency contact name: Tom", "Emergency contact name: Ann Lee"),
+            ("Emergency contact name: Tom", "Emergency contact name:"),
+            ("Option J", "Option K"),
+            ("Item 30", "Item 31"),
+            ("IMG_2015.jpg", "IMG_2016.jpg"),
+        ] {
+            assert!(!is_alike(one, other) && !is_alike(other, one), "{one}");
+        }
+    }
+
+    #[test]
+    fn a_misread_line_does_not_stop_going_on() {
+        for (one, other) in [("This is a test", "Thisis a test"), ("When I", "When l")] {
+            let mut text = numbered(1, 400);
+            text[50] = one.into();
+            let mut view = text.clone();
+            view[50] = other.into();
+            let rest = typed_after(&text[..200], &view).expect("goes on");
+            let typed = text[..200].join("\r\n") + &rest;
+            assert_eq!(typed, text.join("\r\n"));
+            assert!(same_lines(&view, &typed));
+            view.remove(51); // Beside a misread one, a line was missed.
+            assert!(typed_after(&text[..200], &view).is_some());
+            assert!(!same_lines(&view, &typed));
+        }
+    }
+
+    #[test]
+    fn readings_with_many_small_mistakes_are_still_compared() {
+        let left: Vec<_> = (0..200).map(|n| format!("When I count the lines {n}")).collect();
+        let right: Vec<_> = left.iter().map(|line| line.replace("I count", "lcount")).collect();
+        let mut half = left.clone();
+        half[..80].clone_from_slice(&right[..80]);
+        assert_eq!(compared(&left, &half, Goal::Check).changed, 80);
+    }
+
     /// Whether the check says that both have the same lines.
     fn same_lines(source: &[String], typed: &str) -> bool {
         let mut follower = Follower::new(typed, Goal::Check, usize::MAX);
@@ -736,7 +862,7 @@ mod tests {
 
     /// A filled form. Only the values differ from one person to the next.
     fn record(name: &str, born: &str, city: &str, blood: &str) -> Vec<String> {
-        let labels = "Clinic of the north;Patient record;Name: ;Born: ;Address;City: ;Phone at \
+        let labels = "Clinic of the north;Patient record;Emergency contact name: ;Born: ;Address;City: ;Phone at \
                       home;Phone at work;Insurance;Allergies: none;Blood group: ;Smoker: \
                       no;Medicines: none;Last visit;Next visit;Doctor in charge;Signature;End of \
                       record";
