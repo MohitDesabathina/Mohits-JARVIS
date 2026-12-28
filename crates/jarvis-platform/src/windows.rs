@@ -43,6 +43,7 @@ mod document;
 mod fonts;
 mod panes;
 mod screen;
+pub mod secrets;
 
 use crate::names::{Target, owns_window, target};
 

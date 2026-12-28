@@ -22,6 +22,9 @@ export interface Task {
   effect: string | null;
 }
 
+/** Whether requests go to NVIDIA first. "resting" means it failed a moment ago. */
+export type Online = "off" | "on" | "resting" | "refused";
+
 export interface Snapshot {
   phase: Phase;
   owner: string;
@@ -52,6 +55,9 @@ export const api = {
   /** The megabytes left to download before freer wording is understood. 0 means ready. */
   mind: () => invoke<number>("mind"),
   installMind: () => invoke<void>("install_mind"),
+  online: () => invoke<Online>("online"),
+  /** Keeps the key in Windows' own store. An empty one removes it. */
+  setOnlineKey: (key: string) => invoke<void>("set_online_key", { key }),
   stopDownload: () => invoke<void>("stop_download"),
   /** Hears and submits one request. False if nobody spoke or it was stopped. */
   listen: () => invoke<boolean>("listen"),

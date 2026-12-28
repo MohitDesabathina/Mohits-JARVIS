@@ -26,6 +26,7 @@ let data: Snapshot;
 let refuse: string | null;
 let downloadMb: number;
 let mindMb: number;
+let online: string;
 let hear: (submitted: boolean) => void;
 
 beforeEach(() => {
@@ -40,10 +41,12 @@ beforeEach(() => {
   refuse = null;
   downloadMb = 0;
   mindMb = 0;
+  online = "off";
   localStorage.clear();
   bridge.invoke.mockReset().mockImplementation((command: string) => {
     if (command === "snapshot") return Promise.resolve(data);
     if (command === "submit" && refuse) return Promise.reject(refuse);
+    if (command === "online") return Promise.resolve(online);
     if (command === "mind") return Promise.resolve(mindMb);
     if (command === "speech")
       return Promise.resolve({ language: "automatic", download_mb: downloadMb });
@@ -283,6 +286,23 @@ test("the AI is offered once, and stays available in Settings", async () => {
   fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
   await press("Download the AI (2.6 GB)");
   expect(bridge.invoke).toHaveBeenCalledWith("install_mind");
+});
+
+test("the NVIDIA key is saved, never shown again, and can be removed", async () => {
+  render(<App />);
+  fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
+  const field = await screen.findByLabelText("NVIDIA key");
+  expect(field).toHaveProperty("type", "password");
+  fireEvent.change(field, { target: { value: "nvapi-made-up" } });
+  online = "on";
+  await press("Save key");
+  expect(bridge.invoke).toHaveBeenCalledWith("set_online_key", { key: "nvapi-made-up" });
+  expect(field).toHaveProperty("value", "");
+  expect(await screen.findByText(/takes over by itself/)).toBeTruthy();
+  online = "off";
+  await press("Remove key");
+  expect(bridge.invoke).toHaveBeenCalledWith("set_online_key", { key: "" });
+  expect(await screen.findByText(/Without a key/)).toBeTruthy();
 });
 
 test("shows when it is working out what was meant", async () => {

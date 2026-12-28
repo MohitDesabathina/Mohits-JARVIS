@@ -11,6 +11,8 @@ Malware already running as Mohit is out of scope: it can do anything JARVIS can.
 | Someone else, or a video, speaks a command | The microphone is on only after a button or shortcut, and shows it. There is no speaker recognition: anyone nearby can be heard while it listens | No |
 | Misheard words do harm | Closing asks first; nothing can delete, buy or send | `tests/engine.rs` |
 | The language model suggests something harmful | It can only write commands of a closed list. Closing, reminders, searches, memories and questions for other apps ask first; apps must exist; "don't" is checked separately | `freer_wording_goes_through_the_same_rules` |
+| Private words reach NVIDIA | Only with a key saved, only requests the fixed patterns don't settle, and only their words. Common words for secrets, reminders and memories, and long numbers, stay here. Other personal words can still go | `it_sends_only_the_request…`, `private_words_stay_here` |
+| The NVIDIA key leaks | Windows Credential Manager holds it. It is sent only to NVIDIA's address over HTTPS, without following redirects, and never shown, logged or saved elsewhere | `a_secret_is_kept…` on Windows, `any_failure_rests_it…` |
 | A window's title carries a link or an instruction | Titles are only shown, as plain text, and never reach the language model | `it_says_what_is_open` |
 | Speech is recorded or leaked | Sound is held in memory and dropped; no code saves or sends it | By reading |
 | A changed model or library | Fixed address, size and SHA-256 | `only_the_expected_file_is_accepted` |

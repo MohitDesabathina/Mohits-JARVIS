@@ -64,12 +64,15 @@ keys.** So nothing can land in another window. Pressing and typing always ask, b
 button can send or delete. Only the exact name counts, in one window, once, and text goes
 only into an empty field. Terminals, password managers, ChatGPT and Claude are off limits.
 
-**An online language model may come first, with the one on the computer as the fallback.**
-Mohit asked for this on 2026-12-28 and allows only the words of a request to leave the
+**An online model at NVIDIA is asked first, and the one on the computer takes over.**
+Mohit chose this on 2026-12-28 and allows only the words of a request to leave the
 computer. On 49 made-up requests, Qwen 4 35B at NVIDIA got 48 right in about 0.9 s and
-Gemma on the computer 43 in 1.6 s. It isn't built: NVIDIA's free access is for tests only
-(trial terms of 2025-09-19, 1.2 and 1.4) and takes no personal information (4.3). Google's
-free Gemini access rules out consumer use. Mohit chooses between Groq and none.
+Gemma on the computer 43 in 1.6 s; 20 of them were first refused for coming too fast.
+After 5 seconds or any failure the computer's own model does the work, and NVIDIA is left
+alone for a minute. NVIDIA's free access is for tests only (trial terms of 2025-09-19, 1.2
+and 1.4) and takes no personal information (4.3). Mohit was told, and chose it over Groq,
+whose terms don't limit it to tests. So requests with common words for passwords,
+reminders and memories stay on the computer. That can't catch everything personal.
 
 **Closing an app always asks.** It can lose work. Opening one never does.
 

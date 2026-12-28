@@ -29,11 +29,15 @@ From Linux, check the Windows code with
   approved. Nothing a web page, file or other app says may start one.
 - An action runs at most once. After a crash it is reported, never repeated.
 - Report what was observed. If a result could not be confirmed, say so.
-- The language model on this computer only suggests one command from a closed list, for
+- A language model only suggests one command from a closed list, for
   words the fixed patterns don't settle. `from_command` reads it strictly. It never sees
   a window, page or file, and everything it suggests keeps the usual approvals.
 - When a reminder's time is in any doubt, ask. A wrong day is worse than a question.
-- JARVIS calls no online AI service. ChatGPT and Claude are apps it opens (Mohit,
+- Freer wording goes to one online model first, at NVIDIA, if Mohit saved a key (Mohit,
+  2026-12-28). It gets the words of that request and nothing else, never a window, file,
+  sound or memory. Whenever it fails, the model on the computer takes over. The key lives
+  only in the system's own store: never in code, logs, tests, the database or the window.
+- JARVIS calls no other online AI service. ChatGPT and Claude are apps it opens (Mohit,
   2026-12-27), and it never types into them, reads them, or touches their sign-ins.
 - Never read, copy or store credentials or a browser's cookies.
 - The microphone is on only while the window says Listening. Sound stays in memory,

@@ -26,6 +26,28 @@ pub fn has_free_memory(megabytes: u64) -> bool {
     }
 }
 
+/// A secret from the system's own store.
+pub fn secret(name: &str) -> Option<String> {
+    #[cfg(windows)]
+    return windows::secrets::read(name);
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+/// Saves a secret in the system's own store, or removes it.
+pub fn set_secret(name: &str, secret: Option<&str>) -> Result<(), String> {
+    #[cfg(windows)]
+    return windows::secrets::write(name, secret);
+    #[cfg(not(windows))]
+    {
+        let _ = (name, secret);
+        Err("I can't keep a key safely on this system yet.".into())
+    }
+}
+
 pub struct ThisComputer;
 
 impl Desktop for ThisComputer {

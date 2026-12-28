@@ -4,6 +4,8 @@
 //!
 //! The model is Gemma 4 E2B by Google (Apache 2.0), compressed by Unsloth.
 
+mod online;
+
 use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -21,6 +23,7 @@ use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
+pub use online::{Online, State};
 
 const MODEL: Download = Download {
     source: Source::DockerHub(

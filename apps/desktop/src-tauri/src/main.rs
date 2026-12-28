@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use jarvis_core::engine::{Engine, Interpreter, Snapshot, Understood};
 use jarvis_core::store::Store;
-use jarvis_mind::Mind;
-use jarvis_platform::{Awake, ThisComputer, has_free_memory};
+use jarvis_mind::{Mind, Online, State as OnlineState};
+use jarvis_platform::{Awake, ThisComputer, has_free_memory, secret, set_secret};
 use jarvis_voice::{Language, Progress, Voice};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
@@ -22,6 +22,8 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt as _, ShortcutState};
 const STOP_SHORTCUT: &str = "Ctrl+Alt+Backspace";
 const TALK_SHORTCUT: &str = "Ctrl+Alt+Space";
 const SPEECH: &str = "speech_language";
+/// The name of the NVIDIA key in the system's own store.
+const NVIDIA_KEY: &str = "Mohits-JARVIS NVIDIA key";
 const KEEP_AWAKE: &str = "keep_awake";
 /// Failed notices before the window opens instead.
 const MOST_NOTICES: usize = 5;
@@ -40,6 +42,21 @@ type Reply<T> = Result<T, String>;
 
 /// What Gemma needs while it works, in megabytes, with some to spare for other apps.
 const MIND_NEEDS: u64 = 3_500;
+
+/// The model at NVIDIA if there is a key for it, and the one on this computer whenever that
+/// one can't help.
+struct BothMinds {
+    online: Arc<Online>,
+    local: LocalMind,
+}
+impl Interpreter for BothMinds {
+    fn command(&self, text: &str, stopped: &dyn Fn() -> bool) -> Reply<Option<String>> {
+        if let Some(line) = self.online.command(text, stopped) {
+            return Ok(Some(line));
+        }
+        if stopped() { Ok(None) } else { self.local.command(text, stopped) }
+    }
+}
 
 struct LocalMind(Arc<Mind>);
 impl Interpreter for LocalMind {
@@ -188,6 +205,35 @@ async fn install_mind(
         Ok(())
     };
     async_runtime::spawn_blocking(install).await.map_err(told)?
+}
+
+/// Whether requests go to NVIDIA. The key itself never goes back to the window.
+#[tauri::command]
+fn online(online: State<'_, Arc<Online>>) -> &'static str {
+    match online.state() {
+        OnlineState::NoKey => "off",
+        OnlineState::Ready => "on",
+        OnlineState::Resting => "resting",
+        OnlineState::Refused => "refused",
+    }
+}
+
+/// Keeps a new key, or removes it if it is empty.
+#[tauri::command]
+fn set_online_key(online: State<'_, Arc<Online>>, key: String) -> Reply<()> {
+    let key = key.trim();
+    if key.is_empty() {
+        set_secret(NVIDIA_KEY, None)?;
+        online.set_key(None);
+        return Ok(());
+    }
+    let is_plain = key.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
+    if !key.starts_with("nvapi-") || !is_plain || key.len() > 200 {
+        return Err("That isn't an NVIDIA key. It starts with nvapi-.".into());
+    }
+    set_secret(NVIDIA_KEY, Some(key))?;
+    online.set_key(Some(key.into()));
+    Ok(())
 }
 
 #[tauri::command]
@@ -364,11 +410,11 @@ fn watch_reminders(app: AppHandle, engine: Arc<Engine>, mind: Arc<Mind>) {
     });
 }
 
-fn start_engine(app: &AppHandle, mind: Arc<Mind>) -> Startup {
+fn start_engine(app: &AppHandle, minds: BothMinds) -> Startup {
     let folder = app.path().app_local_data_dir().map_err(told)?;
     let store = Store::open(&folder, now_ms).map_err(told)?;
     let handle = app.clone();
-    Ok(Engine::new(store, Box::new(ThisComputer), Box::new(LocalMind(mind)), move || {
+    Ok(Engine::new(store, Box::new(ThisComputer), Box::new(minds), move || {
         let _ = handle.emit("changed", ()); // Fails only while the app is closing.
     }))
 }
@@ -377,7 +423,10 @@ fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let folder = app.path().app_local_data_dir().unwrap_or_default();
     let mind = Arc::new(Mind::new(folder.join("mind")));
     app.manage(Arc::clone(&mind));
-    let engine = start_engine(app.handle(), Arc::clone(&mind));
+    let online = Arc::new(Online::new(secret(NVIDIA_KEY)));
+    app.manage(Arc::clone(&online));
+    let minds = BothMinds { online, local: LocalMind(Arc::clone(&mind)) };
+    let engine = start_engine(app.handle(), minds);
     app.manage(engine.clone());
     let awake = engine.as_ref().ok().and_then(|engine| keep_awake(engine));
     app.manage::<KeptAwake>(Arc::new(Mutex::new(awake)));
@@ -483,9 +532,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             snapshot, submit, stop_all, stop, approve, speech, set_speech_language, install_speech,
-            mind, install_mind, stop_download, listen, finish_listening, set_owner, forget,
-            delete_reminder, clear_history, starts_with_computer, set_starts_with_computer,
-            keeps_awake, set_keeps_awake
+            mind, install_mind, online, set_online_key, stop_download, listen, finish_listening,
+            set_owner, forget, delete_reminder, clear_history, starts_with_computer,
+            set_starts_with_computer, keeps_awake, set_keeps_awake
         ])
         .run(tauri::generate_context!());
     if let Err(error) = result {

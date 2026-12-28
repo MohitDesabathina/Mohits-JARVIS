@@ -15,6 +15,7 @@ directive of 2026-12-28.
 | T6 | Independent review of T1 to T7 | 1 | PARTIAL | No open high findings. The third review confirmed 9 of 13 fixes and left 1 high and 4 medium; those are fixed with its own examples as tests. The review of T8 and the new wording found 1 high, 9 medium and 8 low; fixed, awaiting confirmation |
 | T7 | Voice: push to talk in English, Hindi and Telugu | 4 | BUILT | Mohit speaks 20 commands per language; 18 work, none does the wrong thing |
 | T14 | Language model on the computer | 1 | BUILT | 85% of new phrases in each language; under 3 s on Mohit's PC |
+| T7e | Freer wording through NVIDIA first, with the model on the computer as fallback | 4 | BUILT | Mohit's key works in the installed app, and a request still works with the network off |
 | T8 | UI Automation: read and use controls, takeover detection | 2 | PARTIAL: names, press, fill in and scroll are written; Hindi, Telugu and free wording for them, and Escape twice, are not | Fixture app; every action verified |
 | T9 | Workflow executor with approved steps, checks and limits | 3 | PLANNED | Never repeats an uncertain step; needs T8 |
 | T7d | Type one window's text into another | 5 | BUILT | 1 million lines on Mohit's PC in Windows 11 Notepad, every character checked |
@@ -47,7 +48,7 @@ about it was tested here.
 | Starting before the person stops speaking | Skydive | After T7 is proven with Mohit's voice |
 
 Out of reach for now: watching live video of the screen. It needs a large model on
-strong hardware or an online service, and Mohit chose AI on this computer only.
+strong hardware, or an online service that gets the screen, which Mohit doesn't allow.
 
 ## Known gaps
 

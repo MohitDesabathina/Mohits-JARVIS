@@ -13,6 +13,9 @@ It is under construction: `docs/PLAN.md` says what works.
 - It knows many everyday ways to ask for the things above. For freer wording it can use
   a language model that runs only on the computer: a free download of 2.6 GB, offered
   once and later found in Settings. It uses up to 4 GB of memory while it works.
+- With an NVIDIA key in Settings, a larger online model is asked first and the one on the
+  computer takes over whenever it fails. NVIDIA gets only the words of that request.
+  Its free access is for testing and allows no personal information.
 - "Ask ChatGPT ..." opens that app with the question copied. Press Ctrl+V there; the
   answer appears in that app.
 - Your data is in `%LOCALAPPDATA%\com.mohitdesabathina.jarvis` on Windows and
