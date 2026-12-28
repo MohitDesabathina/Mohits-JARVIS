@@ -80,6 +80,12 @@ strong hardware, or an online service that gets the screen, which Mohit doesn't 
   or if typing began below the source's first 3,000 lines and the place is out of view. Typing at the cursor hasn't run on Windows yet.
 - A lone return and a lone newline that meet where typing begins or ends become one line ending in
   Notepad++. That needs a text with old Mac line endings. The check then says that it differs.
+- Three rare cases of lines that are there twice without a word (last review of 0.6.2, all low): the
+  person typed on by hand and only the first of those lines match; a block that arrived late, a
+  change above it and a text that repeats itself; and a source of one line that has other text
+  right after it in the target.
+- JARVIS 0.6.1 used about a third of one processor core on Mohit's PC with nothing to do
+  (2026-12-28). The cause isn't known.
 - Typing begins exactly at the cursor, also when that is at the end of a line that has text. Then
   the first line joins that one.
 - From a picture, the right end of a line that is longer than all before it can be missed if
