@@ -8,11 +8,11 @@ use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use jarvis_download::{Download, Held, Source, told};
+use jarvis_download::{Download, Held, Source, sha256, told};
 use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
@@ -38,10 +38,18 @@ const PROMPT: &str = include_str!("prompt.txt");
 const GRAMMAR: &str = include_str!("grammar.gbnf");
 /// Room for the prompt, a request and a command.
 const CONTEXT: u32 = 2048;
-/// Longer than any request this is meant for. More would only be slower.
-const LONGEST: usize = 200;
+/// In tokens, longer than any request this is meant for. More would only be slower.
+const LONGEST: usize = 120;
+/// Tokens read between two looks at the clock and at Stop.
+const PIECE: usize = 32;
+/// Holds how many times in a row the model was opened without proving that it works. The
+/// library can end the whole app on a damaged file, and this is what remembers it.
+const TRYING: &str = "mind.trying";
+const MOST_TRIES: usize = 3;
+const STATE: &str = "mind.state";
 const MOST_TOKENS: usize = 64;
-/// The most that one request may take, model loading aside.
+/// The most that one request may wait for another, and then take. Opening the model comes on
+/// top: 2 to 3 seconds, or about 20 when its prepared state is missing or damaged.
 const LIMIT: Duration = Duration::from_secs(12);
 /// How long the model stays in memory after its last use.
 const REST: Duration = Duration::from_secs(5 * 60);
@@ -77,10 +85,17 @@ pub struct Mind {
     installing: Mutex<()>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    // A panic leaves a model that is only read, or none.
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+/// The value, unless another thread holds it. A panic leaves a model that is only read, or
+/// none, so either is still good.
+fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
+
+const DAMAGED: &str = "The language model is damaged. Please download it again.";
 
 /// The library is built for processors with these, so on any other it would crash.
 fn fits_this_processor() -> bool {
@@ -115,7 +130,7 @@ impl Mind {
 
     /// `progress` gets a percentage when it changes. Setting `stop` ends the download.
     pub fn install(&self, stop: &AtomicBool, progress: impl Fn(u8)) -> Result<(), String> {
-        let Ok(_only) = self.installing.try_lock() else {
+        let Some(_only) = try_lock(&self.installing) else {
             return Err("The language model is already downloading.".into());
         };
         fs::create_dir_all(&self.folder).map_err(told)?;
@@ -126,7 +141,10 @@ impl Mind {
                 progress(percent);
             }
         })?;
-        fs::write(self.folder.join(MARK), "").map_err(told)
+        let _ = fs::remove_file(self.folder.join(TRYING)); // It counts for the file before.
+        fs::write(self.folder.join(MARK), "").map_err(told)?;
+        // Prepares it now, so the first request doesn't wait for that.
+        self.command("hello", &|| stop.load(Ordering::SeqCst)).map(drop)
     }
 
     /// The command that `text` most likely means, or `None` if the model isn't installed
@@ -136,31 +154,64 @@ impl Mind {
         text: &str,
         stopped: &dyn Fn() -> bool,
     ) -> Result<Option<String>, String> {
-        if !self.is_installed() || !fits_this_processor() || text.chars().count() > LONGEST {
+        if !self.is_installed() || !fits_this_processor() {
             return Ok(None);
         }
-        let mut loaded = lock(&self.loaded); // One at a time: each uses every core.
-        if stopped() {
-            return Ok(None);
-        }
-        let mind = match loaded.as_mut() {
-            Some(mind) => mind,
-            None => loaded.insert(Loaded::new(&self.folder, stopped)?),
+        let start = Instant::now();
+        // One at a time: each uses every core.
+        let mut loaded = loop {
+            if stopped() || start.elapsed() > LIMIT {
+                return Ok(None);
+            }
+            if let Some(loaded) = try_lock(&self.loaded) {
+                break loaded;
+            }
+            thread::sleep(Duration::from_millis(20));
         };
-        let command = mind.command(text, stopped);
-        mind.used = Instant::now();
+        if loaded.is_some() {
+            return answer(&mut loaded, text, stopped);
+        }
+        self.prove_intact()?;
+        let opened = Loaded::new(&self.folder, stopped);
+        let command = opened.and_then(|mind| {
+            *loaded = mind;
+            answer(&mut loaded, text, stopped)
+        });
+        // The app is still here, so whatever came of it, the library didn't end it.
+        let _ = fs::remove_file(self.folder.join(TRYING)); // At worst, it is checked again.
         command
+    }
+
+    /// Notes that the model is about to be opened. If the last time never got to a first
+    /// answer, the app may have ended there, so it checks the whole file first.
+    fn prove_intact(&self) -> Result<(), String> {
+        let note = self.folder.join(TRYING);
+        let tries = fs::read(&note).map_or(0, |tries| tries.len());
+        if tries > 0 {
+            let _ = fs::remove_file(self.folder.join(STATE)); // It is made again.
+            if !MODEL.held.is_intact(&self.folder) {
+                let _ = fs::remove_file(self.folder.join(MODEL.held.name));
+                return Err(DAMAGED.into());
+            }
+        }
+        if tries >= MOST_TRIES {
+            let _ = fs::remove_file(self.folder.join(MARK)); // Then Settings offers it again.
+            return Err("The language model keeps failing on this computer, so I stopped using \
+                it. Settings can set it up again."
+                .into());
+        }
+        fs::write(&note, vec![b'.'; tries + 1]).map_err(broken)
     }
 
     /// Whether it holds its memory already. Busy counts too.
     pub fn is_loaded(&self) -> bool {
-        self.loaded.try_lock().map_or(true, |loaded| loaded.is_some())
+        try_lock(&self.loaded).is_none_or(|loaded| loaded.is_some())
     }
 
     /// Frees the memory if the model wasn't used for a while. Call it now and then.
     pub fn rest(&self) {
         // Busy means in use.
-        if let Ok(mut loaded) = self.loaded.try_lock()
+        if let Some(mut loaded) = try_lock(&self.loaded)
             && loaded.as_ref().is_some_and(|mind| mind.used.elapsed() > REST)
         {
             *loaded = None;
@@ -169,31 +220,32 @@ impl Mind {
 }
 
 impl Loaded {
-    fn new(folder: &Path, stopped: &dyn Fn() -> bool) -> Result<Self, String> {
+    /// `None` if it was stopped.
+    fn new(folder: &Path, stopped: &dyn Fn() -> bool) -> Result<Option<Self>, String> {
         let path = folder.join(MODEL.held.name);
-        let model = LlamaModel::load_from_file(backend()?, &path, &LlamaModelParams::default())
-            .map_err(|error| {
-                if !MODEL.held.is_intact(folder) {
-                    // Then it is offered for download again.
-                    let _ = fs::remove_file(&path);
-                    return "The language model is damaged. Please download it again.".into();
-                }
-                broken(error)
-            })?;
+        let model = LlamaModel::load_from_file(backend()?, &path, &LlamaModelParams::default());
+        let model = model.map_err(|error| {
+            if MODEL.held.is_intact(folder) {
+                return broken(error);
+            }
+            let _ = fs::remove_file(&path); // Then it is offered for download again.
+            DAMAGED.into()
+        })?;
         let system = format!("<|turn>system\n{PROMPT}<turn|>\n<|turn>user\n");
         let prompt = model.vocab().tokenize(system.as_bytes(), true, true);
-        let state = folder.join("mind.state");
-        let mut mind = Self { model, prompt, state, used: Instant::now() };
+        let mind = Self { model, prompt, state: folder.join(STATE), used: Instant::now() };
         // The state from an earlier version, or a damaged one, is made again.
-        let is_ready = {
+        let is_ready = mind.has_whole_state() && {
             let mut context = mind.context()?;
             mind.recall(&mut context)
         };
-        if !is_ready {
-            mind.study(stopped)?;
-        }
-        mind.used = Instant::now();
-        Ok(mind)
+        Ok((is_ready || mind.study(stopped)?).then_some(mind))
+    }
+
+    /// The library ends the app on a cut-off state, so its SHA-256 is kept beside it.
+    fn has_whole_state(&self) -> bool {
+        let noted = fs::read_to_string(self.state.with_extension("sha256"));
+        noted.is_ok_and(|noted| sha256(&self.state).is_ok_and(|hash| hash == noted))
     }
 
     fn context(&self) -> Result<LlamaContext<'_>, String> {
@@ -211,27 +263,22 @@ impl Loaded {
         read.is_ok_and(|(tokens, _)| tokens == self.prompt)
     }
 
-    /// Reads the prompt, which takes some seconds, and saves the state after it.
-    fn study(&self, stopped: &dyn Fn() -> bool) -> Result<(), String> {
+    /// Reads the prompt, which takes some seconds, and saves the state after it. False if it
+    /// was stopped.
+    fn study(&self, stopped: &dyn Fn() -> bool) -> Result<bool, String> {
         let mut context = self.context()?;
         let mut batch = LlamaBatch::new(CONTEXT as usize, 1);
-        let mut position = 0;
-        for piece in self.prompt.chunks(64) {
-            if stopped() {
-                return Err("Stopped.".into());
-            }
-            batch.clear();
-            for token in piece {
-                batch.add(*token, position, &[0], false).map_err(broken)?;
-                position += 1;
-            }
-            context.decode(&mut batch).map_err(broken)?;
+        if !read(&mut context, &mut batch, &self.prompt, 0, stopped)? {
+            return Ok(false);
         }
-        context.state_seq_save_file(&self.state, 0, &self.prompt).map(drop).map_err(broken)
+        let sum = self.state.with_extension("sha256");
+        let _ = fs::remove_file(&sum); // A new state never goes with an old sum.
+        context.state_seq_save_file(&self.state, 0, &self.prompt).map_err(broken)?;
+        fs::write(sum, sha256(&self.state).map_err(broken)?).map_err(broken)?;
+        Ok(true)
     }
 
     fn command(&self, text: &str, stopped: &dyn Fn() -> bool) -> Result<Option<String>, String> {
-        let start = Instant::now();
         let mut context = self.context()?;
         if !self.recall(&mut context) {
             return Err(broken("its prepared state can't be read"));
@@ -240,21 +287,22 @@ impl Loaded {
         // The person's words are never read as the model's own control marks.
         let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut tokens = vocabulary.tokenize(words.as_bytes(), false, false);
+        if tokens.len() > LONGEST {
+            return Ok(None);
+        }
         tokens.extend(vocabulary.tokenize(b"<turn|>\n<|turn>model\n", false, true));
         let mut position = i32::try_from(self.prompt.len()).map_err(broken)?;
         let mut batch = LlamaBatch::new(CONTEXT as usize, 1);
-        for (index, token) in tokens.iter().enumerate() {
-            let is_last = index + 1 == tokens.len();
-            batch.add(*token, position, &[0], is_last).map_err(broken)?;
-            position += 1;
+        if !read(&mut context, &mut batch, &tokens, position, stopped)? {
+            return Ok(None);
         }
-        context.decode(&mut batch).map_err(broken)?;
+        position += i32::try_from(tokens.len()).map_err(broken)?;
         let grammar = LlamaSampler::grammar(&self.model, GRAMMAR, "root").map_err(broken)?;
         // Always the likeliest token, so the same words always give the same command.
         let mut sampler = LlamaSampler::chain_simple([grammar, LlamaSampler::greedy()]);
         let mut bytes = Vec::new();
         for _ in 0..MOST_TOKENS {
-            if stopped() || start.elapsed() > LIMIT {
+            if stopped() {
                 return Ok(None);
             }
             let token = sampler.sample(&context, -1);
@@ -273,6 +321,44 @@ impl Loaded {
         let line = String::from_utf8_lossy(&bytes);
         Ok(line.lines().next().map(|line| line.trim().to_string()).filter(|line| !line.is_empty()))
     }
+}
+
+/// `None` if there is no model, because opening it was stopped.
+fn answer(
+    loaded: &mut Option<Loaded>,
+    text: &str,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Option<String>, String> {
+    let Some(mind) = loaded else { return Ok(None) };
+    let start = Instant::now();
+    let command = mind.command(text, &|| stopped() || start.elapsed() > LIMIT);
+    mind.used = Instant::now();
+    command
+}
+
+/// Reads tokens into the context, from `position` on. False if it was stopped.
+fn read(
+    context: &mut LlamaContext<'_>,
+    batch: &mut LlamaBatch<'_>,
+    tokens: &[LlamaToken],
+    mut position: i32,
+    stopped: &dyn Fn() -> bool,
+) -> Result<bool, String> {
+    let pieces = tokens.chunks(PIECE).count();
+    for (index, piece) in tokens.chunks(PIECE).enumerate() {
+        if stopped() {
+            return Ok(false);
+        }
+        batch.clear();
+        for (nth, token) in piece.iter().enumerate() {
+            // Only the very last one is asked what comes next.
+            let is_last = index + 1 == pieces && nth + 1 == piece.len();
+            batch.add(*token, position, &[0], is_last).map_err(broken)?;
+            position += 1;
+        }
+        context.decode(batch).map_err(broken)?;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -305,5 +391,41 @@ mod tests {
             assert!(told.is_err_and(|error| error.contains("damaged")));
             assert!(!path.exists());
         }
+    }
+
+    #[test]
+    fn a_model_that_ended_the_app_is_checked_before_the_next_try() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let path = folder.path().join(MODEL.held.name);
+        fs::File::create(&path).expect("made").set_len(MODEL.held.size).expect("sized");
+        let mind = Mind::new(folder.path().into());
+        assert_eq!(mind.prove_intact(), Ok(()), "the first try needs no slow check");
+        assert_eq!(mind.prove_intact(), Err(DAMAGED.into()));
+        assert!(!path.exists());
+    }
+
+    /// Needs the real model: `JARVIS_MIND=FOLDER cargo test --release -p jarvis-mind --
+    /// --ignored`.
+    #[test]
+    #[ignore = "needs the 2.6 GB model"]
+    fn a_damaged_state_is_made_again() {
+        let folder = PathBuf::from(std::env::var("JARVIS_MIND").expect("a folder"));
+        let ask = || {
+            Mind::new(folder.clone())
+                .command("fire up the calculator", &|| false)
+                .map(|line| line.map(|line| line.to_lowercase()))
+        };
+        assert_eq!(ask(), Ok(Some("open calculator".into())));
+        let state = folder.join(STATE);
+        let whole = fs::read(&state).expect("a state");
+        for length in [whole.len() / 2, whole.len() - 10, 0] {
+            fs::write(&state, &whole[..length]).expect("cut");
+            assert_eq!(ask(), Ok(Some("open calculator".into())));
+        }
+        assert!(!folder.join(TRYING).exists());
+        let start = Instant::now();
+        let long = "ꙮ༒ⵣ".repeat(60);
+        let _ = Mind::new(folder.clone()).command(&long, &|| false).expect("no failure");
+        assert!(start.elapsed() < LIMIT + Duration::from_secs(4));
     }
 }

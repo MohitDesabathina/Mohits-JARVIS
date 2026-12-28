@@ -82,7 +82,9 @@ pub fn run(action: &Action, stop: &AtomicBool) -> Done {
         Action::Volume(change) => volume(*change),
         Action::Search(query) => search(query),
         Action::Ask { assistant, question } => ask(*assistant, question),
-        Action::Remind { .. } => Err("Reminders aren't set by Windows.".into()),
+        Action::Remind { .. } | Action::Remember(_) | Action::Suggested(_) => {
+            Err("The engine does this itself.".into())
+        }
         Action::Retype(from) => panes::retype(*from, stop),
     }
 }

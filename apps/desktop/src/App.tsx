@@ -47,6 +47,7 @@ export function App() {
     try {
       const next = await api.snapshot();
       if (turn === loads.current) setData(next); // An older reply must not replace a newer one.
+      setMindMb(await api.mind()); // A damaged model is offered again.
     } catch (error) {
       setProblem(String(error));
     }
@@ -94,11 +95,6 @@ export function App() {
     [],
   );
 
-  const loadMind = useCallback(
-    () => api.mind().then(setMindMb, (error: unknown) => setProblem(String(error))),
-    [],
-  );
-
   const talk = useCallback(async () => {
     if (micOn.current) {
       act(api.finishListening()); // A second press means "that's all".
@@ -133,8 +129,7 @@ export function App() {
 
   useEffect(() => {
     loadSpeech();
-    loadMind();
-  }, [loadSpeech, loadMind]);
+  }, [loadSpeech]);
 
   useEffect(() => {
     const events = [
@@ -161,7 +156,7 @@ export function App() {
     const [work, reload] =
       what === "speech"
         ? [api.installSpeech().then(() => setOffer(false)), loadSpeech]
-        : [api.installMind(), loadMind];
+        : [api.installMind(), load];
     act(
       work.finally(() => {
         setDownload(null);

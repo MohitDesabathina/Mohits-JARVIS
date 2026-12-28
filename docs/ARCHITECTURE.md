@@ -90,7 +90,7 @@ only after the browser has said again that it isn't an assistant's.
 | Nobody speaks for 8 seconds | It stops listening and says it heard nothing |
 | Speech never pauses | It ends after 28.8 seconds and uses what it has |
 | Download cut off or changed | Refused; it is not marked as installed |
-| The language model is missing, slow, damaged or wrong | JARVIS falls back to its fixed phrases after 12 seconds at most; a wrong suggestion still asks before closing or reminding |
+| The language model is missing, slow, damaged or wrong | Each request gives up after 12 seconds and says so if the model failed. Opening the model comes on top: 2 to 3 seconds, or about 20 after an update of its instructions or a damaged state. A wrong suggestion asks before it closes, reminds, searches, remembers or asks another app |
 | Little free memory | The language model isn't loaded |
 | A download stands still for a minute | It ends with a message |
 | Words misheard | An unknown request is answered with help; closing an app still asks |

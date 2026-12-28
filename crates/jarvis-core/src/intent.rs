@@ -59,6 +59,10 @@ pub enum Action {
         /// Milliseconds since 1970.
         at: i64,
     },
+    /// Something to remember that the language model suggested.
+    Remember(String),
+    /// Something harmless when asked for, but that the language model only guessed at.
+    Suggested(Box<Action>),
 }
 
 /// Always with the day, so a wrong one is noticed.
@@ -80,7 +84,7 @@ impl Action {
     /// Closing can lose unsaved work, and a doubtful time can be wrong, so both wait for a yes.
     pub fn needs_approval(&self) -> bool {
         match self {
-            Self::Close(_) | Self::Remind { .. } => true,
+            Self::Close(_) | Self::Remind { .. } | Self::Remember(_) | Self::Suggested(_) => true,
             Self::Open(_)
             | Self::Show(_)
             | Self::Volume(_)
@@ -104,6 +108,8 @@ impl Action {
                 from.name(),
                 from.other().name()
             ),
+            Self::Remember(fact) => format!("Remember this: {fact}"),
+            Self::Suggested(action) => action.describe(),
             Self::Remind { text, at } => format!("Remind you {}: {text}", local_time(*at)),
             Self::Volume(Volume::Set(level)) => format!("Set the volume to {level}%"),
             Self::Volume(Volume::Up) => "Turn the volume up".into(),
@@ -418,22 +424,33 @@ fn holds_a_gap(text: &str) -> bool {
     })
 }
 
-/// Whether what is left of a reminder may still say when, as in "at 5:30 to call Sam" or
-/// "before the show". Nobody can list every wording, so a reminder in doubt is asked about.
-pub(crate) fn may_say_when(words: &[&str], is_number: impl Fn(&str) -> bool) -> bool {
-    const BEFORE_A_TIME: &str = " on at by the from since till until around ";
-    const AFTER_A_TIME: &str = " to and or that at in on for \u{0915}\u{094b} ko \u{0928} \
-        \u{0c28} na se tak \u{0938}\u{0947} \u{0924}\u{0915} ";
-    const RELATIVE: &str = " before after until till prior ";
+/// Whether what is left of a reminder may still say when, as in "pay rent twenty fifth" or
+/// "before the show". Nobody can list every wording, so a reminder is set at once only if
+/// nothing in it looks like a time, and asked about otherwise.
+fn may_say_when(what: &str, time_first: bool) -> bool {
+    const TIMES: &str = " before after until till prior from since starting by around alternate \
+        other next last following morning mornings afternoon afternoons evening evenings night \
+        nights noon midday midnight weekend weekends xmas eve later hour hours minute minutes ";
+    // With the time first, as in "at 6 pm to look at 20 photos", the rest is what to do.
+    const REPEATS: &str = " until till from since starting onwards alternate every each ";
+    let what = what.to_ascii_lowercase();
+    let words: Vec<_> = what
+        .split([' ', '-', ','])
+        .map(|word| word.trim_matches(['.', '\'', '"', '(', ')']))
+        .filter(|word| !word.is_empty())
+        .collect();
     let listed = |list: &str, word: &str| list.contains(&format!(" {word} "));
+    let is_number = |word: &str| {
+        word.contains(|c: char| c.is_ascii_digit())
+            || word != "one" && small_number(word).is_some()
+            || listed(ORDINALS, word)
+    };
     words.iter().enumerate().any(|(index, word)| {
-        let is_time = word.contains(':') && word.starts_with(char::is_numeric);
-        let neighbour = |at: Option<usize>| at.and_then(|at| words.get(at));
-        let is_unclear = || {
-            neighbour(index.checked_sub(1)).is_some_and(|word| listed(BEFORE_A_TIME, word))
-                || neighbour(Some(index + 1)).is_none_or(|word| listed(AFTER_A_TIME, word))
-        };
-        listed(RELATIVE, word) || is_time || is_number(word) && is_unclear()
+        if time_first {
+            let is_date = *word == "on" && words[index + 1..].iter().take(2).any(|w| is_number(w));
+            return is_date || listed(REPEATS, word);
+        }
+        is_number(word) || listed(TIMES, word)
     })
 }
 
@@ -529,11 +546,7 @@ fn parse_reminder(rest: &str, now: &Zoned) -> Option<Intent> {
         }
         let text = strip(what, &["to ", "that "]).unwrap_or(what.trim());
         let at = moment(&when.trim().to_ascii_lowercase(), what, now)?;
-        let lower = what.to_ascii_lowercase();
-        let words: Vec<_> =
-            lower.split_whitespace().map(|word| word.trim_matches([',', '.'])).collect();
-        let is_number = |word: &str| word != "one" && small_number(word).is_some();
-        (!text.is_empty()).then(|| remind(text, at, !time_first && may_say_when(&words, is_number)))
+        (!text.is_empty()).then(|| remind(text, at, may_say_when(what, time_first)))
     };
     if let Some(split) = rest.find(" to ")
         && let Some(intent) = build(&rest[split + 1..], &rest[..split], true)
@@ -814,8 +827,18 @@ pub(crate) fn from_command(command: &str, heard: &str, now: &Zoned) -> Option<In
             .filter(|level| *level <= 100)
             .map(Volume::Set),
     };
+    // "Don't open Chrome", also in Telugu, where the verb itself says so: "teravaku". What
+    // only asks the person needs no such care.
     let lower = heard.to_lowercase();
     let says = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    let not = [
+        "don't", "don\u{2019}t", "do not", "dont ", "never ", " mat ", "\u{092e}\u{0924}",
+        "\u{0c35}\u{0c26}\u{0c4d}\u{0c26}\u{0c41}", "vaddu", "oddu",
+    ];
+    let no = [" not ", " nahi", "\u{0928}\u{0939}\u{0940}", " no "];
+    let last = lower.trim_end_matches(['.', '!', '?', ' ']).rsplit(' ').next().unwrap_or_default();
+    let ends_in_no = last == "mat" || last.ends_with("aku") || last.ends_with("\u{0c15}\u{0c41}");
+    let refuses = says(&not) || ends_in_no;
     let act = if let Some(change) = change {
         Action::Volume(change)
     } else if let Some(name) = name("open ") {
@@ -843,15 +866,23 @@ pub(crate) fn from_command(command: &str, heard: &str, now: &Zoned) -> Option<In
                 if command == "time" { "what time is it" } else { "what's the date" },
                 now,
             ),
-            _ if after("search ").is_some() => Some(Intent::Act(Action::Search(heard.into()))),
-            _ if after("remember: ").is_some() => Some(Intent::Remember(heard.into())),
+            // These would send the words out or keep them, so the person decides.
+            _ if refuses => None,
+            _ if after("search ").is_some() => suggested(Action::Search(heard.into())),
+            _ if after("remember: ").is_some() => Some(Intent::Act(Action::Remember(heard.into()))),
             _ => suggested_reminder(command, now),
         };
     };
-    // "Don't open Chrome". What waits for a yes needs no such care.
-    let refuses =
-        ["don't", "don\u{2019}t", "do not", "dont ", "never ", " mat ", "मत", "వద్దు", "vaddu"];
-    (!says(&refuses)).then_some(Intent::Act(act))
+    // "I can't hear it, nahi" may be about the sound, which is easy to turn back.
+    let refuses = refuses || !matches!(act, Action::Volume(_)) && says(&no);
+    if refuses {
+        return None;
+    }
+    if matches!(act, Action::Ask { .. }) { suggested(act) } else { Some(Intent::Act(act)) }
+}
+
+fn suggested(action: Action) -> Option<Intent> {
+    Some(Intent::Act(Action::Suggested(Box::new(action))))
 }
 
 /// "remind in 10 minutes: tea" or "remind tomorrow 8:00 am: meeting".
@@ -1031,10 +1062,6 @@ mod tests {
                 "remind me to buy Friday's cake tomorrow at 9am", "buy Friday's cake",
                 "2026-12-28T09:00",
             ),
-            (
-                "remind me to buy 2 cakes on the way at 6pm", "buy 2 cakes on the way",
-                "2026-12-27T18:00",
-            ),
             ("remind me to call Sam at 18:15", "call Sam", "2026-12-27T18:15"),
             ("don't forget to call mom at 9 pm", "call mom", "2026-12-27T21:00"),
             ("remember to call mom at 6 pm", "call mom", "2026-12-27T18:00"),
@@ -1061,6 +1088,28 @@ mod tests {
             ("remind me at 5:30 to call Sam at 6 pm", "at 5:30 to call Sam", "2026-12-27T18:00"),
             ("remind me at 5 to call Sam at 6 pm", "at 5 to call Sam", "2026-12-27T18:00"),
             ("remind me before my flight at 6 pm", "before my flight", "2026-12-27T18:00"),
+            (
+                "remind me to buy 2 cakes on the way at 6pm", "buy 2 cakes on the way",
+                "2026-12-27T18:00",
+            ),
+            (
+                "remind me to pay rent twenty fifth at 6 pm", "pay rent twenty fifth",
+                "2026-12-27T18:00",
+            ),
+            (
+                "remind me to pay rent on Twenty-Five at 9 am", "pay rent on Twenty-Five",
+                "2026-12-28T09:00",
+            ),
+            ("remind me to pay rent on 25.12 at 9am", "pay rent on 25.12", "2026-12-28T09:00"),
+            ("remind me to call Xmas morning at 9 am", "call Xmas morning", "2026-12-28T09:00"),
+            (
+                "remind me to water plants on alternate evenings at 6 pm",
+                "water plants on alternate evenings", "2026-12-27T18:00",
+            ),
+            (
+                "remind me at 6 pm to take medicine till the 25", "take medicine till the 25",
+                "2026-12-27T18:00",
+            ),
             (
                 "remind me a few minutes before the call at 6 pm", "a few minutes before the call",
                 "2026-12-27T18:00",
@@ -1124,15 +1173,29 @@ mod tests {
         assert_eq!(read("", ""), None);
         assert_eq!(
             read("remember: a car", "my car is on level 4, keep it in mind"),
-            Some(Intent::Remember("my car is on level 4, keep it in mind".into())),
+            act(Action::Remember("my car is on level 4, keep it in mind".into())),
             "the person's own words are kept"
         );
         assert_eq!(
             read("search x", "biryani recipe wanted"),
-            Some(search("biryani recipe wanted"))
+            act(Action::Suggested(Box::new(Action::Search("biryani recipe wanted".into()))))
         );
+        for (command, heard) in [
+            ("search x", "never mind looking up divorce lawyers"),
+            ("remember: x", "don't save that I was late"),
+            ("open Chrome", "chrome teravaku"),
+            ("open Chrome", "chrome open cheyyaku"),
+            ("open Chrome", "క్రోమ్ తెరవకు"),
+            ("open Chrome", "chrome kholna mat"),
+            ("open Chrome", "मुझे क्रोम नहीं चाहिए"),
+        ] {
+            assert_eq!(read(command, heard), None, "{heard}");
+        }
         // The model named the wrong one, or nobody named one.
-        let ask = |assistant| act(Action::Ask { assistant, question: "a haiku".into() });
+        let ask = |assistant| {
+            let ask = Action::Ask { assistant, question: "a haiku".into() };
+            act(Action::Suggested(Box::new(ask)))
+        };
         assert_eq!(
             read("claude: a haiku", "get ChatGPT to write a haiku"),
             ask(Assistant::ChatGpt)

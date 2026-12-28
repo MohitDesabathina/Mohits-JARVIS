@@ -74,12 +74,13 @@ impl Desktop for Computer {
 /// Suggests what a test scripted, after a wait if `slow_thinking` is set.
 struct Thinker(Arc<Seen>);
 impl Interpreter for Thinker {
-    fn command(&self, text: &str, stopped: &dyn Fn() -> bool) -> Option<String> {
+    fn command(&self, text: &str, stopped: &dyn Fn() -> bool) -> Result<Option<String>, String> {
         self.0.thought.lock().expect("thoughts").push(text.into());
         while self.0.slow_thinking.load(Ordering::SeqCst) && !stopped() {
             thread::sleep(Duration::from_millis(2));
         }
-        Some(self.0.suggestion.lock().expect("a suggestion").clone())
+        let line = self.0.suggestion.lock().expect("a suggestion").clone();
+        if line == "broken" { Err("The model is damaged.".into()) } else { Ok(Some(line)) }
     }
 }
 
@@ -341,7 +342,30 @@ fn freer_wording_goes_through_the_same_rules() {
     assert!(task.answer.expect("an answer").contains("don't know how"));
     suggest("delete everything");
     assert!(world.say("clean it all up").answer.expect("an answer").contains("didn't understand"));
+    // Nothing private leaves the computer or is kept on a guess.
+    suggest("search rash");
+    assert_eq!(world.say("I have a rash on my leg").state, "awaiting_approval");
+    world.say("no");
+    suggest("remember: diabetes");
+    assert_eq!(world.say("my doctor says I have diabetes").state, "awaiting_approval");
+    world.say("no");
+    suggest("check wife");
+    world.say("my wife is still in the other room");
+    assert!(world.engine.snapshot().expect("one").memories.is_empty());
     assert_eq!(world.actions().len(), 1);
+    suggest("remember: car");
+    world.say("the car is on level 4, keep it in mind");
+    world.say("yes");
+    assert_eq!(world.engine.snapshot().expect("one").memories.len(), 1);
+    suggest("search biryani");
+    world.say("a good biryani recipe would be great");
+    world.say("yes");
+    let search = Action::Search("a good biryani recipe would be great".into());
+    assert_eq!(world.actions()[1..], [search]);
+    suggest("broken");
+    assert!(world.say("fetch it").answer.expect("an answer").starts_with("The model is damaged."));
+    suggest("none");
+    assert!(world.say("switch to dark mode").answer.expect("one").contains("don't know how"));
     // Clear requests and plain questions never wait for it.
     let before = world.seen.thought.lock().expect("thoughts").len();
     world.say("open chrome");

@@ -23,6 +23,8 @@ const STOP_SHORTCUT: &str = "Ctrl+Alt+Backspace";
 const TALK_SHORTCUT: &str = "Ctrl+Alt+Space";
 const SPEECH: &str = "speech_language";
 const KEEP_AWAKE: &str = "keep_awake";
+/// Failed notices before the window opens instead.
+const MOST_NOTICES: usize = 5;
 const REMINDER_CHECK: Duration = Duration::from_secs(5);
 
 /// The engine, or why it could not start. The window shows the reason, because a
@@ -41,14 +43,17 @@ const MIND_NEEDS: u64 = 3_500;
 
 struct LocalMind(Arc<Mind>);
 impl Interpreter for LocalMind {
-    fn command(&self, text: &str, stopped: &dyn Fn() -> bool) -> Option<String> {
+    fn command(&self, text: &str, stopped: &dyn Fn() -> bool) -> Reply<Option<String>> {
         if !self.0.is_loaded() && !has_free_memory(MIND_NEEDS) {
-            eprintln!("too little free memory for the language model");
-            return None;
+            return if self.0.is_installed() {
+                Err("There isn't enough free memory to work out freer wording. Close an app, \
+                    or use a command I know."
+                    .into())
+            } else {
+                Ok(None)
+            };
         }
-        // Without it, JARVIS still knows its fixed phrases.
-        let line = self.0.command(text, stopped);
-        line.map_err(|error| eprintln!("{error}")).ok().flatten()
+        self.0.command(text, stopped)
     }
 }
 
@@ -323,6 +328,7 @@ fn announce(app: &AppHandle, text: &str) -> Reply<()> {
 
 fn watch_reminders(app: AppHandle, engine: Arc<Engine>, mind: Arc<Mind>) {
     thread::spawn(move || {
+        let mut failures = 0;
         loop {
             let due = engine.store().take_due();
             match due {
@@ -330,7 +336,12 @@ fn watch_reminders(app: AppHandle, engine: Arc<Engine>, mind: Arc<Mind>) {
                     for reminder in &due {
                         if let Err(error) = announce(&app, &reminder.text) {
                             eprintln!("a reminder could not be announced: {error}");
-                            if let Err(error) = engine.store().announce_again(reminder.id) {
+                            failures += 1;
+                            if failures > MOST_NOTICES {
+                                // The window lists it as due, so it isn't lost.
+                                failures = 0;
+                                show(&app);
+                            } else if let Err(error) = engine.store().announce_again(reminder.id) {
                                 eprintln!("and it can't be tried again: {error}");
                             }
                         }

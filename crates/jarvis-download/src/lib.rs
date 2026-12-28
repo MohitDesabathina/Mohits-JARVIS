@@ -31,12 +31,8 @@ impl Held {
     }
 
     pub fn is_intact(&self, folder: &Path) -> bool {
-        let hash = || {
-            let mut hash = Sha256::new();
-            io::copy(&mut File::open(folder.join(self.name))?, &mut hash)?;
-            io::Result::Ok(hex(hash))
-        };
-        self.has_its_size(folder) && hash().is_ok_and(|hash| hash == self.sha256)
+        self.has_its_size(folder)
+            && sha256(&folder.join(self.name)).is_ok_and(|hash| hash == self.sha256)
     }
 }
 
@@ -66,8 +62,8 @@ impl Download {
             return Ok(());
         }
         let part = folder.join(format!("{}.part", self.held.name));
-        let fetched =
-            self.source.open().and_then(|body| save(body, &self.held, &part, stop, progress));
+        let source = self.source;
+        let fetched = save(move || source.open(), &self.held, &part, stop, progress);
         if fetched.is_err() {
             let _ = fs::remove_file(&part); // Only wastes space if it stays.
         }
@@ -82,8 +78,10 @@ impl Source {
             .https_only(true)
             // The computer's own trusted certificates, as its browsers use.
             .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
+            // No limit on the whole: a slow connection may take hours, and `save` ends one
+            // that stands still. These end the thread that it leaves behind.
             .timeout_connect(Some(Duration::from_secs(20)))
-            .timeout_global(Some(Duration::from_secs(3 * 60 * 60)))
+            .timeout_recv_response(Some(STALLED))
             .build()
             .into();
         let reply = match self {
@@ -114,35 +112,49 @@ pub fn told(error: impl std::fmt::Display) -> String {
     format!("The download didn't work: {error}")
 }
 
+/// A file's SHA-256, as lower-case hex.
+pub fn sha256(path: &Path) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    io::copy(&mut File::open(path)?, &mut hash)?;
+    Ok(hex(hash))
+}
+
 fn hex(hash: Sha256) -> String {
     hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn save(
-    from: impl Read + Send + 'static,
+fn save<R: Read>(
+    open: impl FnOnce() -> Result<R, String> + Send + 'static,
     held: &Held,
     to: &Path,
     stop: &AtomicBool,
     progress: impl Fn(u64),
 ) -> Result<(), String> {
-    save_within(from, held, to, stop, progress, STALLED)
+    save_within(open, held, to, stop, progress, STALLED)
 }
 
-fn save_within(
-    mut from: impl Read + Send + 'static,
+fn save_within<R: Read>(
+    open: impl FnOnce() -> Result<R, String> + Send + 'static,
     held: &Held,
     to: &Path,
     stop: &AtomicBool,
     progress: impl Fn(u64),
     stalled: Duration,
 ) -> Result<(), String> {
-    // A read can't be interrupted, so it has its own thread. That thread ends when the
-    // connection does, or when nobody takes what it read.
-    let (give, pieces) = sync_channel::<io::Result<Vec<u8>>>(4);
+    // Neither connecting nor reading can be interrupted, so they have their own thread. It
+    // ends when the connection does, or when nobody takes what it read.
+    let (give, pieces) = sync_channel::<Result<Vec<u8>, String>>(4);
     thread::spawn(move || {
+        let mut from = match open() {
+            Ok(from) => from,
+            Err(error) => {
+                let _ = give.send(Err(error)); // Nobody may be waiting any more.
+                return;
+            }
+        };
         loop {
             let mut piece = vec![0; PIECE];
-            let read = from.read(&mut piece).map(|count| {
+            let read = from.read(&mut piece).map_err(told).map(|count| {
                 piece.truncate(count);
                 piece
             });
@@ -161,7 +173,7 @@ fn save_within(
             return Err("The download was stopped.".into());
         }
         let piece = match pieces.recv_timeout(CHECK) {
-            Ok(piece) => piece.map_err(told)?,
+            Ok(piece) => piece?,
             Err(RecvTimeoutError::Timeout) if last.elapsed() < stalled => continue,
             Err(_) => return Err(told("the connection stopped sending")),
         };
@@ -201,10 +213,10 @@ mod tests {
     fn only_the_expected_file_is_accepted() {
         let folder = tempfile::tempdir().expect("a folder");
         let to = folder.path().join("hello");
-        assert!(save(&b"hello"[..], &HELLO, &to, &go(), |_| ()).is_ok());
+        assert!(save(|| Ok(&b"hello"[..]), &HELLO, &to, &go(), |_| ()).is_ok());
         assert!(HELLO.is_intact(folder.path()));
         for wrong in [&b"hullo"[..], b"hel", b"hello there", b""] {
-            assert!(save(wrong, &HELLO, &to, &go(), |_| ()).is_err());
+            assert!(save(move || Ok(wrong), &HELLO, &to, &go(), |_| ()).is_err());
             assert!(!HELLO.is_intact(folder.path()));
         }
     }
@@ -224,10 +236,17 @@ mod tests {
         let to = folder.path().join("hello");
         let start = Instant::now();
         let soon = Duration::from_millis(300);
-        let stalled = save_within(Silent, &HELLO, &to, &go(), |_| (), soon);
+        let stalled = save_within(|| Ok(Silent), &HELLO, &to, &go(), |_| (), soon);
         assert!(stalled.is_err_and(|error| error.contains("stopped sending")));
-        let stopped = save(Silent, &HELLO, &to, &AtomicBool::new(true), |_| ());
+        let stopped = save(|| Ok(Silent), &HELLO, &to, &AtomicBool::new(true), |_| ());
         assert!(stopped.is_err_and(|error| error.contains("was stopped")));
+        // A server that accepts and never answers.
+        let never = || -> Result<Silent, String> {
+            thread::sleep(Duration::from_secs(30));
+            Ok(Silent)
+        };
+        let silent = save_within(never, &HELLO, &to, &go(), |_| (), soon);
+        assert!(silent.is_err_and(|error| error.contains("stopped sending")));
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 }

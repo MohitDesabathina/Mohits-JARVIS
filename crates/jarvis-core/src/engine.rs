@@ -30,9 +30,14 @@ pub trait Desktop: Send + Sync {
     fn app_called(&self, name: &str) -> Option<String>;
 }
 
-/// Turns freer wording into one command, or `None` if it can't. `stopped` ends it early.
+/// Turns freer wording into one command, or `None` if it can't. An error is
+/// worded for the person. `stopped` ends it early.
 pub trait Interpreter: Send + Sync {
-    fn command(&self, text: &str, stopped: &dyn Fn() -> bool) -> Option<String>;
+    fn command(
+        &self,
+        text: &str,
+        stopped: &dyn Fn() -> bool,
+    ) -> std::result::Result<Option<String>, String>;
 }
 
 /// Requests that may wait for the interpreter at once.
@@ -211,31 +216,49 @@ impl Engine {
         result
     }
 
+    /// Whether a name means something on this computer.
+    fn is_known(&self, name: &str) -> bool {
+        self.desktop.app_called(name).is_some()
+            || self.desktop.open_windows(Some(name)).is_ok_and(|windows| !windows.is_empty())
+    }
+
     /// Asks the interpreter about words that the fixed patterns didn't settle.
     fn interpret(&self, text: &str, intent: Intent, stops: u64) -> Intent {
+        let intent = match intent {
+            // "Switch to dark mode" isn't about an app.
+            Intent::Act(Action::Show(name)) if !self.is_known(&name) => {
+                Intent::Unknown(text.trim().into())
+            }
+            other => other,
+        };
         if !matches!(intent, Intent::Unknown(_)) && !may_be_a_request(text, &intent) {
             return intent;
         }
-        if self.thinking.fetch_add(1, Ordering::SeqCst) < MOST_THINKING {
-            (self.changed)();
-        }
-        let is_too_many = self.thinking.load(Ordering::SeqCst) > MOST_THINKING;
-        let work = AssertUnwindSafe(|| {
-            self.interpreter.command(text, &|| self.stops() != stops).as_deref().and_then(|line| {
-                let intent = from_command(line, text, &Zoned::now())?;
-                // A made-up app is worse than a question.
-                let is_known = match &intent {
-                    Intent::Act(Action::Open(name) | Action::Show(name) | Action::Close(name)) => {
-                        self.desktop.app_called(name).is_some()
-                    }
-                    _ => true,
-                };
-                is_known.then_some(intent)
-            })
+        let is_too_many = self.thinking.fetch_add(1, Ordering::SeqCst) >= MOST_THINKING;
+        (self.changed)();
+        let work = AssertUnwindSafe(|| -> std::result::Result<_, String> {
+            let line = self.interpreter.command(text, &|| self.stops() != stops)?;
+            let found = line.and_then(|line| from_command(&line, text, &Zoned::now()));
+            // A made-up app is worse than a question.
+            Ok(found.filter(|intent| match intent {
+                Intent::Act(Action::Open(name) | Action::Show(name) | Action::Close(name))
+                | Intent::Look { app: Some(name), .. } => self.is_known(name),
+                _ => true,
+            }))
         });
-        let suggested = if is_too_many { None } else { catch_unwind(work).unwrap_or_default() };
+        let suggested = if is_too_many {
+            Ok(None)
+        } else {
+            catch_unwind(work).unwrap_or_else(|_| Err("I couldn't think that through.".into()))
+        };
         self.thinking.fetch_sub(1, Ordering::SeqCst);
-        suggested.unwrap_or(intent)
+        match suggested {
+            Ok(Some(suggestion)) => suggestion,
+            Err(reason) if matches!(intent, Intent::Unknown(_)) => {
+                Intent::Say(format!("{reason}\n\n{HELP}"))
+            }
+            Ok(None) | Err(_) => intent,
+        }
     }
 
     fn dispatch(self: &Arc<Self>, text: &str, intent: Intent, stops: u64) -> Result<()> {
@@ -422,11 +445,17 @@ impl Engine {
         if stop.load(Ordering::Relaxed) {
             return Outcome::Cancelled(None);
         }
-        if let Action::Remind { text, at } = action {
-            return match self.remind(text, *at) {
-                Ok(answer) => Outcome::Succeeded(answer),
-                Err(error) => Outcome::Failed(error.to_string()),
-            };
+        let action = if let Action::Suggested(action) = action { action } else { action };
+        let kept = match action {
+            Action::Remind { text, at } => Some(self.remind(text, *at)),
+            Action::Remember(fact) => {
+                let saved = self.store().remember(fact);
+                Some(saved.map(|_| format!("I'll remember: {fact}")))
+            }
+            _ => None,
+        };
+        if let Some(kept) = kept {
+            return kept.map_or_else(|e| Outcome::Failed(e.to_string()), Outcome::Succeeded);
         }
         match self.desktop.run(action, stop) {
             Ok(seen) => Outcome::Succeeded(seen),
@@ -466,11 +495,12 @@ impl Engine {
             running.len()
         };
         self.stops.fetch_add(1, Ordering::SeqCst);
+        let thinking = self.thinking.load(Ordering::SeqCst);
         signal(); // At once, and even if the store is busy or its disk fails.
         let stopped = {
             // Nothing can start while this holds the store, so nothing is missed.
             let mut store = self.store();
-            signal() + store.cancel_idle(None, "You stopped everything.")?
+            thinking + signal() + store.cancel_idle(None, "You stopped everything.")?
         };
         (self.changed)();
         Ok(stopped)
