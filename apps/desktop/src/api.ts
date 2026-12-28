@@ -2,7 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
-export type Phase = "idle" | "executing" | "awaiting_approval";
+export type Phase = "idle" | "thinking" | "executing" | "awaiting_approval";
 export type Language = "automatic" | "english" | "hindi" | "telugu";
 
 export interface Task {
@@ -21,6 +21,9 @@ export interface Task {
   created_at: number;
   effect: string | null;
 }
+
+/** Whether requests go to NVIDIA first. "resting" means it failed a moment ago. */
+export type Online = "off" | "on" | "resting" | "refused";
 
 export interface Snapshot {
   phase: Phase;
@@ -49,6 +52,13 @@ export const api = {
   speech: () => invoke<Speech>("speech"),
   setSpeechLanguage: (language: Language) => invoke<void>("set_speech_language", { language }),
   installSpeech: () => invoke<void>("install_speech"),
+  /** The megabytes left to download before freer wording is understood. 0 means ready. */
+  mind: () => invoke<number>("mind"),
+  installMind: () => invoke<void>("install_mind"),
+  online: () => invoke<Online>("online"),
+  /** Keeps the key in Windows' own store. An empty one removes it. */
+  setOnlineKey: (key: string) => invoke<void>("set_online_key", { key }),
+  stopDownload: () => invoke<void>("stop_download"),
   /** Hears and submits one request. False if nobody spoke or it was stopped. */
   listen: () => invoke<boolean>("listen"),
   finishListening: () => invoke<void>("finish_listening"),
@@ -68,5 +78,5 @@ export const api = {
   onHearing: (handler: (level: number | null) => void) =>
     listen<number | null>("hearing", (event) => handler(event.payload)),
   onDownload: (handler: (percent: number) => void) =>
-    listen<number>("speech-download", (event) => handler(event.payload)),
+    listen<number>("download", (event) => handler(event.payload)),
 };

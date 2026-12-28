@@ -16,5 +16,10 @@ if ((Get-FileHash $file).Hash -ne $sha256) {
     Remove-Item $file
     throw "The speech library is incomplete or was changed."
 }
-$env:SHERPA_ONNX_ARCHIVE_DIR = $folder
-if ($env:GITHUB_ENV) { "SHERPA_ONNX_ARCHIVE_DIR=$folder" | Add-Content $env:GITHUB_ENV }
+# Unpacked here, and not by the build, because a build cache forgets the unpacked files.
+tar -xf $file -C $folder
+if ($LASTEXITCODE -ne 0) { throw "The speech library couldn't be unpacked." }
+$lib = (Get-ChildItem $folder -Recurse -Filter "sherpa-onnx-c-api.lib" | Select-Object -First 1).DirectoryName
+if (-not $lib) { throw "The speech library is missing from its archive." }
+$env:SHERPA_ONNX_LIB_DIR = $lib
+if ($env:GITHUB_ENV) { "SHERPA_ONNX_LIB_DIR=$lib" | Add-Content $env:GITHUB_ENV }

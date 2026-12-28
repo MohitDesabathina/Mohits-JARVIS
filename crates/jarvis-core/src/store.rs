@@ -143,7 +143,8 @@ pub struct Task {
 pub enum Outcome {
     Succeeded(String),
     Failed(String),
-    Cancelled,
+    /// With what the person should know, if it had begun.
+    Cancelled(Option<String>),
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -204,14 +205,23 @@ fn match_any(text: &str) -> String {
     words.take(30).map(|word| format!("\"{word}\"")).collect::<Vec<_>>().join(" OR ")
 }
 
+/// Whether a text holds a key, by its usual beginning, length and digits.
+fn has_key(text: &str) -> bool {
+    let starts = ["nvapi-", "sk-", "ghp_", "github_pat_", "AKIA", "xoxb-", "gsk_", "AIza"];
+    text.split(|c: char| !c.is_ascii_alphanumeric() && !"-_".contains(c)).any(|word| {
+        let word = word.trim_start_matches(['-', '_']);
+        word.len() >= 16
+            && word.contains(|c: char| c.is_ascii_digit())
+            && starts.iter().any(|start| word.starts_with(start))
+    })
+}
+
 fn looks_secret(text: &str) -> bool {
     let lower = text.to_lowercase();
     ["password", "passcode", "passphrase", "api key", "secret key", "private key", "pin is", "cvv"]
         .iter()
         .any(|word| lower.contains(word))
-        || text.split_whitespace().any(|word| {
-            ["sk-", "ghp_", "github_pat_", "AKIA", "xoxb-"].iter().any(|p| word.starts_with(p))
-        })
+        || has_key(text)
 }
 
 impl Store {
@@ -392,7 +402,7 @@ impl Store {
         let (state, answer, error) = match outcome {
             Outcome::Succeeded(answer) => ("succeeded", Some(answer), None),
             Outcome::Failed(reason) => ("failed", None, Some(reason)),
-            Outcome::Cancelled => ("cancelled", None, None),
+            Outcome::Cancelled(note) => ("cancelled", None, note.as_ref()),
         };
         self.write(|db, now| {
             let moved = db.execute(
@@ -550,6 +560,13 @@ pub fn check_prompt(prompt: &str) -> Result<()> {
     if prompt.chars().count() > MAX_PROMPT_CHARS {
         return refuse(format!("A request can be up to {MAX_PROMPT_CHARS} characters."));
     }
+    // Before it reaches the history, a web search or a language model.
+    if has_key(prompt) {
+        return refuse(
+            "That holds a secret key, so I didn't use or save it. An NVIDIA key belongs in \
+             Settings.",
+        );
+    }
     Ok(())
 }
 
@@ -657,7 +674,7 @@ mod tests {
         let (mut store, _folder) = open();
         let id = store.create("open", &open_action()).expect("a task").id;
         store.start(id).expect("start");
-        store.finish(id, &Outcome::Cancelled).expect("finish");
+        store.finish(id, &Outcome::Cancelled(None)).expect("finish");
         let late = Outcome::Succeeded("late".into());
         store.finish(id, &late).expect("finish");
         assert_eq!(store.task(id).expect("a task").state, "cancelled");
@@ -685,6 +702,15 @@ mod tests {
         store.forget(found[0].id).expect("forgotten");
         assert!(store.recall("java", 5).expect("found").is_empty());
         assert_eq!(store.recall("", 5).expect("found").len(), 1);
+        for text in [
+            "use this API key nvapi-abcDEF123456", "\"nvapi-abcDEF123456\"",
+            "key=sk-abcDEF1234567", "key/nvapi-abcDEF123456", "mykey->nvapi-abcDEF123456",
+            "key|nvapi-abcDEF123456",
+        ] {
+            assert!(check_prompt(text).is_err(), "{text}");
+        }
+        assert!(check_prompt("what is an nvapi- key").is_ok());
+        assert!(check_prompt("search for sk-learn-pipeline").is_ok());
         assert!(store.remember("my password is hunter2").is_err());
     }
 

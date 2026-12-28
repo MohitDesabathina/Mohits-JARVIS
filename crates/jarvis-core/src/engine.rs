@@ -1,33 +1,90 @@
 //! Decides what each request needs, runs it, and settles it durably.
 //!
-//! No AI takes part, so nothing written on a page or in an answer can start an action.
+//! A language model on this computer may suggest what freer wording means. It sees only
+//! what the person said, and its suggestion goes through the same rules as any request.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
+use std::time::{Duration, Instant};
 
-use jiff::{Timestamp, Zoned, tz::TimeZone};
+use jiff::Zoned;
 use serde::Serialize;
 
-use crate::intent::{Action, HELP, Intent, parse};
+use crate::intent::{Action, HELP, Intent, from_command, local_time, may_be_a_request, parse};
 use crate::store::{Indicators, Memory, Outcome, Reminder, Result, Store, Task, check_prompt};
 
 /// The computer. Contract: `run` performs the action at most once, returns what
-/// it observed afterwards, and says so when it could not confirm the result.
+/// it observed afterwards, and says so when it could not confirm the result. `stop`
+/// turns true when the person stops it. Only an action long enough to notice looks at
+/// it, and then says what was left half done.
 pub trait Desktop: Send + Sync {
-    fn run(&self, action: &Action) -> std::result::Result<String, String>;
+    fn run(&self, action: &Action, stop: &AtomicBool) -> std::result::Result<String, String>;
+
+    /// The windows a person can see, front to back, of one app or of all.
+    fn open_windows(&self, app: Option<&str>) -> std::result::Result<Vec<OpenWindow>, String>;
+
+    /// The names of the buttons and fields in an app's window, written by that app.
+    fn controls(&self, app: &str) -> std::result::Result<Vec<String>, String>;
 
     /// The proper name of the one installed app that a spoken or misspelled name
     /// means, if there is exactly one.
     fn app_called(&self, name: &str) -> Option<String>;
 }
 
+/// Turns freer wording into one command, or `None` if it can't. An error is
+/// worded for the person. `stopped` ends it early.
+pub trait Interpreter: Send + Sync {
+    fn command(
+        &self,
+        text: &str,
+        stopped: &dyn Fn() -> bool,
+    ) -> std::result::Result<Option<String>, String>;
+}
+
+/// How long the next request counts as the text to type.
+const ANSWER_WITHIN: Duration = Duration::from_secs(120);
+/// Requests that may wait for the interpreter at once.
+const MOST_THINKING: usize = 3;
+
+#[derive(Clone, Debug)]
+pub struct OpenWindow {
+    /// Written by the app or a web page, so it is only ever shown.
+    pub title: String,
+    pub is_minimized: bool,
+}
+
+/// How many windows an answer lists.
+const LISTED: usize = 12;
+
+/// A title as plain text: an answer is shown as Markdown, and a title mustn't add links.
+pub fn plain_title(title: &str) -> String {
+    let title = title.replace("://", " ").replace("www.", "www ");
+    let kept = title.chars().filter(|c| !c.is_control() && !"[]<>`*_|\\~#".contains(*c));
+    let short: String = kept.take(80).collect();
+    short.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn list(windows: &[OpenWindow]) -> String {
+    let line = |window: &OpenWindow| {
+        let note = if window.is_minimized { " (minimized)" } else { "" };
+        format!("\n- {}{note}", plain_title(&window.title))
+    };
+    let mut lines: String = windows.iter().take(LISTED).map(line).collect();
+    if windows.len() > LISTED {
+        lines += &format!("\n- and {} more", windows.len() - LISTED);
+    }
+    lines
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Idle,
+    /// Working out what freer wording means.
+    Thinking,
     Executing,
     AwaitingApproval,
 }
@@ -57,32 +114,22 @@ pub struct Engine {
     store: Mutex<Store>,
     running: Mutex<Running>,
     desktop: Box<dyn Desktop>,
+    interpreter: Box<dyn Interpreter>,
+    thinking: AtomicUsize,
     changed: Box<dyn Fn() + Send + Sync>,
     /// Requests in a row that made no sense.
     misses: AtomicUsize,
     /// Emergency stops so far. A request begun before one never starts an action.
     stops: AtomicU64,
+    /// The app that JARVIS just asked "what should I type?" about, with the count of stops
+    /// and the time then.
+    typing_in: Mutex<Option<(String, u64, Instant)>>,
 }
 
 /// A panic elsewhere can't leave these half-changed: each holds one value that
 /// is replaced whole, or a database that rolls back.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Always with the day, so a wrong one is noticed.
-fn local_time(ms: i64) -> String {
-    let time = Timestamp::from_millisecond(ms).unwrap_or(Timestamp::UNIX_EPOCH);
-    let time = time.to_zoned(TimeZone::system());
-    let today = Zoned::now().date();
-    let format = if time.date() == today {
-        "today at %-I:%M %p"
-    } else if today.tomorrow().is_ok_and(|tomorrow| time.date() == tomorrow) {
-        "tomorrow at %-I:%M %p"
-    } else {
-        "on %a, %b %-d at %-I:%M %p"
-    };
-    time.strftime(format).to_string()
 }
 
 fn in_a_sentence(effect: &str) -> String {
@@ -102,15 +149,19 @@ impl Engine {
     pub fn new(
         store: Store,
         desktop: Box<dyn Desktop>,
+        interpreter: Box<dyn Interpreter>,
         changed: impl Fn() + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
             store: Mutex::new(store),
             running: Mutex::default(),
             desktop,
+            interpreter,
+            thinking: AtomicUsize::new(0),
             changed: Box::new(changed),
             misses: AtomicUsize::new(0),
             stops: AtomicU64::new(0),
+            typing_in: Mutex::default(),
         })
     }
 
@@ -124,10 +175,12 @@ impl Engine {
         let store = self.store();
         let phase = if !store.awaiting()?.is_empty() {
             Phase::AwaitingApproval
-        } else if lock(&self.running).is_empty() {
-            Phase::Idle
-        } else {
+        } else if !lock(&self.running).is_empty() {
             Phase::Executing
+        } else if self.thinking.load(Ordering::SeqCst) > 0 {
+            Phase::Thinking
+        } else {
+            Phase::Idle
         };
         Ok(Snapshot {
             phase,
@@ -143,7 +196,8 @@ impl Engine {
         match parse(text, &Zoned::now()) {
             Intent::Unknown(_) => Understood::No,
             Intent::Act(Action::Search(_)) => Understood::Partly,
-            Intent::Act(Action::Open(name) | Action::Close(name))
+            Intent::Act(Action::Open(name) | Action::Close(name) | Action::Show(name))
+            | Intent::Look { app: Some(name), .. }
                 if self.desktop.app_called(&name).is_none() =>
             {
                 Understood::Partly
@@ -167,9 +221,81 @@ impl Engine {
     pub fn submit_since(self: &Arc<Self>, text: &str, stops: u64) -> Result<()> {
         check_prompt(text)?;
         let intent = parse(text, &Zoned::now());
+        let typing_in = lock(&self.typing_in).take();
+        let intent = match (typing_in, intent) {
+            // The answer to "what should I type?", even if it sounds like a command: "Close
+            // the deal with Ravi". It is shown before it is typed.
+            (Some((app, before, asked)), intent)
+                if before == stops
+                    && asked.elapsed() < ANSWER_WITHIN
+                    && !matches!(intent, Intent::Stop | Intent::No | Intent::Yes) =>
+            {
+                Intent::Act(Action::Enter { text: text.trim().into(), field: String::new(), app })
+            }
+            (_, intent) => self.interpret(text, intent, stops),
+        };
         let result = self.dispatch(text, intent, stops);
         (self.changed)();
         result
+    }
+
+    /// Whether a name means something on this computer.
+    fn is_known(&self, name: &str) -> bool {
+        self.desktop.app_called(name).is_some()
+            || self.desktop.open_windows(Some(name)).is_ok_and(|windows| !windows.is_empty())
+    }
+
+    /// Asks the interpreter about words that the fixed patterns didn't settle.
+    fn interpret(&self, text: &str, intent: Intent, stops: u64) -> Intent {
+        let intent = match intent {
+            // "Switch to dark mode" isn't about an app, nor is "write hello in Telugu".
+            Intent::Act(Action::Show(name))
+            | Intent::Read { app: name, .. }
+            | Intent::TypeWhat { app: name }
+            | Intent::Controls { app: name }
+            | Intent::Act(
+                Action::Press { app: name, .. }
+                | Action::Enter { app: name, .. }
+                | Action::Scroll { app: name, .. },
+            ) if !self.is_known(&name) => Intent::Unknown(text.trim().into()),
+            other => other,
+        };
+        if !matches!(intent, Intent::Unknown(_)) && !may_be_a_request(text, &intent) {
+            return intent;
+        }
+        let is_too_many = self.thinking.fetch_add(1, Ordering::SeqCst) >= MOST_THINKING;
+        (self.changed)();
+        let work = AssertUnwindSafe(|| -> std::result::Result<_, String> {
+            let line = self.interpreter.command(text, &|| self.stops() != stops)?;
+            let found = line.and_then(|line| from_command(&line, text, &Zoned::now()));
+            // A made-up app is worse than a question.
+            Ok(found.filter(|intent| match intent {
+                Intent::Act(Action::Open(name) | Action::Show(name) | Action::Close(name))
+                | Intent::Look { app: Some(name), .. } => self.is_known(name),
+                _ => true,
+            }))
+        });
+        let suggested = if is_too_many {
+            Ok(None)
+        } else {
+            catch_unwind(work).unwrap_or_else(|_| Err("I couldn't think that through.".into()))
+        };
+        self.thinking.fetch_sub(1, Ordering::SeqCst);
+        match suggested {
+            // "Will it rain?" is searched for anyway, so the same idea from the model is no
+            // reason to ask.
+            Ok(Some(Intent::Act(Action::Suggested(found))))
+                if matches!(*found, Action::Search(_))
+                    && matches!(intent, Intent::Act(Action::Search(_))) =>
+            {
+                intent
+            }
+            Ok(Some(suggestion)) => suggestion,
+            Err(reason) if matches!(intent, Intent::Unknown(_)) => {
+                Intent::Say(format!("{reason}\n\n{HELP}"))
+            }
+            Ok(None) | Err(_) => intent,
+        }
     }
 
     fn dispatch(self: &Arc<Self>, text: &str, intent: Intent, stops: u64) -> Result<()> {
@@ -201,8 +327,61 @@ impl Engine {
             }
             Intent::Remind { text, at } => {
                 let due = at.timestamp().as_millisecond();
-                self.store().remind(&text, due)?;
-                format!("I'll remind you {}: {text}", local_time(due))
+                self.remind(&text, due)?
+            }
+            Intent::TypeWhat { app } => {
+                let app = self.desktop.app_called(&app).unwrap_or(app);
+                let answer = format!("What should I type in {app}? Say or type just the text.");
+                *lock(&self.typing_in) = Some((app, stops, Instant::now()));
+                answer
+            }
+            Intent::Read { app, .. } => {
+                let app = self.desktop.app_called(&app).unwrap_or(app);
+                match self.desktop.open_windows(Some(&app)) {
+                    Ok(windows) if windows.is_empty() => {
+                        format!("{app} isn't open. Say \"open {app}\" first.")
+                    }
+                    Ok(_) => format!(
+                        "I can read {app} to type its text into Notepad or Notepad++. Put {app} \
+                         and an empty Notepad side by side. Then say \"type the text from the \
+                         right window into the left one\", or the other way around."
+                    ),
+                    Err(reason) => reason,
+                }
+            }
+            Intent::Controls { app } => {
+                let app = self.desktop.app_called(&app).unwrap_or(app);
+                match self.desktop.controls(&app) {
+                    Ok(names) if names.is_empty() => {
+                        format!("I can't see any buttons or fields with a name in {app}.")
+                    }
+                    Ok(names) => {
+                        let names: Vec<_> = names.iter().map(|name| plain_title(name)).collect();
+                        format!("In {app} I can see:\n- {}", names.join("\n- "))
+                    }
+                    Err(reason) => reason,
+                }
+            }
+            Intent::Look { app: None, .. } => match self.desktop.open_windows(None) {
+                Ok(windows) if windows.is_empty() => "No other windows are open.".into(),
+                Ok(windows) => format!("These windows are open:{}", list(&windows)),
+                Err(reason) => reason,
+            },
+            Intent::Look { app: Some(name), question } => {
+                let proper = self.desktop.app_called(&name);
+                let shown = proper.clone().unwrap_or(name);
+                match self.desktop.open_windows(Some(&shown)) {
+                    // "Is the bank open?" isn't about this computer.
+                    Ok(windows) if windows.is_empty() && proper.is_none() => {
+                        return self.start(text, Action::Search(question), stops);
+                    }
+                    Ok(windows) if windows.is_empty() => format!("No, {shown} isn't open."),
+                    Ok(windows) if windows.iter().all(|window| window.is_minimized) => {
+                        format!("{shown} is open but minimized:{}", list(&windows))
+                    }
+                    Ok(windows) => format!("Yes, {shown} is open:{}", list(&windows)),
+                    Err(reason) => reason,
+                }
             }
             Intent::Yes => {
                 let waiting = self.store().awaiting()?;
@@ -245,6 +424,11 @@ impl Engine {
         Ok(())
     }
 
+    fn remind(&self, text: &str, due: i64) -> Result<String> {
+        self.store().remind(text, due)?;
+        Ok(format!("I'll remind you {}: {text}", local_time(due)))
+    }
+
     /// Whether nothing but misheard requests came after a question. A "yes" to anything
     /// older may be about something else.
     fn just_asked(&self, id: i64, misses: usize) -> Result<bool> {
@@ -259,6 +443,10 @@ impl Engine {
         match action {
             Action::Open(name) => Action::Open(proper(name)),
             Action::Close(name) => Action::Close(proper(name)),
+            Action::Show(name) => Action::Show(proper(name)),
+            Action::Press { control, app } => Action::Press { control, app: proper(app) },
+            Action::Enter { text, field, app } => Action::Enter { text, field, app: proper(app) },
+            Action::Scroll { app, down } => Action::Scroll { app: proper(app), down },
             other => other,
         }
     }
@@ -328,10 +516,23 @@ impl Engine {
             return Outcome::Failed("This request was saved in a form I can't read.".into());
         };
         if stop.load(Ordering::Relaxed) {
-            return Outcome::Cancelled;
+            return Outcome::Cancelled(None);
         }
-        match self.desktop.run(action) {
+        let action = if let Action::Suggested(action) = action { action } else { action };
+        let kept = match action {
+            Action::Remind { text, at } => Some(self.remind(text, *at)),
+            Action::Remember(fact) => {
+                let saved = self.store().remember(fact);
+                Some(saved.map(|_| format!("I'll remember: {fact}")))
+            }
+            _ => None,
+        };
+        if let Some(kept) = kept {
+            return kept.map_or_else(|e| Outcome::Failed(e.to_string()), Outcome::Succeeded);
+        }
+        match self.desktop.run(action, stop) {
             Ok(seen) => Outcome::Succeeded(seen),
+            Err(reason) if stop.load(Ordering::Relaxed) => Outcome::Cancelled(Some(reason)),
             Err(reason) => Outcome::Failed(reason),
         }
     }
@@ -345,8 +546,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Stops one request. An action already under way finishes, because half an
-    /// action is worse than a whole one.
+    /// Stops one request. A short action already under way finishes, because
+    /// half an action is worse than a whole one. Typing out a long text ends early.
     pub fn stop(&self, id: i64) -> Result<()> {
         {
             let mut store = self.store();
@@ -367,11 +568,12 @@ impl Engine {
             running.len()
         };
         self.stops.fetch_add(1, Ordering::SeqCst);
+        let thinking = self.thinking.load(Ordering::SeqCst);
         signal(); // At once, and even if the store is busy or its disk fails.
         let stopped = {
             // Nothing can start while this holds the store, so nothing is missed.
             let mut store = self.store();
-            signal() + store.cancel_idle(None, "You stopped everything.")?
+            thinking + signal() + store.cancel_idle(None, "You stopped everything.")?
         };
         (self.changed)();
         Ok(stopped)

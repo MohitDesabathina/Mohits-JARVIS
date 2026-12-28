@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, type Language, type Snapshot } from "./api";
+import { api, type Language, type Online, type Snapshot } from "./api";
 
 interface Props {
   data: Snapshot;
@@ -66,6 +66,61 @@ const LANGUAGES: [Language, string][] = [
   ["telugu", "తెలుగు (Telugu)"],
 ];
 
+const ONLINE = {
+  off: "Without a key, only the AI on this PC is used.",
+  on: "On. If NVIDIA doesn't answer, the AI on this PC takes over by itself.",
+  resting: "NVIDIA didn't answer just now, so the AI on this PC is doing the work.",
+  refused: "NVIDIA doesn't accept this key. The AI on this PC is doing the work.",
+};
+
+/** The one place for the NVIDIA key. It is never shown again after it is saved. */
+function OnlineAi({ data, act }: Pick<Props, "data" | "act">) {
+  const [state, setState] = useState<Online>("off");
+  const [key, setKey] = useState("");
+  // Again after every request, which may have found it down.
+  useEffect(() => act(api.online().then(setState)), [act, data]);
+  const save = (value: string) => {
+    setKey("");
+    act(api.setOnlineKey(value).then(api.online).then(setState));
+  };
+  return (
+    <>
+      <form
+        className="field"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (key.trim()) save(key);
+        }}
+      >
+        <label>
+          NVIDIA key{" "}
+          <input
+            type="password"
+            autoComplete="off"
+            placeholder={state === "off" ? "nvapi-…" : "Saved"}
+            value={key}
+            onChange={(event) => setKey(event.target.value)}
+          />
+        </label>{" "}
+        <button type="submit" disabled={!key.trim()}>
+          Save key
+        </button>{" "}
+        {state !== "off" && (
+          <button type="button" onClick={() => save("")}>
+            Remove key
+          </button>
+        )}
+      </form>
+      <p className="quiet">
+        {ONLINE[state]} NVIDIA gets only the words of a request that JARVIS can't work out by
+        itself, never your screen, files or voice. Its free access is meant for testing and not for
+        personal information, so requests with passwords, reminders or things to remember stay on
+        this PC.
+      </p>
+    </>
+  );
+}
+
 export function Settings({
   data,
   act,
@@ -73,11 +128,15 @@ export function Settings({
   setAloud,
   language,
   setLanguage,
+  mindMb,
+  installMind,
 }: Props & {
   aloud: boolean;
   setAloud: (on: boolean) => void;
   language: Language;
   setLanguage: (language: Language) => void;
+  mindMb: number;
+  installMind: () => void;
 }) {
   const [startup, setStartup] = useState(false);
   const [awake, setAwake] = useState(false);
@@ -113,6 +172,13 @@ export function Settings({
         Speech is understood on this computer and never recorded. Choosing one language makes
         JARVIS hear it more reliably.
       </p>
+      {mindMb > 0 && (
+        <p>
+          <button onClick={installMind}>Download the AI ({(mindMb / 1000).toFixed(1)} GB)</button>{" "}
+          It runs only on this PC and lets JARVIS understand freer wording.
+        </p>
+      )}
+      <OnlineAi data={data} act={act} />
       <label className="switch">
         <input type="checkbox" checked={aloud} onChange={(e) => setAloud(e.target.checked)} />
         Read every answer aloud, not only when I speak

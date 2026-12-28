@@ -6,6 +6,7 @@ const LABEL: Record<OrbState, string> = {
   idle: "Ready",
   listening: "Listening",
   transcribing: "Working out what you said",
+  thinking: "Working out what you mean",
   executing: "Working on your computer",
   awaiting_approval: "Waiting for your OK",
   speaking: "Speaking",
