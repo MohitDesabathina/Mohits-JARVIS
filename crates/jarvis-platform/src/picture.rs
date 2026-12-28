@@ -371,9 +371,11 @@ const BLANK_PAGES: usize = 50;
 const LATE: usize = 3;
 /// How often a turn is tried again in small steps.
 const AGAIN: usize = 8;
-/// How often in a row an empty page may leave it to a guess how far the text moved. More
-/// than that is something that blinks.
+/// How often in a row an empty page may leave it to a guess how far the text moved, when
+/// that shows nothing new. More than that is something that blinks.
 const GUESSES: usize = 10;
+/// The same, when each guess shows something new, as lone lines on long empty pages do.
+const LEAPS: usize = 200;
 
 struct Reader<'a, V> {
     view: &'a mut V,
@@ -487,7 +489,9 @@ pub fn read(
         let rows = Area { top: first.max(area.top), bottom: to, ..area };
         Strip { picture: now.crop(rows), left: area.left, down: down + rows.top }
     };
-    let mut guesses = 0;
+    let (mut guesses, mut leaps) = (0, 0);
+    // What the last guess that didn't show an empty page led to.
+    let mut shown: Option<Picture> = None;
     for _ in 0..PAGES {
         let cut = if end_of_ink(&now, area) == 0 {
             area.top + by // So that all of the next view is new.
@@ -556,8 +560,18 @@ pub fn read(
             }
             let (wider, by) = found.ok_or("I lost my place in that window.")?;
             if by > 0 {
-                guesses = if guessed { guesses + 1 } else { 0 };
-                if guesses > GUESSES {
+                if guessed {
+                    (guesses, leaps) = (guesses + 1, leaps + 1);
+                    if end_of_ink(&next, area) > 0 {
+                        if shown.as_ref().is_none_or(|shown| moved(shown, &next, area)) {
+                            guesses = 0;
+                        }
+                        shown = Some(next.clone());
+                    }
+                } else {
+                    (guesses, leaps, shown) = (0, 0, None);
+                }
+                if guesses > GUESSES || leaps > LEAPS {
                     return Err("I lost my place in that window.".into());
                 }
                 area = wider;
@@ -1078,17 +1092,43 @@ mod tests {
 
     #[test]
     fn something_that_blinks_on_an_empty_page_is_not_followed() {
+        const LINES: usize = 40;
         for wide in [2, 8, 24] {
-            let mut lines = text(3, 40);
+            let mut lines = text(3, LINES);
             lines.extend(vec![vec![]; 25]);
             let mut fake = Fake::of(&lines);
             fake.blinking = Some(wide);
-            let mut strips = 0;
-            let _ = read(&mut fake, |_| {
+            let (mut strips, mut bottom) = (0, 0);
+            let end = read(&mut fake, |strip| {
                 strips += 1;
+                bottom = bottom.max(strip.down + strip.picture.height);
                 if strips < 40 { Ok(()) } else { Err("endless".into()) }
             });
             assert!(strips < 40 && fake.time < Duration::from_secs(60), "{wide}: {strips}");
+            // The text above was read, and it says that it couldn't tell where that ends.
+            assert!(bottom >= 24 + LINES * PITCH, "{wide}: {bottom}");
+            assert_eq!(end, Err("I lost my place in that window.".into()), "{wide}");
+        }
+    }
+
+    #[test]
+    fn lone_lines_on_long_empty_pages_are_all_read() {
+        let dark = |picture: &Picture| picture.pixels.iter().filter(|p| **p < 100).count();
+        for gap in [22, 24, 25] {
+            let mut lines = text(3, 40);
+            for line in text(5, 12) {
+                lines.extend(vec![vec![]; gap]);
+                lines.push(line);
+            }
+            let mut fake = Fake::of(&lines);
+            let mut ink = 0;
+            let end = read(&mut fake, |strip| {
+                ink += dark(&strip.picture);
+                Ok(())
+            });
+            assert_eq!(end, Ok(End::Scrolled), "{gap}");
+            // The title above the text is read too.
+            assert!(ink >= dark(&fake.page), "{gap}: {ink}");
         }
     }
 
