@@ -5,7 +5,7 @@
 
 use jiff::{ToSpan as _, Zoned, civil::Time};
 
-use crate::intent::{Action, Assistant, Intent, Volume, WHEN, names_a_day};
+use crate::intent::{Action, Assistant, Intent, Volume, WHEN, may_say_when, names_a_day, remind};
 
 const OPEN: &[&str] = &[
     "खोलो", "खोल दो", "खोल", "खोलना", "खोलिए", "खोल दीजिए", "ओपन करो", "ओपन कर दो", "चालू करो",
@@ -277,7 +277,9 @@ fn is_another_day(word: &str) -> bool {
         "pratidin", "रोज़", "nela", "सवा", "sava", "पौने", "paune", "दिन", "दिनों", "din", "dino",
         "dinon", "तिथि", "tedi", "मई", "మే", "మేలో", "मर्नाडు", "మర్నాడు", "marnadu", "jumme", "jumma",
         "sombar", "शनिचर", "जुम्मे", "जुमे", "saal", "agle", "agla", "agli", "vacche", "vachche",
-        "diwali", "holi", "होली",
+        "diwali", "holi", "होली", "tarik", "तारिक", "तारीक", // Quarter hours.
+        "sawa", "savva", "sawwa", "सव्वा", "पौन", "paun", "pone", "పావు", "ముప్పావు", "pavu", "paavu",
+        "muppavu",
     ];
     // With any ending, such as "in" or "to".
     let starts = [
@@ -412,34 +414,66 @@ fn part_named(word: &str) -> Option<Part> {
 /// Takes out "tomorrow" if it says when to remind. In "kal ki meeting" and "kal subah
 /// ki flight" it says which one, and stays.
 fn take_tomorrow(words: &mut Vec<String>) -> bool {
-    const TOMORROW: &[&str] =
-        &["कल", "kal", "రేపు", "రేపటి", "repu", "repati", "tomorrow", "टुमारो", "టుమారో"];
+    const TOMORROW: &[&str] = &[
+        "कल", "कलको", "kal", "kalko", "రేపు", "రేపే", "రేపటి", "రేపటికి", "repu", "repe", "repati",
+        "repatiki", "tomorrow", "टुमारो", "టుమారో",
+    ];
     let is_part = |index: usize| words.get(index).is_some_and(|word| part_named(word).is_some());
-    let is_time =
-        |index: usize| words.get(index).is_some_and(|w| number(w).is_some() || w.contains(':'));
+    let is_time = |index: usize| {
+        let is_time = |w: &String| number(w).is_some() || w.contains(':');
+        words.get(index).is_some_and(is_time) && at_word(words, index + 1, CLOCK)
+    };
     let liye = &["लिए", "liye"];
+    let kosam = &["కోసం", "kosam"];
     let says_when = |index: usize| {
         if at_word(words, index + 1, OF) {
-            return is_part(index + 2) || is_time(index + 2) || at_word(words, index + 2, liye);
+            return is_part(index + 2)
+                || is_time(index + 2)
+                || index == 0 && at_word(words, index + 2, liye);
         }
         if is_part(index + 1) && at_word(words, index + 2, OF) {
             return is_time(index + 3);
         }
         // "రేపటి" is "tomorrow's".
-        !at_word(words, index, &["రేపటి", "repati"]) || is_part(index + 1)
+        !at_word(words, index, &["రేపటి", "repati"])
+            || is_part(index + 1)
+            || index == 0 && at_word(words, index + 1, kosam)
     };
     let found = (0..words.len()).find(|i| at_word(words, *i, TOMORROW) && says_when(*i));
     let Some(index) = found else { return false };
     let of = usize::from(at_word(words, index + 1, OF));
     let liye = of & usize::from(at_word(words, index + 2, liye));
-    words.drain(index..=index + of + liye);
+    let kosam = usize::from(at_word(words, index + 1, kosam));
+    words.drain(index..=index + of + liye + kosam);
     true
 }
 
 /// "शाम 6 बजे माँ को फ़ोन करने की" or "10 minute baad paani peene ki".
 fn reminder(body: &str, now: &Zoned) -> Option<Intent> {
     const AND: &[&str] = &["और", "aur", "మరియు", "ani", "and"];
+    const LATER: &[&str] =
+        &["बाद", "baad", "bad", "తర్వాత", "తరువాత", "tarvata", "tarwata", "taruvata"];
     let mut words = join_numbers(split_endings(body).split(' ').collect());
+    // "10 minute ke baad" is "10 minute baad".
+    let units = [MINUTES, HOURS].concat();
+    let ke = (1..words.len()).find(|index| {
+        at_word(&words, index - 1, &units)
+            && at_word(&words, *index, OF)
+            && at_word(&words, index + 1, LATER)
+    });
+    if let Some(ke) = ke {
+        words.remove(ke);
+    }
+    // "25 ko" and "31న" are dates.
+    let is_date = |index: usize| {
+        let joined = ["న", "na"].iter().find_map(|end| words[index].strip_suffix(end));
+        joined.is_some_and(|day| day.starts_with(char::is_numeric) && number(day).is_some())
+            || number(&words[index]).is_some()
+                && at_word(&words, index + 1, &["को", "ko", "న", "na"])
+    };
+    if (0..words.len()).any(is_date) {
+        return None;
+    }
     let mut take = |list: &[&str], needs_no_of: bool| {
         let found = (0..words.len()).find(|index| {
             at_word(&words, *index, list) && !(needs_no_of && at_word(&words, index + 1, OF))
@@ -579,7 +613,12 @@ fn reminder(body: &str, now: &Zoned) -> Option<Intent> {
     let first = (0..index).rev().take_while(|before| joins(*before)).last().unwrap_or(index);
     let is_range = first > 0 && count_at(first - 1).is_some()
         || joins(next) && (count_at(next + 1).is_some() || joins(next + 1));
-    if is_before || is_range {
+    // "khane ke 10 minute baad" is after the meal, not after now.
+    let after_something = past.is_none()
+        && index.checked_sub(1).is_some_and(|last| {
+            has(last, OF) || ["ిన", "ina", "ాక"].iter().any(|end| words[last].ends_with(end))
+        });
+    if is_before || is_range || after_something {
         return None;
     }
     let at = if let Some(past) = past {
@@ -603,17 +642,25 @@ fn reminder(body: &str, now: &Zoned) -> Option<Intent> {
     };
     words.drain(index..next);
     // A second time, which setting only the first would lose, or "after" something else.
-    let later = ["बाद", "baad", "తర్వాత", "తరువాత", "tarvata", "tarwata", "taruvata"];
-    let more = [MINUTES, HOURS, CLOCK, &later, &["అరగంట", "araganta", "बजकर", "bajkar"]].concat();
+    let more =
+        [MINUTES, HOURS, CLOCK, &LATER[..], &["అరగంట", "araganta", "बजकर", "bajkar"]].concat();
     if words.iter().any(|word| is(word, &more) || word.contains(':')) {
         return None;
     }
-    let what = words.join(" ");
+    let rest: Vec<_> = words.iter().map(String::as_str).collect();
+    // Also words that mean "give" or "with".
+    let not_numbers = ["do", "दो", "ek", "एक", "ఒక", "oka", "one", "che", "saath", "char"];
+    let is_number = |word: &str| !is(word, &not_numbers) && number(word).is_some();
+    let names_tomorrow = ["कल", "kal", "రేప", "repu", "repa"].iter().any(|start| {
+        words.iter().any(|word| word == start || !start.is_ascii() && word.starts_with(start))
+    });
+    let in_doubt = !tomorrow && names_tomorrow || may_say_when(&rest, is_number);
+    let what = rest.join(" ");
     let endings =
         ["के लिए", "की", "को", "कि", "ki", "ke liye", "ko", "అని", "ani", "కోసం", "కి", "kosam"];
     let what = before(&what, &endings).unwrap_or(&what).trim();
     let text = if what.is_empty() { "Reminder" } else { what };
-    Some(Intent::Remind { text: text.into(), at })
+    Some(remind(text, at, in_doubt))
 }
 
 /// "Search mat karo": a verb with a "not" just before it.
@@ -661,7 +708,12 @@ pub fn parse(text: &str, now: &Zoned) -> Option<Intent> {
         text.strip_prefix(&format!("{} ", plain(start))).filter(|rest| !rest.is_empty())
     });
     if let Some(fact) = first.or_else(|| before(text, REMEMBER_LAST)) {
-        return Some(Intent::Remember(fact.into()));
+        // "Yaad rakhna shaam 6 baje dawa leni hai" may ask for a reminder.
+        return Some(match reminder(fact, now) {
+            Some(Intent::Remind { text, at }) => remind(&text, at, true),
+            Some(doubtful) => doubtful,
+            None => Intent::Remember(fact.into()),
+        });
     }
     if let Some(intent) = ask(text) {
         return Some(intent);
@@ -785,11 +837,6 @@ mod tests {
             ("kal ke shaam 6 baje dawa yaad dilana", "dawa", "2026-12-28T18:00"),
             ("कल के लिए शाम 6 बजे दवा याद दिलाना", "दवा", "2026-12-28T18:00"),
             ("kal subah ke 9 baje dawa yaad dilana", "dawa", "2026-12-28T09:00"),
-            ("రాత్రి 9 గంటలకు రేపటి మీటింగ్ గుర్తు చెయ్యి", "రేపటి మీటింగ్", "2026-12-27T21:00"),
-            (
-                "shaam 6 baje kal subah ki flight yaad dilana", "kal subah ki flight",
-                "2026-12-27T18:00",
-            ),
             ("సాయంత్రం 6 గంటలకి మందు గుర్తు చెయ్యి", "మందు", "2026-12-27T18:00"),
             ("రేపు పొద్దున్నే 6 గంటలకు మందు గుర్తు చెయ్యి", "మందు", "2026-12-28T06:00"),
             ("10 నిమిషాల్లో మందు గుర్తు చెయ్యి", "మందు", "2026-12-27T17:40"),
@@ -808,15 +855,17 @@ mod tests {
                 "2026-12-27T17:40",
             ),
             (
-                "शाम 6 बजे कल की मीटिंग की तैयारी याद दिलाना",
-                "कल की मीटिंग की तैयारी",
-                "2026-12-27T18:00",
-            ),
-            (
                 "10 minute baad may ko call karne ki yaad dilana", "may ko call karne",
                 "2026-12-27T17:40",
             ),
             ("సాయంత్రం 6 గంటలకు పరివారం ఫోన్ గుర్తు చెయ్యి", "పరివారం ఫోన్", "2026-12-27T18:00"),
+            ("రేపటి కోసం సాయంత్రం 6 గంటలకు మందు గుర్తు చెయ్యి", "మందు", "2026-12-28T18:00"),
+            ("రేపటికి సాయంత్రం 6 గంటలకు మందు గుర్తు చెయ్యి", "మందు", "2026-12-28T18:00"),
+            ("రేపే సాయంత్రం 6 గంటలకు మందు గుర్తు చెయ్యి", "మందు", "2026-12-28T18:00"),
+            ("repatiki sayantram 6 gantalaku mandu gurthu cheyyi", "mandu", "2026-12-28T18:00"),
+            ("कलको शाम 6 बजे दवा याद दिलाना", "दवा", "2026-12-28T18:00"),
+            ("10 minute ke baad dawa yaad dilana", "dawa", "2026-12-27T17:40"),
+            ("एक घंटे के बाद दवा याद दिलाना", "दवा", "2026-12-27T18:30"),
             ("shaam 6 baje 2 roti lene ki yaad dilana", "2 roti lene", "2026-12-27T18:00"),
         ] {
             let at = format!("{at}:00[America/New_York]").parse().expect("a time");
@@ -826,8 +875,52 @@ mod tests {
     }
 
     #[test]
+    fn a_doubtful_reminder_asks_first() {
+        for (text, what, at) in [
+            ("రాత్రి 9 గంటలకు రేపటి మీటింగ్ గుర్తు చెయ్యి", "రేపటి మీటింగ్", "2026-12-27T21:00"),
+            (
+                "shaam 6 baje kal subah ki flight yaad dilana", "kal subah ki flight",
+                "2026-12-27T18:00",
+            ),
+            ("शाम 6 बजे कल की मीटिंग याद दिलाना", "कल की मीटिंग", "2026-12-27T18:00"),
+            (
+                "shaam 6 baje kal ke liye kapde nikalne ki yaad dilana",
+                "kal ke liye kapde nikalne", "2026-12-27T18:00",
+            ),
+            (
+                "raat 9 baje kal ki 5 roti banane ki yaad dilana", "kal ki 5 roti banane",
+                "2026-12-27T21:00",
+            ),
+            ("yaad rakhna shaam 6 baje dawa leni hai", "dawa leni hai", "2026-12-27T18:00"),
+            ("సాయంత్రం 6 గంటలకు మందు గుర్తుంచుకో", "మందు", "2026-12-27T18:00"),
+        ] {
+            let at: Zoned = format!("{at}:00[America/New_York]").parse().expect("a time");
+            let at = at.timestamp().as_millisecond();
+            assert_eq!(
+                parse(text, &now()),
+                act(Action::Remind { text: what.into(), at }),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn an_unclear_reminder_asks_when() {
         for text in [
+            "25 ko subah 9 baje kiraya dene ki yaad dilana",
+            "31 को सुबह 9 बजे किराया याद दिलाना",
+            "पच्चीस को सुबह 9 बजे किराया याद दिलाना",
+            "31న ఉదయం 9 గంటలకు అద్దె గుర్తు చెయ్యి",
+            "1 tarik ko subah 9 baje kiraya yaad dilana",
+            "khane ke 10 minute baad dawa yaad dilana",
+            "खाने के आधे घंटे बाद दवा याद दिलाना",
+            "meeting ke ek ghante baad call yaad dilana",
+            "భోజనం చేసిన 10 నిమిషాల తర్వాత మందు గుర్తు చెయ్యి",
+            "shaam sawa 6 baje dawa yaad dilana",
+            "शाम सव्वा 6 बजे दवा याद दिलाना",
+            "शाम पौन 6 बजे दवा याद दिलाना",
+            "shaam pone 6 baje dawa yaad dilana",
+            "సాయంత్రం పావు తక్కువ ఆరు గంటలకు మందు గుర్తు చెయ్యి",
             "6 बजे माँ को फ़ोन करने की याद दिलाना",
             "परसों शाम 6 बजे दवा याद दिलाना",
             "हर रोज़ सुबह 9 बजे दवा याद दिलाना",

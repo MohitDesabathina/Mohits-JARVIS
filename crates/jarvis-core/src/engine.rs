@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
-use jiff::{Timestamp, Zoned, tz::TimeZone};
+use jiff::Zoned;
 use serde::Serialize;
 
-use crate::intent::{Action, HELP, Intent, parse};
+use crate::intent::{Action, HELP, Intent, local_time, parse};
 use crate::store::{Indicators, Memory, Outcome, Reminder, Result, Store, Task, check_prompt};
 
 /// The computer. Contract: `run` performs the action at most once, returns what
@@ -70,21 +70,6 @@ pub struct Engine {
 /// is replaced whole, or a database that rolls back.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Always with the day, so a wrong one is noticed.
-fn local_time(ms: i64) -> String {
-    let time = Timestamp::from_millisecond(ms).unwrap_or(Timestamp::UNIX_EPOCH);
-    let time = time.to_zoned(TimeZone::system());
-    let today = Zoned::now().date();
-    let format = if time.date() == today {
-        "today at %-I:%M %p"
-    } else if today.tomorrow().is_ok_and(|tomorrow| time.date() == tomorrow) {
-        "tomorrow at %-I:%M %p"
-    } else {
-        "on %a, %b %-d at %-I:%M %p"
-    };
-    time.strftime(format).to_string()
 }
 
 fn in_a_sentence(effect: &str) -> String {
@@ -203,8 +188,7 @@ impl Engine {
             }
             Intent::Remind { text, at } => {
                 let due = at.timestamp().as_millisecond();
-                self.store().remind(&text, due)?;
-                format!("I'll remind you {}: {text}", local_time(due))
+                self.remind(&text, due)?
             }
             Intent::Yes => {
                 let waiting = self.store().awaiting()?;
@@ -245,6 +229,11 @@ impl Engine {
         };
         self.store().record(text, &answer)?;
         Ok(())
+    }
+
+    fn remind(&self, text: &str, due: i64) -> Result<String> {
+        self.store().remind(text, due)?;
+        Ok(format!("I'll remind you {}: {text}", local_time(due)))
     }
 
     /// Whether nothing but misheard requests came after a question. A "yes" to anything
@@ -331,6 +320,12 @@ impl Engine {
         };
         if stop.load(Ordering::Relaxed) {
             return Outcome::Cancelled(None);
+        }
+        if let Action::Remind { text, at } = action {
+            return match self.remind(text, *at) {
+                Ok(answer) => Outcome::Succeeded(answer),
+                Err(error) => Outcome::Failed(error.to_string()),
+            };
         }
         match self.desktop.run(action, stop) {
             Ok(seen) => Outcome::Succeeded(seen),

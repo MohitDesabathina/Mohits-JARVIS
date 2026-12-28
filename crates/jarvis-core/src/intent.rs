@@ -3,7 +3,7 @@
 //! Patterns match the whole request, never a word inside it, so a question that
 //! mentions "volume" is still a question. What nothing matches is [`Intent::Unknown`].
 
-use jiff::{ToSpan, Zoned, civil::Time};
+use jiff::{Timestamp, ToSpan, Zoned, civil::Time, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::retype::Side;
@@ -51,13 +51,34 @@ pub enum Action {
     },
     /// Reads the text of the window on this side and enters it in the other one.
     Retype(Side),
+    /// A reminder whose wording left a doubt about the time. A clear one is set at once.
+    Remind {
+        text: String,
+        /// Milliseconds since 1970.
+        at: i64,
+    },
+}
+
+/// Always with the day, so a wrong one is noticed.
+pub(crate) fn local_time(ms: i64) -> String {
+    let time = Timestamp::from_millisecond(ms).unwrap_or(Timestamp::UNIX_EPOCH);
+    let time = time.to_zoned(TimeZone::system());
+    let today = Zoned::now().date();
+    let format = if time.date() == today {
+        "today at %-I:%M %p"
+    } else if today.tomorrow().is_ok_and(|tomorrow| time.date() == tomorrow) {
+        "tomorrow at %-I:%M %p"
+    } else {
+        "on %a, %b %-d at %-I:%M %p"
+    };
+    time.strftime(format).to_string()
 }
 
 impl Action {
-    /// Closing can lose unsaved work, so it waits for a yes.
+    /// Closing can lose unsaved work, and a doubtful time can be wrong, so both wait for a yes.
     pub fn needs_approval(&self) -> bool {
         match self {
-            Self::Close(_) => true,
+            Self::Close(_) | Self::Remind { .. } => true,
             Self::Open(_)
             | Self::Volume(_)
             | Self::Search(_)
@@ -79,6 +100,7 @@ impl Action {
                 from.name(),
                 from.other().name()
             ),
+            Self::Remind { text, at } => format!("Remind you {}: {text}", local_time(*at)),
             Self::Volume(Volume::Set(level)) => format!("Set the volume to {level}%"),
             Self::Volume(Volume::Up) => "Turn the volume up".into(),
             Self::Volume(Volume::Down) => "Turn the volume down".into(),
@@ -324,6 +346,9 @@ pub(crate) fn names_a_day(text: &str) -> bool {
         .collect();
     let on_the_nth = words.windows(3).any(|three| {
         three[..2] == ["on", "the"] && three[2].split('-').any(|word| listed(ORDINALS, word))
+    }) || words.windows(4).any(|four| {
+        // "on the thirty first"
+        four[..2] == ["on", "the"] && small_number(four[2]).is_some() && listed(ORDINALS, four[3])
     });
     on_the_nth
         || text.contains("new year")
@@ -383,10 +408,47 @@ fn holds_a_gap(text: &str) -> bool {
     })
 }
 
+/// Whether what is left of a reminder may still say when, as in "at 5:30 to call Sam" or
+/// "before the show". Nobody can list every wording, so a reminder in doubt is asked about.
+pub(crate) fn may_say_when(words: &[&str], is_number: impl Fn(&str) -> bool) -> bool {
+    const BEFORE_A_TIME: &str = " on at by the from since till until around ";
+    const AFTER_A_TIME: &str = " to and or that at in on for \u{0915}\u{094b} ko \u{0928} \
+        \u{0c28} na se tak \u{0938}\u{0947} \u{0924}\u{0915} ";
+    const RELATIVE: &str = " before after until till prior ";
+    let listed = |list: &str, word: &str| list.contains(&format!(" {word} "));
+    words.iter().enumerate().any(|(index, word)| {
+        let is_time = word.contains(':') && word.starts_with(char::is_numeric);
+        let neighbour = |at: Option<usize>| at.and_then(|at| words.get(at));
+        let is_unclear = || {
+            neighbour(index.checked_sub(1)).is_some_and(|word| listed(BEFORE_A_TIME, word))
+                || neighbour(Some(index + 1)).is_none_or(|word| listed(AFTER_A_TIME, word))
+        };
+        listed(RELATIVE, word) || is_time || is_number(word) && is_unclear()
+    })
+}
+
+/// Sets a clear reminder and asks about a doubtful one.
+pub(crate) fn remind(text: &str, at: Zoned, in_doubt: bool) -> Intent {
+    if in_doubt {
+        let at = at.timestamp().as_millisecond();
+        return Intent::Act(Action::Remind { text: text.into(), at });
+    }
+    Intent::Remind { text: text.into(), at }
+}
+
+/// "pay rent on the 25", which leaves only the time after it.
+fn ends_with_a_date(text: &str) -> bool {
+    let text = text.trim().to_ascii_lowercase();
+    let mut words = text.rsplit(' ');
+    let is_number = words.next().is_some_and(|word| small_number(word).is_some());
+    let before = words.next();
+    is_number && (before == Some("on") || before == Some("the") && words.next() == Some("on"))
+}
+
 /// `what` is the rest of the reminder. If it names a day there is no answer, because
 /// a reminder on the wrong day is worse than a question.
 fn moment(when: &str, what: &str, now: &Zoned) -> Option<Zoned> {
-    if names_a_day(what) || holds_a_time(what) {
+    if names_a_day(what) || holds_a_time(what) || ends_with_a_date(what) {
         return None;
     }
     if let Some(minutes) = strip(when, &["in ", "after "]).and_then(delay) {
@@ -430,7 +492,10 @@ fn reminder(text: &str, now: &Zoned) -> Option<Intent> {
         .map(Into::into)
         .or_else(|| {
             timed(
-                &["set a reminder ", "set reminder ", "don't let me forget ", "don't forget "],
+                &[
+                    "set a reminder ", "set reminder ", "don't let me forget ", "don't forget ",
+                    "remember to ",
+                ],
                 "",
             )
         })
@@ -448,23 +513,27 @@ fn reminder(text: &str, now: &Zoned) -> Option<Intent> {
 }
 
 fn parse_reminder(rest: &str, now: &Zoned) -> Option<Intent> {
-    let build = |what: &str, when: &str| {
+    let build = |what: &str, when: &str, time_first: bool| {
         if ends_with_another(what) {
             return None;
         }
         let text = strip(what, &["to ", "that "]).unwrap_or(what.trim());
         let at = moment(&when.trim().to_ascii_lowercase(), what, now)?;
-        (!text.is_empty()).then(|| Intent::Remind { text: text.into(), at })
+        let lower = what.to_ascii_lowercase();
+        let words: Vec<_> =
+            lower.split_whitespace().map(|word| word.trim_matches([',', '.'])).collect();
+        let is_number = |word: &str| word != "one" && small_number(word).is_some();
+        (!text.is_empty()).then(|| remind(text, at, !time_first && may_say_when(&words, is_number)))
     };
     if let Some(split) = rest.find(" to ")
-        && let Some(intent) = build(&rest[split + 1..], &rest[..split])
+        && let Some(intent) = build(&rest[split + 1..], &rest[..split], true)
     {
         return Some(intent);
     }
     [" tomorrow ", " in ", " after ", " at "]
         .iter()
         .filter_map(|word| rest.rfind(word))
-        .find_map(|split| build(&rest[..split], &rest[split + 1..]))
+        .find_map(|split| build(&rest[..split], &rest[split + 1..], false))
 }
 
 pub(crate) const HELP: &str = "Try one of these:\n- Open Chrome\n- Close Notepad\n- Turn the \
@@ -560,6 +629,7 @@ pub fn parse(text: &str, now: &Zoned) -> Intent {
         return Intent::Say(answer);
     }
     if !asks
+        && strip(short, &["remember to "]).is_none()
         && let Some(fact) = strip(short, &["remember that ", "remember ", "don't forget that "])
     {
         return Intent::Remember(fact.into());
@@ -741,6 +811,7 @@ mod tests {
             ),
             ("remind me to call Sam at 18:15", "call Sam", "2026-12-27T18:15"),
             ("don't forget to call mom at 9 pm", "call mom", "2026-12-27T21:00"),
+            ("remember to call mom at 6 pm", "call mom", "2026-12-27T18:00"),
             ("do not forget to call mom at 9 pm", "call mom", "2026-12-27T21:00"),
             ("remind me at 6 pm to look at 20 photos", "look at 20 photos", "2026-12-27T18:00"),
             (
@@ -759,9 +830,31 @@ mod tests {
     }
 
     #[test]
+    fn a_doubtful_reminder_asks_first() {
+        for (text, what, at) in [
+            ("remind me at 5:30 to call Sam at 6 pm", "at 5:30 to call Sam", "2026-12-27T18:00"),
+            ("remind me at 5 to call Sam at 6 pm", "at 5 to call Sam", "2026-12-27T18:00"),
+            ("remind me before my flight at 6 pm", "before my flight", "2026-12-27T18:00"),
+            (
+                "remind me a few minutes before the call at 6 pm", "a few minutes before the call",
+                "2026-12-27T18:00",
+            ),
+        ] {
+            let at: Zoned = format!("{at}:00[America/New_York]").parse().expect("a time");
+            let at = at.timestamp().as_millisecond();
+            let expected = Intent::Act(Action::Remind { text: what.into(), at });
+            assert_eq!(parse(text, &now()), expected, "{text}");
+            assert!(Action::Remind { text: what.into(), at }.needs_approval());
+        }
+    }
+
+    #[test]
     fn an_unclear_reminder_asks_when() {
         for text in [
-            "remind me tomorrow to call Sam", "remind me at 6 to call mom", "remind me to eat",
+            "remind me to pay rent on the 25 at 9am", "remind me to pay rent on 25 at 9am",
+            "remind me to pay rent on the thirty first at 9am", "remind me to pay on 30 at 6 pm",
+            "remember to call mom", "remind me tomorrow to call Sam", "remind me at 6 to call mom",
+            "remind me to eat",
             // The clock says Sunday, 5:30 pm.
             "remind me to call Sam on Friday at 6pm", "remind me friday to call Sam at 6pm",
             "remind me to pay rent next week at 9am", "remind me to pay rent on the 5th at 9am",
