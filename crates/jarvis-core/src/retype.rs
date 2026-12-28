@@ -197,11 +197,143 @@ impl Language {
 /// The side to read from. The other side is typed into.
 pub fn parse(text: &str) -> Option<Side> {
     let text = crate::indic::plain(text);
+    if GO_ON.iter().any(|phrase| crate::indic::plain(phrase) == text) {
+        // From right to left is usual. The other way round, the text on the left isn't the
+        // beginning of the other one, and nothing is typed.
+        return Some(Side::Right);
+    }
     let words: Vec<_> = text.split(' ').collect();
     if words.len() > 30 {
         return None;
     }
     [ENGLISH, HINDI, TELUGU].iter().find_map(|language| language.source(&words))
+}
+
+/// Typing goes on after what is there already.
+const GO_ON: &[&str] = &[
+    "continue typing", "keep typing", "carry on typing", "resume typing", "go on typing",
+    "finish typing", "continue typing from where you stopped", "continue from where you stopped",
+    "continue where you stopped", "continue where you left off",
+    "continue from where you left off", "start typing from where you stopped",
+    "टाइप करना जारी रखो", "टाइपिंग जारी रखो", "आगे टाइप करो", "जहां रुके थे वहां से टाइप करो",
+    "type karna jaari rakho", "typing jaari rakho", "aage type karo",
+    "jahan ruke the wahan se type karo", "టైప్ చేయడం కొనసాగించు", "టైపింగ్ కొనసాగించు", "ఆపిన చోటు నుండి టైప్ చేయి",
+    "type cheyadam konasaginchu", "typing konasaginchu", "aapina chotu nundi type cheyyi",
+];
+
+/// "Check if everything typed is correct", in one language. As above, every word must
+/// belong in it.
+struct Check {
+    /// One of these must be there. English begins with it, or with "look at".
+    asks: &'static [&'static str],
+    /// What to find out.
+    whether: &'static [&'static str],
+    /// Without one of these, or both sides, it could be about anything.
+    about: &'static [&'static str],
+    others: &'static [&'static str],
+}
+
+const CHECKS: [Check; 3] = [
+    Check {
+        asks: &[
+            "check", "recheck", "double-check", "verify", "compare", "confirm", "did", "is", "are",
+            "does", "has",
+        ],
+        whether: &[
+            "correct", "correctly", "same", "match", "matches", "mistake", "mistakes", "error",
+            "errors", "missing", "missed", "difference", "differences", "different", "accurate",
+            "accurately", "properly", "wrong", "exactly", "verify", "compare", "against", "typed",
+            "types", "typing", "copied",
+        ],
+        about: &[
+            "typed", "types", "type", "typing", "copied", "copying", "windows", "notepads",
+            "sides", "window", "notepad",
+        ],
+        others: &[
+            "look", "see", "at", "the", "and", "then", "if", "whether", "that", "everything",
+            "all", "it", "you", "i", "or", "not", "no", "any", "anything", "there", "for", "of",
+            "in", "on", "with", "against", "to", "from", "as", "both", "two", "text", "lines",
+            "words", "what", "what's", "was", "were", "been", "have", "left", "right", "side",
+            "screen", "page", "one", "again", "once", "is", "are", "notepad++", "each", "other",
+            "into", "between", "work", "your", "up", "a", "letter", "line", "every", "character",
+        ],
+    },
+    Check {
+        asks: &[
+            "चेक", "जांच", "जांचो", "जांचें", "देखो", "मिलाओ", "मिलान", "check", "jaanch", "jaancho",
+            "janch", "dekho", "milao", "milaan", "verify", "compare",
+        ],
+        whether: &[
+            "सही", "गलत", "गलती", "ठीक", "बराबर", "एक", "फर्क", "मिलाओ", "मिलान", "sahi", "galat",
+            "galti", "theek", "thik", "barabar", "correct", "same", "farak", "fark", "milao",
+            "milaan", "match", "verify", "compare",
+        ],
+        about: &[
+            "टाइप", "कॉपी", "विंडो", "नोटपैड", "type", "typed", "copy", "window", "windows",
+            "notepad", "typing", "टाइपिंग",
+        ],
+        others: &[
+            "करो", "कर", "करके", "करें", "कीजिए", "दो", "लो", "कि", "सब", "सारा", "पूरा", "कुछ", "हुआ",
+            "हुई", "है", "हैं", "या", "नहीं", "और", "क्या", "तो", "में", "का", "की", "के", "को", "से", "बाएं",
+            "बाईं", "बायीं", "बायें", "दाएं", "दाईं", "दायीं", "दायें", "लेफ्ट", "राइट", "तरफ", "ओर", "दोनों",
+            "टेक्स्ट", "वाला", "जैसा", "देखकर", "कोई", "karo", "kar", "karke", "karein", "karen",
+            "kijiye", "do", "lo", "ki", "sab", "saara", "poora", "kuch", "hua", "hui", "hai",
+            "hain", "ya", "nahi", "nahin", "aur", "kya", "to", "mein", "me", "ka", "ke", "ko",
+            "se", "left", "right", "side", "taraf", "dono", "donon", "text", "wala", "jaisa",
+            "dekhkar", "koi", "dayein", "daayein", "bayein", "baayein",
+        ],
+    },
+    Check {
+        asks: &[
+            "చెక్", "చూడు", "చూడండి", "పోల్చు", "పోల్చి", "సరిచూడు", "check", "choodu", "chudu", "polchu",
+            "polchi", "sarichoodu", "verify", "compare",
+        ],
+        whether: &[
+            "సరిగ్గా", "సరిగా", "కరెక్ట్", "కరెక్ట్గా", "తప్పు", "తప్పులు", "ఒకేలా", "పోల్చు", "పోల్చి", "సరిచూడు", "తేడా",
+            "sarigga", "sariga", "correct", "correctga", "tappu", "tappulu", "okela", "teda",
+            "polchu", "polchi", "sarichoodu", "same", "verify", "compare",
+        ],
+        about: &[
+            "టైప్", "కాపీ", "విండో", "విండోని", "విండోతో", "విండోలు", "నోట్ప్యాడ్", "type", "typed", "copy", "window",
+            "windows", "windowni", "windowtho", "notepad", "typing",
+        ],
+        others: &[
+            "చెయ్యి", "చేయి", "చేయండి", "చేసి", "అంతా", "అన్నీ", "మొత్తం", "అయిందా", "అయ్యిందా", "అయిందో", "లేదో", "లేదా",
+            "ఉందా", "ఉన్నాయా", "ఉందో", "కుడి", "ఎడమ", "లెఫ్ట్", "రైట్", "వైపు", "రెండు", "టెక్స్ట్", "చూసి", "మరియు",
+            "గా", "ఏమైనా", "ఉన్న", "cheyyi", "cheyi", "chey", "cheyandi", "chesi", "antha", "anni",
+            "mottam", "ayinda", "ayyinda", "ayindo", "ayyayo", "ayyaya", "ledo", "leda", "unda",
+            "unnaya", "undo", "kudi", "edama", "left", "right", "side", "vaipu", "rendu", "text",
+            "choosi", "chusi", "ga", "emaina", "unna",
+        ],
+    },
+];
+
+/// The side with the text that was typed from, if the request is to check the typing.
+pub fn parse_check(text: &str) -> Option<Side> {
+    let text = crate::indic::plain(text);
+    let words: Vec<_> = text.split(' ').collect();
+    if words.len() > 30 {
+        return None;
+    }
+    let is = |list: &[&str], word: &str| list.iter().any(|w| crate::indic::plain(w) == word);
+    let has = |list: &[&str]| words.iter().any(|word| is(list, word));
+    let checks = CHECKS.iter().enumerate().any(|(number, check)| {
+        let known = [check.asks, check.whether, check.about, check.others];
+        let begins = number > 0
+            || is(check.asks, words[0])
+            || matches!(words[0], "look" | "see") && has(check.asks);
+        let sides = [&["left", "ఎడమ", "edama"][..], &["right", "కుడి", "kudi"]];
+        begins
+            && has(check.asks)
+            && has(check.whether)
+            && (has(check.about) || sides.iter().all(|side| has(side)))
+            && words.iter().all(|word| known.iter().any(|list| is(list, word)))
+    });
+    // For two text windows the side makes no difference, and a window that only shows a
+    // picture is always the one that was typed from.
+    let left = ["at the left", "against the left", "with the left", "from the left"];
+    let side = if left.iter().any(|part| text.contains(part)) { Side::Left } else { Side::Right };
+    checks.then_some(side)
 }
 
 #[cfg(test)]
@@ -255,6 +387,62 @@ mod tests {
     }
 
     #[test]
+    fn goes_on_typing() {
+        for text in [
+            "Continue typing", "continue from where you stopped", "टाइप करना जारी रखो",
+            "aage type karo", "టైప్ చేయడం కొనసాగించు", "typing konasaginchu",
+        ] {
+            assert_eq!(parse(text), Some(Side::Right), "{text}");
+        }
+        for text in ["continue", "keep going", "continue typing my essay", "resume"] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn checks_the_typing() {
+        for text in [
+            "Look at the right window and check if everything types is correct or not",
+            "check if everything typed is correct",
+            "check whether the text in the left window is the same as in the right window",
+            "check the left window against the right window for mistakes",
+            "compare the two windows",
+            "compare the left window with the right window",
+            "verify what you typed",
+            "did you type everything correctly?",
+            "is everything typed correctly?",
+            "does the left window match the right one?",
+            "check that no lines are missing in the left notepad",
+            "चेक करो कि सब सही टाइप हुआ है या नहीं",
+            "दाईं विंडो देखो और चेक करो कि सब सही है या नहीं",
+            "दोनों विंडो मिलाओ",
+            "check karo sab sahi type hua hai ya nahi",
+            "right window dekho aur check karo sab sahi hai ya nahi",
+            "అంతా సరిగ్గా టైప్ అయిందా చెక్ చెయ్యి",
+            "రెండు విండోలు పోల్చు",
+            "antha correct ga type ayinda check cheyyi",
+            "right window choosi anni sarigga type ayyaya ledo check cheyyi",
+        ] {
+            assert_eq!(parse_check(text), Some(Side::Right), "{text}");
+            assert_eq!(parse(text), None, "{text}");
+        }
+        assert_eq!(parse_check("check the right window against the left window"), Some(Side::Left));
+    }
+
+    #[test]
+    fn other_checks_are_not_about_the_typing() {
+        for text in [
+            "check", "check the weather", "check my email", "check the right window",
+            "check notepad", "is notepad open", "is it correct",
+            "is the earth the same as the moon", "compare iPhone and Android", "verify my account",
+            "look at the right window", "check if my essay is correct",
+            "type everything correctly", "चेक करो", "मौसम देखो", "window dekho", "చెక్ చెయ్యి", "",
+        ] {
+            assert_eq!(parse_check(text), None, "{text}");
+        }
+    }
+
+    #[test]
     fn anything_unclear_is_not_a_command() {
         for text in [
             "copy the right window",
@@ -293,7 +481,7 @@ mod tests {
     proptest! {
         #[test]
         fn never_panics(text in "((type|copy|left|right|from|to|mein|karo|లో|\\PC{0,4}) ?){0,12}") {
-            let _ = parse(&text);
+            let _ = (parse(&text), parse_check(&text));
         }
     }
 }

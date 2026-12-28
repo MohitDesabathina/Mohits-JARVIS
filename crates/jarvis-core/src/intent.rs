@@ -51,6 +51,8 @@ pub enum Action {
     },
     /// Reads the text of the window on this side and enters it in the other one.
     Retype(Side),
+    /// Compares the window on this side with what was typed into the other one.
+    Compare(Side),
 }
 
 impl Action {
@@ -62,7 +64,8 @@ impl Action {
             | Self::Volume(_)
             | Self::Search(_)
             | Self::Ask { .. }
-            | Self::Retype(_) => false,
+            | Self::Retype(_)
+            | Self::Compare(_) => false,
         }
     }
 
@@ -78,6 +81,11 @@ impl Action {
                 "Type the text of the {} window into the {} one",
                 from.name(),
                 from.other().name()
+            ),
+            Self::Compare(from) => format!(
+                "Check the text of the {} window against the {} one",
+                from.other().name(),
+                from.name()
             ),
             Self::Volume(Volume::Set(level)) => format!("Set the volume to {level}%"),
             Self::Volume(Volume::Up) => "Turn the volume up".into(),
@@ -585,6 +593,9 @@ pub fn parse(text: &str, now: &Zoned) -> Intent {
     if let Some(from) = crate::retype::parse(short) {
         return Intent::Act(Action::Retype(from));
     }
+    if let Some(from) = crate::retype::parse_check(short) {
+        return Intent::Act(Action::Compare(from));
+    }
     if let Some(action) = ask(short) {
         return Intent::Act(action);
     }
@@ -672,6 +683,10 @@ mod tests {
             (
                 "Type the text from the right window into the left one?",
                 Intent::Act(Action::Retype(Side::Right)),
+            ),
+            (
+                "Look at the right window and check if everything types is correct or not",
+                Intent::Act(Action::Compare(Side::Right)),
             ),
             ("Google kholo", open("google")),
             ("google ko band karo", close("google")),
