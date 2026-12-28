@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use jarvis_core::engine::OpenWindow;
 use jarvis_core::intent::{Action, Assistant, Volume};
 use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -30,8 +31,9 @@ use windows::Win32::UI::Shell::{
     SIGDN_PARENTRELATIVEPARSING, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GetShellWindow, GetWindow, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, PostMessageW, SW_SHOWNORMAL, WM_CLOSE,
+    EnumWindows, GW_OWNER, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SW_RESTORE, SW_SHOWNORMAL,
+    SetForegroundWindow, ShowWindow, WM_CLOSE,
 };
 use windows::core::{BOOL, GUID, HSTRING, PCWSTR, PWSTR, w};
 
@@ -75,6 +77,7 @@ pub fn run(action: &Action, stop: &AtomicBool) -> Done {
     match action {
         Action::Open(name) => open(name),
         Action::Close(name) => close(name),
+        Action::Show(name) => show(name),
         Action::Volume(change) => volume(*change),
         Action::Search(query) => search(query),
         Action::Ask { assistant, question } => ask(*assistant, question),
@@ -343,6 +346,38 @@ fn windows_of(app: &str) -> Vec<Window> {
     windows().into_iter().filter(|w| owns_window(app, &w.title, &w.program)).collect()
 }
 
+pub fn open_windows(app: Option<&str>) -> Vec<OpenWindow> {
+    let all = app.map_or_else(windows, windows_of);
+    // Every desktop has a few of these, and nobody means them.
+    let hidden = ["textinputhost", "shellexperiencehost", "searchhost", "startmenuexperiencehost"];
+    all.into_iter()
+        .filter(|window| !hidden.contains(&window.program.as_str()))
+        .map(|window| OpenWindow {
+            // SAFETY: takes no pointers. A closed window just isn't minimized.
+            is_minimized: unsafe { IsIconic(window.handle) }.as_bool(),
+            title: window.title,
+        })
+        .collect()
+}
+
+/// Brings the app's front window forward, or opens the app if it has none.
+fn show(name: &str) -> Done {
+    let Some(window) = windows_of(name).into_iter().next() else { return open(name) };
+    // SAFETY: neither takes pointers, and both only fail on a window that has closed.
+    unsafe {
+        if IsIconic(window.handle).as_bool() {
+            let _ = ShowWindow(window.handle, SW_RESTORE); // Returns the earlier state.
+        }
+        let _ = SetForegroundWindow(window.handle); // The check below tells.
+    }
+    // SAFETY: takes nothing and returns a handle that is only compared.
+    if wait_until(Duration::from_secs(2), || unsafe { GetForegroundWindow() } == window.handle) {
+        Ok(format!("{name} is in front."))
+    } else {
+        Err(format!("Windows kept {name} behind. Click it on the taskbar."))
+    }
+}
+
 /// Asks each window to close, as its X button does, so an app can still offer to
 /// save. Nothing is ever ended by force.
 fn close(name: &str) -> Done {
@@ -430,6 +465,8 @@ mod tests {
     #[test]
     fn an_unknown_app_is_an_error() {
         assert!(run(&Action::Open("no such app zzz".into()), &AtomicBool::new(false)).is_err());
+        assert!(run(&Action::Show("no such app zzz".into()), &AtomicBool::new(false)).is_err());
+        assert!(open_windows(Some("no such app zzz")).is_empty());
         assert!(run(&Action::Close("no such app zzz".into()), &AtomicBool::new(false)).is_err());
     }
 }

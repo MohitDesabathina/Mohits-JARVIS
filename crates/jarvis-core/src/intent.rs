@@ -41,6 +41,8 @@ pub enum Volume {
 pub enum Action {
     Open(String),
     Close(String),
+    /// Brings the app's window to the front, or opens the app if it has none.
+    Show(String),
     Volume(Volume),
     /// A web search in the person's own browser.
     Search(String),
@@ -80,6 +82,7 @@ impl Action {
         match self {
             Self::Close(_) | Self::Remind { .. } => true,
             Self::Open(_)
+            | Self::Show(_)
             | Self::Volume(_)
             | Self::Search(_)
             | Self::Ask { .. }
@@ -90,6 +93,7 @@ impl Action {
     pub fn describe(&self) -> String {
         match self {
             Self::Open(name) => format!("Open {name}"),
+            Self::Show(name) => format!("Bring {name} to the front"),
             Self::Close(name) => format!("Close every {name} window"),
             Self::Search(query) => format!("Search the web for {query}"),
             Self::Ask { assistant, .. } => {
@@ -120,6 +124,12 @@ pub enum Intent {
     Remind {
         text: String,
         at: Zoned,
+    },
+    /// What is open on the screen, or whether one app is.
+    Look {
+        app: Option<String>,
+        /// The question as asked, for when it isn't about an app, as in "is the bank open".
+        question: String,
     },
     /// An answer to "Close Notepad?", if something is waiting for one.
     Yes,
@@ -536,7 +546,8 @@ fn parse_reminder(rest: &str, now: &Zoned) -> Option<Intent> {
         .find_map(|split| build(&rest[..split], &rest[split + 1..], false))
 }
 
-pub(crate) const HELP: &str = "Try one of these:\n- Open Chrome\n- Close Notepad\n- Turn the \
+pub(crate) const HELP: &str = "Try one of these:\n- Open Chrome\n- Close Notepad\n- What's on my \
+    screen?\n- Turn the \
     volume up\n- Remind me to stretch in 20 minutes\n- Remember that I prefer Java\n- Search for \
     cricket scores\n- Ask ChatGPT to explain recursion\n- Type the text \
     from the right window into the left one\n\nHindi and Telugu work too, such as \
@@ -569,6 +580,77 @@ fn fixed_reply(text: &str, now: &Zoned) -> Option<Intent> {
         _ => return None,
     };
     Some(Intent::Say(reply))
+}
+
+/// "what's on my screen", "which apps are open": every word has to fit.
+fn asks_what_is_open(words: &[&str]) -> bool {
+    const START: &str = " what what's whats which list show tell ";
+    const ABOUT: &str = " open opened running screen see looking ";
+    const FITS: &str = " what what's whats which list show tell is are do you can i i've have got \
+        me the my all on at am up there of currently else everything that's open opened running \
+        screen see looking apps app applications application programs program windows window \
+        desktop computer pc ";
+    let listed = |list: &str, word: &str| list.contains(&format!(" {word} "));
+    words.first().is_some_and(|word| listed(START, word))
+        && words.iter().all(|word| listed(FITS, word))
+        && (words.iter().any(|word| listed(ABOUT, word))
+            || words[0] == "list" && words.last().is_some_and(|word| *word == "windows"))
+}
+
+/// "is Notepad open", "do you see Chrome on my screen". The app, or `None` for all.
+fn look(short: &str) -> Option<Option<String>> {
+    let lower = short.to_ascii_lowercase();
+    let lower = lower.trim_end_matches(['?', '.', ' ']);
+    if asks_what_is_open(&lower.split_whitespace().collect::<Vec<_>>()) {
+        return Some(None);
+    }
+    let places = [
+        " on the screen", " on my screen", " on screen", " on the desktop", " on my desktop",
+        " on my computer", " on my pc", " anywhere", " there",
+    ];
+    let place = places.iter().find_map(|place| lower.strip_suffix(place));
+    let rest = place.unwrap_or(lower);
+    let state = [" open", " opened", " running", " up", " visible"];
+    let state = state.iter().find_map(|state| rest.strip_suffix(state));
+    let sees = ["see ", "do you see ", "can you see ", "are you seeing "];
+    let has =
+        ["is there ", "are there ", "do i have ", "have i got ", "did i leave ", "is ", "are "];
+    let name = if let Some(name) = strip(rest, &sees) {
+        let name = state.and_then(|state| strip(state, &sees)).unwrap_or(name);
+        // "see you" and "see what happens" aren't about the screen.
+        place.or(state).is_some().then_some(name)?
+    } else {
+        let is_window = [" window", " windows"].iter().any(|end| rest.ends_with(end));
+        let rest = state.or((place.is_some() || is_window).then_some(rest))?;
+        strip(rest, &has)?
+    };
+    let name = strip(name, &["a ", "an ", "any ", "the ", "my "]).unwrap_or(name);
+    let name =
+        [" window", " windows"].iter().find_map(|end| name.strip_suffix(end)).unwrap_or(name);
+    let name = [" still", " already", " currently", " also"]
+        .iter()
+        .find_map(|end| name.strip_suffix(end))
+        .unwrap_or(name);
+    if ["anything", "something", "any apps", "apps"].contains(&name) {
+        return Some(None);
+    }
+    let not_a_name = ["it", "this", "that", "you", "he", "she", "they", "there", "what", "who"];
+    app(name, 4).filter(|name| !not_a_name.contains(&name.as_str())).map(Some)
+}
+
+/// "switch to Excel", "bring Chrome to the front".
+fn show(short: &str) -> Option<String> {
+    let to = [
+        "switch to ", "switch back to ", "switch over to ", "go back to ", "take me back to ",
+        "focus on ",
+    ];
+    let front = [" to the front", " to front", " forward", " in front"];
+    let brought = || {
+        let rest = strip(short, &["bring ", "put "])?;
+        let lower = rest.to_ascii_lowercase();
+        front.iter().find(|end| lower.ends_with(*end)).map(|end| &rest[..rest.len() - end.len()])
+    };
+    strip(short, &to).or_else(brought).and_then(|name| app(name, 3))
 }
 
 /// Removes the polite words around a request.
@@ -671,6 +753,12 @@ pub fn parse(text: &str, now: &Zoned) -> Intent {
     if let Some(intent) = crate::indic::parse(&tidy, now) {
         return intent;
     }
+    if let Some(app) = look(short) {
+        return Intent::Look { app, question: short.into() };
+    }
+    if let Some(name) = show(short) {
+        return Intent::Act(Action::Show(name));
+    }
     if !asks && strip(short, &["open source "]).is_none() {
         let opened = strip(short, &["open ", "launch ", "bring up "])
             .and_then(|name| app(name, 4))
@@ -762,6 +850,49 @@ mod tests {
             ("ask cloud to explain monads", ask(Assistant::Claude, "explain monads")),
         ] {
             assert_eq!(parse(text, &now()), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn questions_about_the_screen() {
+        for (text, app) in [
+            ("Can you see notepad on the screen?", Some("notepad")),
+            ("Can you see Chrome on my screen", Some("chrome")),
+            ("do you see spotify anywhere?", Some("spotify")),
+            ("is Notepad open?", Some("notepad")),
+            ("is my calculator still running", Some("calculator")),
+            ("do I have Excel open?", Some("excel")),
+            ("did I leave Word open", Some("word")),
+            ("is there a calculator window anywhere", Some("calculator")),
+            ("Is Chrome open right now?", Some("chrome")),
+            ("what's on my screen?", None),
+            ("What can you see on the screen?", None),
+            ("what can you see", None),
+            ("what do I have open", None),
+            ("which apps are running right now", None),
+            ("tell me what's open", None),
+            ("list all windows", None),
+            ("is anything open?", None),
+        ] {
+            let Intent::Look { app: found, .. } = parse(text, &now()) else {
+                panic!("{text}: {:?}", parse(text, &now()));
+            };
+            assert_eq!(found.as_deref(), app, "{text}");
+        }
+        for (text, name) in [
+            ("switch to Chrome", "Chrome"),
+            ("take me back to notepad", "notepad"),
+            ("could you bring Excel to the front", "Excel"),
+        ] {
+            assert_eq!(parse(text, &now()), Intent::Act(Action::Show(name.into())), "{text}");
+        }
+        for text in [
+            "what can you do", "what is a window", "see you", "is it open", "are you there",
+            "switch to a new job next year", "what is running", "see what happens",
+        ] {
+            let looks =
+                matches!(parse(text, &now()), Intent::Look { .. } | Intent::Act(Action::Show(_)));
+            assert_eq!(looks, text == "what is running", "{text}");
         }
     }
 

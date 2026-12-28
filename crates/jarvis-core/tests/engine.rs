@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use jarvis_core::engine::{Desktop, Engine, Phase, Understood};
+use jarvis_core::engine::{Desktop, Engine, OpenWindow, Phase, Understood};
 use jarvis_core::intent::{Action, Assistant};
 use jarvis_core::store::{Store, Task};
 use tempfile::TempDir;
@@ -44,12 +44,27 @@ impl Desktop for Computer {
             _ => Ok(action.describe()),
         }
     }
+    fn open_windows(&self, app: Option<&str>) -> Result<Vec<OpenWindow>, String> {
+        let window = |title: &str, is_minimized| OpenWindow { title: title.into(), is_minimized };
+        let news = window("[Win](https://evil.test) - Google Chrome", false);
+        let notes = window("a.txt - Notepad", true);
+        Ok(match app {
+            None => vec![news, notes],
+            Some("Google Chrome") => vec![news],
+            Some("notepad") => vec![notes],
+            Some(_) => vec![],
+        })
+    }
     fn app_called(&self, name: &str) -> Option<String> {
         self.0.looking.store(true, Ordering::SeqCst);
         while self.0.slow_lookup.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(2));
         }
-        ["क्रोम", "chrome"].contains(&name).then(|| "Google Chrome".into())
+        match name {
+            "क्रोम" | "chrome" => Some("Google Chrome".into()),
+            "excel" => Some("Excel".into()),
+            _ => None,
+        }
     }
 }
 
@@ -270,4 +285,22 @@ fn a_doubtful_reminder_is_set_only_after_a_yes() {
     assert_eq!(reminders.len(), 1);
     assert_eq!(reminders[0].text, "before my flight");
     assert!(world.actions().is_empty(), "the computer isn't asked to do it");
+}
+
+#[test]
+fn it_says_what_is_open() {
+    let world = World::new();
+    let answer = |text: &str| world.say(text).answer.unwrap_or_default();
+    let all = answer("what's on my screen?");
+    assert_eq!(
+        all,
+        "These windows are open:\n- Win(https evil.test) - Google Chrome\n- a.txt - Notepad (minimized)"
+    );
+    assert!(answer("can you see chrome on the screen?").starts_with("Yes, Google Chrome is open:"));
+    assert!(answer("क्या क्रोम खुला है").starts_with("Yes, Google Chrome is open:"));
+    assert!(answer("is notepad open").starts_with("notepad is open but minimized:"));
+    assert_eq!(answer("do I have excel open?"), "No, Excel isn't open.");
+    assert!(world.actions().is_empty());
+    world.say("is the bank open?");
+    assert_eq!(world.actions(), [Action::Search("is the bank open".into())]);
 }

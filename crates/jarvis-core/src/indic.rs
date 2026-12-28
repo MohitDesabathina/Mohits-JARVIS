@@ -19,6 +19,38 @@ const CLOSE: &[&str] = &[
     "మూసివేయి", "మూసేయండి", "మూయి", "క్లోజ్ చెయ్యి", "క్లోజ్ చేయి", "క్లోజ్ చేయండి", "museyyi", "museyi", "moosey",
     "close cheyyi", "close cheyi", "close chey", "close cheyandi",
 ];
+/// "Is open" and "can be seen", after the app's name.
+const IS_OPEN: &[&str] = &[
+    "खुला है", "खुली है", "खुले हैं", "खुला हुआ है", "चल रहा है", "चल रही है", "चालू है", "ओपन है", "दिख रहा है",
+    "दिख रही है", "दिखता है", "khula hai", "khuli hai", "khule hain", "chal raha hai",
+    "chal rahi hai", "chalu hai", "open hai", "dikh raha hai", "dikh rahi hai", "dikhta hai",
+    "ఓపెన్ ఉందా", "ఓపెన్ లో ఉందా", "ఓపెన్‌లో ఉందా", "ఓపెన్ అయి ఉందా", "ఓపెన్ అయ్యి ఉందా", "ఓపెన్ చేసి ఉందా", "ఓపెన్‌గా ఉందా",
+    "తెరిచి ఉందా", "నడుస్తోందా", "నడుస్తుందా", "కనిపిస్తోందా", "కనిపిస్తుందా", "కనపడుతోందా", "open unda",
+    "open lo unda", "open ayi unda", "open ayyi unda", "open chesi unda", "terichi unda",
+    "nadustonda", "nadustunda", "run avutonda", "kanipistonda", "kanipistunda", "kanapadutonda",
+];
+const WHAT_IS_OPEN: &[&str] = &[
+    "क्या खुला है", "क्या क्या खुला है", "क्या-क्या खुला है", "कौन से ऐप खुले हैं", "कौन कौन से ऐप खुले हैं",
+    "कौन सी विंडो खुली है", "kya khula hai", "kya kya khula hai", "kaun se app khule hain",
+    "kaun kaun se app khule hain", "kaun si app khuli hai", "kaun kaun si app khuli hai",
+    "ఏం ఓపెన్ ఉంది", "ఏమి ఓపెన్ ఉంది", "ఏం ఓపెన్ లో ఉంది", "ఏమేం ఓపెన్ ఉన్నాయి", "ఏ యాప్స్ ఓపెన్ లో ఉన్నాయి",
+    "ఏ యాప్స్ ఓపెన్ ఉన్నాయి", "ఏ యాప్స్ ఓపెన్ అయి ఉన్నాయి", "ఏ యాప్స్ నడుస్తున్నాయి", "em open undi", "em open lo undi",
+    "emem open unnayi", "e apps open lo unnayi", "e apps open unnayi", "ye apps open lo unnayi",
+];
+/// Only after "on the screen".
+const WHAT_IS_THERE: &[&str] = &[
+    "क्या है", "क्या क्या है", "क्या दिख रहा है", "क्या दिखता है", "kya hai", "kya kya hai",
+    "kya dikh raha hai", "kya dikhta hai", "ఏముంది", "ఏం ఉంది", "ఏమి ఉంది", "ఏమేం ఉన్నాయి", "ఏం ఉన్నాయి",
+    "ఏం కనిపిస్తోంది", "emundi", "em undi", "emi undi", "em unnayi", "emem unnayi", "em kanipistondi",
+];
+const ON_SCREEN: &[&str] = &[
+    "स्क्रीन पर", "स्क्रीन पे", "screen par", "screen pe", "screen pr", "స్క్రీన్ మీద", "స్క్రీన్ పై", "స్క్రీన్‌పై",
+    "స్క్రీన్ లో", "screen meeda", "screen mida", "screen pai", "screen lo",
+];
+const GO_TO: &[&str] = &[
+    "पर जाओ", "पर वापस जाओ", "को सामने लाओ", "par jao", "pe jao", "par wapas jao", "ko saamne lao",
+    "కి వెళ్ళు", "కి వెళ్లు", "కి వెళ్ళండి", "ki vellu", "ki velu", "ki vellandi",
+];
 const UP: &[&str] = &[
     "बढ़ाओ", "बढ़ा दो", "बढ़ाना", "तेज करो", "तेज कर दो", "badhao", "badha do", "tez karo", "పెంచు",
     "పెంచండి", "penchu", "penchandi",
@@ -147,6 +179,31 @@ fn before<'a>(text: &'a str, list: &[&str]) -> Option<&'a str> {
         (rest.ends_with(' ') && !rest.trim().is_empty()).then(|| rest.trim())
     };
     list.iter().filter_map(ends).min_by_key(|rest| rest.len())
+}
+
+/// "क्या क्रोम खुला है", "chrome open lo unda", "screen par kya hai".
+fn look(text: &str) -> Option<Option<String>> {
+    let mine = ["मेरी ", "मेरे ", "meri ", "mere ", "నా ", "naa "];
+    let text = mine.iter().find_map(|word| text.strip_prefix(word)).unwrap_or(text);
+    let place = ON_SCREEN.iter().find_map(|place| {
+        text.strip_prefix(plain(place).as_str()).and_then(|rest| rest.strip_prefix(' '))
+    });
+    if place.is_some_and(|rest| is(rest, WHAT_IS_THERE)) || is(place.unwrap_or(text), WHAT_IS_OPEN)
+    {
+        return Some(None);
+    }
+    let kya = &["क्या", "kya"];
+    let text = place.unwrap_or(text);
+    let text = before(text, kya).unwrap_or(text);
+    let text = text.strip_prefix("क्या ").or(text.strip_prefix("kya ")).unwrap_or(text);
+    let name = before(text, IS_OPEN)?;
+    // "Chrome screen par dikh raha hai"
+    let first = ON_SCREEN.iter().find_map(|place| {
+        name.strip_prefix(plain(place).as_str()).and_then(|rest| rest.strip_prefix(' '))
+    });
+    let name = object(first.or_else(|| before(name, ON_SCREEN)).unwrap_or(name));
+    let asks = name.split(' ').any(|word| is(word, QUESTION));
+    (name.split(' ').count() <= 3 && !asks).then(|| Some(name.into()))
 }
 
 fn object(text: &str) -> &str {
@@ -724,10 +781,16 @@ pub fn parse(text: &str, now: &Zoned) -> Option<Intent> {
         let query = before(query, ABOUT).unwrap_or(query);
         return Some(Intent::Act(Action::Search(query.into())));
     }
+    if let Some(app) = look(text) {
+        return Some(Intent::Look { app, question: text.clone() });
+    }
     let app = |rest: &str| {
         let name = object(rest);
         (name.split(' ').count() <= 4).then(|| name.to_string())
     };
+    if let Some(name) = before(text, GO_TO).and_then(app) {
+        return Some(Intent::Act(Action::Show(name)));
+    }
     if let Some(name) = before(text, CLOSE).and_then(app) {
         return Some(Intent::Act(Action::Close(name)));
     }
@@ -803,6 +866,38 @@ mod tests {
             ("what is a band", None),
         ] {
             assert_eq!(parse(text, &now()), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn questions_about_the_screen() {
+        for (text, app) in [
+            ("क्या नोटपैड खुला है?", Some("नोटपैड")),
+            ("क्रोम चल रहा है क्या", Some("क्रोम")),
+            ("Chrome khula hai kya", Some("chrome")),
+            ("kya screen par Notepad dikh raha hai", Some("notepad")),
+            ("నోట్‌ప్యాడ్ తెరిచి ఉందా", Some("నోట్ప్యాడ్")),
+            ("క్రోమ్ ఓపెన్ అయి ఉందా?", Some("క్రోమ్")),
+            ("Chrome open lo unda", Some("chrome")),
+            ("notepad kanipistonda", Some("notepad")),
+            ("स्क्रीन पर क्या-क्या खुला है", None),
+            ("मेरी स्क्रीन पर क्या है", None),
+            ("screen par kya dikh raha hai", None),
+            ("kaun kaun si app khuli hai", None),
+            ("స్క్రీన్ మీద ఏముంది", None),
+            ("screen meeda em unnayi", None),
+            ("ఏ యాప్స్ ఓపెన్ అయి ఉన్నాయి", None),
+        ] {
+            let Some(Intent::Look { app: found, .. }) = parse(text, &now()) else {
+                panic!("{text}: {:?}", parse(text, &now()));
+            };
+            assert_eq!(found.as_deref(), app, "{text}");
+        }
+        assert_eq!(parse("Chrome par jao", &now()), act(Action::Show("chrome".into())));
+        assert_eq!(parse("క్రోమ్ కి వెళ్ళు", &now()), act(Action::Show("క్రోమ్".into())));
+        for text in ["kya chal raha hai", "यह क्या है", "బయట ఏముంది"]
+        {
+            assert!(!matches!(parse(text, &now()), Some(Intent::Look { .. })), "{text}");
         }
     }
 

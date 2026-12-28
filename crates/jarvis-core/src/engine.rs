@@ -21,9 +21,42 @@ use crate::store::{Indicators, Memory, Outcome, Reminder, Result, Store, Task, c
 pub trait Desktop: Send + Sync {
     fn run(&self, action: &Action, stop: &AtomicBool) -> std::result::Result<String, String>;
 
+    /// The windows a person can see, front to back, of one app or of all.
+    fn open_windows(&self, app: Option<&str>) -> std::result::Result<Vec<OpenWindow>, String>;
+
     /// The proper name of the one installed app that a spoken or misspelled name
     /// means, if there is exactly one.
     fn app_called(&self, name: &str) -> Option<String>;
+}
+
+#[derive(Clone, Debug)]
+pub struct OpenWindow {
+    /// Written by the app or a web page, so it is only ever shown.
+    pub title: String,
+    pub is_minimized: bool,
+}
+
+/// How many windows an answer lists.
+const LISTED: usize = 12;
+
+/// A title as plain text: an answer is shown as Markdown, and a title mustn't add links.
+fn plain_title(title: &str) -> String {
+    let title = title.replace("://", " ").replace("www.", "www ");
+    let kept = title.chars().filter(|c| !c.is_control() && !"[]<>`*_|\\~#".contains(*c));
+    let short: String = kept.take(80).collect();
+    short.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn list(windows: &[OpenWindow]) -> String {
+    let line = |window: &OpenWindow| {
+        let note = if window.is_minimized { " (minimized)" } else { "" };
+        format!("\n- {}{note}", plain_title(&window.title))
+    };
+    let mut lines: String = windows.iter().take(LISTED).map(line).collect();
+    if windows.len() > LISTED {
+        lines += &format!("\n- and {} more", windows.len() - LISTED);
+    }
+    lines
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -130,7 +163,8 @@ impl Engine {
         match parse(text, &Zoned::now()) {
             Intent::Unknown(_) => Understood::No,
             Intent::Act(Action::Search(_)) => Understood::Partly,
-            Intent::Act(Action::Open(name) | Action::Close(name))
+            Intent::Act(Action::Open(name) | Action::Close(name) | Action::Show(name))
+            | Intent::Look { app: Some(name), .. }
                 if self.desktop.app_called(&name).is_none() =>
             {
                 Understood::Partly
@@ -189,6 +223,27 @@ impl Engine {
             Intent::Remind { text, at } => {
                 let due = at.timestamp().as_millisecond();
                 self.remind(&text, due)?
+            }
+            Intent::Look { app: None, .. } => match self.desktop.open_windows(None) {
+                Ok(windows) if windows.is_empty() => "No other windows are open.".into(),
+                Ok(windows) => format!("These windows are open:{}", list(&windows)),
+                Err(reason) => reason,
+            },
+            Intent::Look { app: Some(name), question } => {
+                let proper = self.desktop.app_called(&name);
+                let shown = proper.clone().unwrap_or(name);
+                match self.desktop.open_windows(Some(&shown)) {
+                    // "Is the bank open?" isn't about this computer.
+                    Ok(windows) if windows.is_empty() && proper.is_none() => {
+                        return self.start(text, Action::Search(question), stops);
+                    }
+                    Ok(windows) if windows.is_empty() => format!("No, {shown} isn't open."),
+                    Ok(windows) if windows.iter().all(|window| window.is_minimized) => {
+                        format!("{shown} is open but minimized:{}", list(&windows))
+                    }
+                    Ok(windows) => format!("Yes, {shown} is open:{}", list(&windows)),
+                    Err(reason) => reason,
+                }
             }
             Intent::Yes => {
                 let waiting = self.store().awaiting()?;
@@ -250,6 +305,7 @@ impl Engine {
         match action {
             Action::Open(name) => Action::Open(proper(name)),
             Action::Close(name) => Action::Close(proper(name)),
+            Action::Show(name) => Action::Show(proper(name)),
             other => other,
         }
     }

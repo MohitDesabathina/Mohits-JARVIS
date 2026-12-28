@@ -11,7 +11,7 @@ mod windows;
 use std::sync::atomic::AtomicBool;
 
 pub use awake::Awake;
-use jarvis_core::engine::Desktop;
+use jarvis_core::engine::{Desktop, OpenWindow};
 use jarvis_core::intent::Action;
 
 pub struct ThisComputer;
@@ -25,6 +25,16 @@ impl Desktop for ThisComputer {
     #[cfg(not(windows))]
     fn run(&self, action: &Action, _: &AtomicBool) -> Result<String, String> {
         Err(format!("I can't do this on this system yet: {}.", action.describe()))
+    }
+
+    #[cfg(windows)]
+    fn open_windows(&self, app: Option<&str>) -> Result<Vec<OpenWindow>, String> {
+        Ok(windows::open_windows(app))
+    }
+
+    #[cfg(not(windows))]
+    fn open_windows(&self, _: Option<&str>) -> Result<Vec<OpenWindow>, String> {
+        Err("I can't see which windows are open on this system yet.".into())
     }
 
     #[cfg(windows)]
