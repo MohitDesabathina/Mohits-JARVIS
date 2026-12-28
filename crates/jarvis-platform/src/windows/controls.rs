@@ -403,6 +403,9 @@ pub fn enter(text: &str, field: &str, app: &str, replaces: bool, stop: &AtomicBo
     }
     let place = Place::new(app)?;
     let mut fields = place.of_kind(&FIELDS)?;
+    if replaces {
+        fields.retain(|control| control.kind != UIA_DocumentControlTypeId);
+    }
     // A password field's content is never even asked for.
     fields.retain(|control| !control.is_password && !is_secret(&control.name) && control.writes);
     let control = if field.is_empty() {

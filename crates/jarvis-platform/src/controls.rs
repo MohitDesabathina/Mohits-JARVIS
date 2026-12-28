@@ -70,8 +70,11 @@ pub fn is_off_limits(program: &str) -> bool {
     program.is_empty() || PROGRAMS.contains(&program.replace('-', " ").as_str())
 }
 
-/// Whether a field that holds `text` may be filled in. Several lines are a document, which is
-/// never written over.
+/// More than this is a text of its own, not the value of a field.
+const LONGEST_VALUE: usize = 200;
+
+/// Whether a field that holds `text` may be filled in. Several lines or a long text are a
+/// document, which is never written over.
 pub fn may_write(text: &str, replaces: bool) -> Result<(), String> {
     if text.trim().is_empty() {
         Ok(())
@@ -79,8 +82,10 @@ pub fn may_write(text: &str, replaces: bool) -> Result<(), String> {
         Err("That field already has text. To write over it, say \"replace the text in the City \
              field in Excel with Delhi\", with your own names."
             .into())
-    } else if text.trim().contains(['\n', '\r']) {
-        Err("That field holds several lines, and I don't write over those.".into())
+    } else if text.chars().count() > LONGEST_VALUE
+        || text.trim().contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        Err("That field holds several lines or a long text, and I don't write over those.".into())
     } else {
         Ok(())
     }
@@ -148,6 +153,8 @@ mod tests {
         assert!(may_write(" \r\n", false).is_ok() && may_write("Pune", true).is_ok());
         assert!(may_write("Pune", false).is_err_and(|why| why.contains("already has text")));
         assert!(may_write("one\rtwo", true).is_err() && may_write("one\ntwo", true).is_err());
+        assert!(may_write("a\u{2028}b", true).is_err());
+        assert!(may_write(&"word ".repeat(20_000), true).is_err(), "a note of one paragraph");
     }
 
     #[test]

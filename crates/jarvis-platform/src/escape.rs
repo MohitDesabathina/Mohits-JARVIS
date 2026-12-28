@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 /// The longest time between the two presses.
 const TWICE_WITHIN: Duration = Duration::from_millis(600);
 
-/// Whether Escape is held down now, in any window.
+/// Whether Escape is held down, or was pressed since the last look, in any window.
 pub fn is_escape_down() -> bool {
     #[cfg(windows)]
     return crate::windows::is_escape_down();

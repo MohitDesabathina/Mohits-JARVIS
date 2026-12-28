@@ -52,10 +52,11 @@ const CLOSE_WAIT: Duration = Duration::from_secs(4);
 
 type Done = Result<String, String>;
 
+/// Whether Escape is held down, or was pressed since the last look.
 pub fn is_escape_down() -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
-    // SAFETY: takes no pointers. The top bit, so a negative number, means held down now.
-    unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) < 0 }
+    // SAFETY: takes no pointers. The top bit means held down now, the lowest pressed since.
+    unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) != 0 }
 }
 
 fn told(error: windows::core::Error) -> String {

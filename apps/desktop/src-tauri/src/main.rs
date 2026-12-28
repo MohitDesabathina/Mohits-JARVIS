@@ -34,6 +34,8 @@ const QUIT: &str = "--quit";
 /// How often Escape is looked at while an action runs, and how often for an action.
 const KEY_CHECK: Duration = Duration::from_millis(30);
 const ACTION_CHECK: Duration = Duration::from_millis(300);
+/// How long an action may take to end before JARVIS closes.
+const ENDING: Duration = Duration::from_secs(3);
 const REMINDER_CHECK: Duration = Duration::from_secs(5);
 
 /// The engine, or why it could not start. The window shows the reason, because a
@@ -414,19 +416,18 @@ fn watch_reminders(app: AppHandle, engine: Arc<Engine>, mind: Arc<Mind>) {
     });
 }
 
-/// Escape pressed twice, in any window, stops everything. Looked at only during an action.
+/// Escape pressed twice, in any window, stops an action. The looks in between are rare, and
+/// only forget what was pressed before the action.
 fn watch_escape(app: AppHandle, engine: Arc<Engine>) {
     thread::spawn(move || {
         let mut keys = EscapeTwice::default();
         loop {
+            let is_twice = keys.look(is_escape_down(), Instant::now());
             if !engine.is_acting() {
-                keys = EscapeTwice::default();
                 thread::sleep(ACTION_CHECK);
                 continue;
             }
-            if keys.look(is_escape_down(), Instant::now())
-                && let Err(error) = stop_everything(&app, &engine)
-            {
+            if is_twice && let Err(error) = stop_everything(&app, &engine) {
                 eprintln!("stop: {error}");
             }
             thread::sleep(KEY_CHECK);
@@ -440,12 +441,20 @@ fn launched_again(app: &AppHandle, words: &[String]) {
         show(app);
         return;
     }
-    if let Some(Ok(engine)) = app.try_state::<Startup>().as_deref()
-        && let Err(error) = stop_everything(app, engine)
-    {
-        eprintln!("stop: {error}");
-    }
-    app.exit(0);
+    let app = app.clone();
+    // A thread of its own, so that the action can still use the window while it ends.
+    thread::spawn(move || {
+        if let Some(Ok(engine)) = app.try_state::<Startup>().as_deref() {
+            if let Err(error) = stop_everything(&app, engine) {
+                eprintln!("stop: {error}");
+            }
+            let start = Instant::now();
+            while engine.is_acting() && start.elapsed() < ENDING {
+                thread::sleep(KEY_CHECK);
+            }
+        }
+        app.exit(0);
+    });
 }
 
 fn start_engine(app: &AppHandle, minds: BothMinds) -> Startup {

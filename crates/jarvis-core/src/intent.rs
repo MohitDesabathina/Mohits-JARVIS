@@ -936,9 +936,12 @@ fn replace(rest: &str) -> Option<Intent> {
     let (to, word) =
         [" with ", " to "].iter().filter_map(|w| Some((lower[after..].find(w)?, w))).min()?;
     let app = app(&rest[after..after + to], 4)?;
-    let text = rest[after + to + word.len()..].trim_matches(['"', ' ']).to_string();
-    let field = rest[..at].trim_matches(['"', ' ']).to_string();
-    (!text.is_empty() && !field.is_empty()).then_some(Intent::Act(Action::Replace {
+    let quotes = ['"', '\u{201c}', '\u{201d}', ' '];
+    let text = rest[after + to + word.len()..].trim_matches(quotes).to_string();
+    let field = rest[..at].trim_matches(quotes).to_string();
+    // "The color of the search bar" is no field.
+    let is_plain = [" in ", " of "].iter().all(|word| !lower[..at].contains(word));
+    (!text.is_empty() && !field.is_empty() && is_plain).then_some(Intent::Act(Action::Replace {
         text,
         field,
         app,
@@ -1082,7 +1085,8 @@ pub(crate) fn from_command(command: &str, heard: &str, now: &Zoned) -> Option<In
     let name = |start: &str| {
         let name = after(start)?;
         let name = name.strip_suffix(" from screen").unwrap_or(name);
-        app(name.strip_suffix(" window").unwrap_or(name), 4)
+        let ends = [" window", " sheet", " page"];
+        app(ends.iter().find_map(|end| name.strip_suffix(end)).unwrap_or(name), 4)
     };
     let change = match command {
         "volume up" => Some(Volume::Up),
@@ -1125,7 +1129,10 @@ pub(crate) fn from_command(command: &str, heard: &str, now: &Zoned) -> Option<In
         let words = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
         let own = heard.split_whitespace().collect::<Vec<_>>();
         let count = words.split(' ').count();
-        let said = own.windows(count).find(|run| run.join(" ").to_lowercase() == words)?;
+        let is_whole = |at: usize| own.get(at + count).is_none_or(|next| follows_text(next));
+        let mut runs = own.windows(count).enumerate();
+        let (_, said) =
+            runs.find(|(at, run)| run.join(" ").to_lowercase() == words && is_whole(*at))?;
         Action::Enter { text: said.join(" "), field: String::new(), app: app(name, 4)? }
     } else if let Some(question) = after("chatgpt: ").or_else(|| after("claude: ")) {
         // The model mixes them up, so the person's own words decide which one.
@@ -1152,11 +1159,42 @@ pub(crate) fn from_command(command: &str, heard: &str, now: &Zoned) -> Option<In
         };
     };
     // "I can't hear it, nahi" may be about the sound, which is easy to turn back.
-    let refuses = refuses || !matches!(act, Action::Volume(_)) && says(&no);
+    let refuses = refuses
+        || !matches!(act, Action::Volume(_)) && says(&no)
+        || uses_control(&act) && refuses_control(&lower, &act);
     if refuses {
         return None;
     }
     if matches!(act, Action::Ask { .. }) { suggested(act) } else { Some(Intent::Act(act)) }
+}
+
+fn uses_control(act: &Action) -> bool {
+    matches!(act, Action::Press { .. } | Action::Enter { .. } | Action::Scroll { .. })
+}
+
+/// Whether anything in `heard` may mean "don't", as in "stop scrolling Chrome" or "save na
+/// dabana". Using a control can't be taken back, so a doubt is enough. A button can be called
+/// "Stop" or "Cancel", though, and typed text can hold any word.
+fn refuses_control(heard: &str, act: &Action) -> bool {
+    let own = match act {
+        Action::Press { control: own, .. } | Action::Enter { text: own, .. } => own.to_lowercase(),
+        _ => String::new(),
+    };
+    let own: Vec<_> = own.split_whitespace().collect();
+    heard.split_whitespace().filter(|word| !own.contains(word)).any(|word| {
+        word.ends_with("n't")
+            || ["stop", "cancel", "without", "na", "naa", "\u{0928}", "\u{0928}\u{093e}"]
+                .contains(&word)
+    })
+}
+
+/// Whether the person's text can end before this word. The model must not cut it short.
+fn follows_text(next: &str) -> bool {
+    const AFTER: &[&str] = &[
+        "in", "into", "on", "onto", "to", "down", "inside", "please", "likho", "likh", "likhna",
+        "likhdo", "type", "rayi", "raayi", "ani", "लिखो", "लिख", "लिखना", "टाइप", "రాయి", "అని", "టైప్",
+    ];
+    AFTER.contains(&next.trim_matches(['"', ',', '.']).to_lowercase().as_str())
 }
 
 /// `heard` in lower case, without what only looks like a refusal: "don't forget" is a wish to
@@ -1187,6 +1225,11 @@ fn is_telugu_refusal(word: &str) -> bool {
     let search = ["vetak", "vethak", "వెతక"].iter().any(|start| word.starts_with(start));
     if to.contains(&word) || search || to_ends.iter().any(|end| word.ends_with(end)) {
         return false;
+    }
+    // "నొక్కొద్దు": don't press. A kiss, a time of day and a border end the same way.
+    if word.ends_with("ద్దు") && !["ముద్దు", "పొద్దు", "హద్దు"].contains(&word)
+    {
+        return true;
     }
     if ["aku", "akandi", "akura", "odhu", "vaddhu"].iter().any(|end| word.ends_with(end)) {
         return true;
@@ -1332,6 +1375,10 @@ mod tests {
                 replace("New Delhi", "City", "Excel"),
             ),
             (
+                "change the Name field in Excel to \u{201c}Buy now\u{201d}",
+                replace("Buy now", "Name", "Excel"),
+            ),
+            (
                 "Change the search box in Chrome to \"oat milk\".",
                 replace("oat milk", "search", "Chrome"),
             ),
@@ -1349,9 +1396,15 @@ mod tests {
         assert!(
             matches!(parse("click save", &now()), Intent::Say(why) if why.contains("which app"))
         );
-        for text in ["press releases from Apple?", "type 2 diabetes?", "scroll", "change my mind"] {
+        for text in [
+            "press releases from Apple?", "type 2 diabetes?", "scroll", "change my mind",
+            "change the color of the search bar in Chrome to blue",
+        ] {
             let intent = parse(text, &now());
-            let uses = matches!(intent, Intent::Act(Action::Press { .. } | Action::Enter { .. }));
+            let uses = matches!(
+                intent,
+                Intent::Act(Action::Press { .. } | Action::Enter { .. } | Action::Replace { .. })
+            );
             assert!(!uses, "{text}: {intent:?}");
         }
     }
@@ -1630,7 +1683,7 @@ mod tests {
             act(Action::Press { control: "Reload".into(), app: "Chrome".into() })
         );
         assert_eq!(
-            read("scroll down in Excel", "further down the excel sheet"),
+            read("scroll down in Excel sheet", "further down the excel sheet"),
             act(Action::Scroll { app: "Excel".into(), down: true })
         );
         let typed = |text: &str| {
@@ -1640,6 +1693,29 @@ mod tests {
         assert_eq!(
             read("type in Notepad: hello ravi", "put Hello Ravi into notepad"),
             typed("Hello Ravi")
+        );
+        for (command, heard) in [
+            ("press Save in Word", "word mein save na dabana"),
+            ("press Save in Word", "वर्ड में सेव न दबाना"),
+            ("press Save in Word", "వర్డ్‌లో సేవ్ నొక్కొద్దు"),
+            ("press Save in Word", "వర్డ్‌లో సేవ్ నొక్కద్దు"),
+            ("scroll down in Chrome", "క్రోమ్‌లో కిందకి స్క్రోల్ చేయొద్దు"),
+            ("scroll down in Chrome", "please stop scrolling chrome"),
+            ("press Save in Word", "you shouldn\u{2019}t press save in word"),
+            ("press Send in Outlook", "cancel the send in outlook"),
+            ("press Save in Word", "I didn't press save in word"),
+            ("type in Notepad: hello", "notepad mein hello na likhna"),
+            ("type in Notepad: the meeting is", "put the meeting is cancelled into notepad"),
+        ] {
+            assert_eq!(read(command, heard), None, "{heard}");
+        }
+        assert!(read("press Stop in VLC", "hit the stop button in vlc").is_some());
+        assert_eq!(
+            read(
+                "type in Notepad: the meeting is cancelled",
+                "put the meeting is cancelled into notepad"
+            ),
+            typed("the meeting is cancelled")
         );
         assert_eq!(read("type in Notepad: Dear sir", "write a letter in notepad"), None);
         assert_eq!(read("type in Notepad: ", "write in notepad"), None);
