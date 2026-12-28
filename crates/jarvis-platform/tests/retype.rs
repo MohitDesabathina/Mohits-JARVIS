@@ -149,7 +149,7 @@ fn only_our_notepads() {
     let others = all_windows()
         .into_iter()
         .filter(|window| class_of(*window) == "notepad" && !ours.contains(&(window.0 as isize)));
-    assert_eq!(others.count(), 0, "a Notepad is open that these tests didn't open");
+    assert_eq!(others.count(), 0, "a Notepad is open, perhaps since a test that failed");
 }
 
 fn open(program: &str, arguments: &[&str], title: &str, left: i32) -> App {
@@ -176,7 +176,10 @@ fn open(program: &str, arguments: &[&str], title: &str, left: i32) -> App {
         thread::sleep(Duration::from_millis(50));
     };
     // A window that was there already isn't this test's to move, fill or close.
-    assert!(!before.contains(&window), "{title} opened inside another window");
+    assert!(
+        !before.contains(&window),
+        "{title} opened inside another window, perhaps one left by a test that failed"
+    );
     let file = arguments.first().filter(|_| program == NOTEPAD);
     let holds = file.map(|file| fs::read_to_string(file).expect("the file"));
     let holds = holds.unwrap_or_default().replace("\r\n", "\n");
