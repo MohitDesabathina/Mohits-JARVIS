@@ -6,6 +6,7 @@
 //! start while a Notepad that it didn't open is open: Windows 11 could add a tab to it.
 #![cfg(windows)]
 
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::process::{Child, Command};
 use std::sync::Mutex;
@@ -21,8 +22,8 @@ use tempfile::TempDir;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetClassNameW, GetWindowTextW, IsWindow, IsWindowVisible,
-    PostMessageW, SW_SHOWNOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos, ShowWindow,
-    WM_CLOSE, WM_GETTEXT, WM_GETTEXTLENGTH, WM_SETTEXT,
+    PostMessageW, SMTO_NORMAL, SW_SHOWNOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos,
+    ShowWindow, WM_CLOSE, WM_GETTEXT, WM_GETTEXTLENGTH, WM_SETTEXT,
 };
 use windows::core::{BOOL, w};
 
@@ -32,6 +33,22 @@ const CHROME: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
 const LEFT: i32 = 0;
 const RIGHT: i32 = 510;
 
+/// Whether a window has only the test's own tab, with only the test's text.
+fn holds_only(areas: &[HWND], area: HWND, text: Option<&str>, holds: &str) -> bool {
+    areas == [area] && text == Some(holds)
+}
+
+#[test]
+fn a_notepad_with_anything_else_stays_open() {
+    let [one, two] = [1usize, 2].map(|handle| HWND(handle as *mut _));
+    assert!(holds_only(&[one], one, Some("text"), "text"));
+    assert!(!holds_only(&[one, two], one, Some("text"), "text"));
+    assert!(!holds_only(&[two], one, Some("text"), "text"));
+    assert!(!holds_only(&[], one, Some("text"), "text"));
+    assert!(!holds_only(&[one], one, Some("text and more"), "text"));
+    assert!(!holds_only(&[one], one, None, "text"));
+}
+
 /// The Notepad windows that these tests opened. No other one may be touched.
 static OURS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
@@ -39,23 +56,34 @@ static OURS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 struct App {
     process: Child,
     window: HWND,
-    is_notepad: bool,
-    /// A new Notepad's text area, which was empty. It is emptied again before the end, so
-    /// Windows 11 doesn't bring the text back next time.
-    scratch: Option<HWND>,
+    /// If it is Notepad, its only text area.
+    notepad: Option<HWND>,
+    /// Whether it was opened without a file. Then it is emptied before the end, so Windows
+    /// 11 doesn't bring the text back next time.
+    scratch: bool,
+    /// What the test knows to be in it. Any other text is somebody's, and stays.
+    holds: RefCell<String>,
 }
 impl Drop for App {
     fn drop(&mut self) {
         // One process may own every Notepad window, somebody else's too, so Notepad is never
         // killed. Its window is asked to close.
-        if self.is_notepad {
-            // SAFETY: the text is a constant. A closed window makes the calls fail.
-            unsafe {
-                if let Some(area) = self.scratch {
-                    SendMessageW(area, WM_SETTEXT, None, Some(LPARAM(w!("").0 as isize)));
-                }
-                let _ = PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0));
+        if let Some(area) = self.notepad {
+            let is_ours = || {
+                let areas = text_areas(self.window);
+                holds_only(&areas, area, content(area).as_deref(), &self.holds.borrow())
+            };
+            if self.scratch && is_ours() {
+                // SAFETY: the text is a constant. A closed window makes the call fail.
+                unsafe { send(area, WM_SETTEXT, 0, w!("").0 as isize) };
+                self.holds.borrow_mut().clear();
             }
+            if !is_ours() {
+                println!("a test's Notepad holds other text or tabs, so it stays open");
+                return;
+            }
+            // SAFETY: takes no pointers.
+            let _ = unsafe { PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
             let asked = Instant::now();
             // SAFETY: takes no pointers.
             while unsafe { IsWindow(Some(self.window)) }.as_bool() {
@@ -121,11 +149,14 @@ fn only_our_notepads() {
     let others = all_windows()
         .into_iter()
         .filter(|window| class_of(*window) == "notepad" && !ours.contains(&(window.0 as isize)));
-    assert_eq!(others.count(), 0, "a Notepad is open that these tests didn't open");
+    assert_eq!(others.count(), 0, "a Notepad is open, perhaps since a test that failed");
 }
 
 fn open(program: &str, arguments: &[&str], title: &str, left: i32) -> App {
-    assert!(window_titled(title).is_none(), "{title} is open already");
+    assert!(
+        window_titled(title).is_none(),
+        "{title} is open already, perhaps since a test that failed"
+    );
     let before = all_windows();
     if program == NOTEPAD {
         only_our_notepads();
@@ -145,8 +176,14 @@ fn open(program: &str, arguments: &[&str], title: &str, left: i32) -> App {
         thread::sleep(Duration::from_millis(50));
     };
     // A window that was there already isn't this test's to move, fill or close.
-    assert!(!before.contains(&window), "{title} opened inside another window");
-    let scratch = (program == NOTEPAD && arguments.is_empty()).then(|| only_empty_area(window));
+    assert!(
+        !before.contains(&window),
+        "{title} opened inside another window, perhaps one left by a test that failed"
+    );
+    let file = arguments.first().filter(|_| program == NOTEPAD);
+    let holds = file.map(|file| fs::read_to_string(file).expect("the file"));
+    let holds = holds.unwrap_or_default().replace("\r\n", "\n");
+    let notepad = (program == NOTEPAD).then(|| only_area(window, &holds));
     if program == NOTEPAD {
         OURS.lock().expect("the list").push(window.0 as isize);
     }
@@ -156,22 +193,27 @@ fn open(program: &str, arguments: &[&str], title: &str, left: i32) -> App {
         SetWindowPos(window, None, left, 0, 500, 600, SWP_NOZORDER).expect("moved");
     }
     thread::sleep(Duration::from_millis(500));
-    App { process, window, is_notepad: program == NOTEPAD, scratch }
+    App { process, window, notepad, scratch: arguments.is_empty(), holds: RefCell::new(holds) }
 }
 
-/// Windows 11 may bring back somebody's tabs in a new Notepad. Then this stops before the
-/// test changes anything.
-fn only_empty_area(window: HWND) -> HWND {
+/// The one text area of a new Notepad, once it holds this. Windows 11 may bring back
+/// somebody's tabs in it. Then this stops before the test changes anything.
+fn only_area(window: HWND, holds: &str) -> HWND {
     let started = Instant::now();
-    while text_areas(window).is_empty() && started.elapsed() < Duration::from_secs(10) {
+    let loaded = || match text_areas(window)[..] {
+        [area] => content(area).is_some_and(|text| text == holds),
+        _ => false,
+    };
+    while !loaded() {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the new Notepad should have one tab, with only the test's text"
+        );
         thread::sleep(Duration::from_millis(50));
     }
     thread::sleep(Duration::from_secs(1)); // Until other tabs would be there too.
     let areas = text_areas(window);
     assert_eq!(areas.len(), 1, "the new Notepad should have one tab");
-    // SAFETY: takes no pointers.
-    let length = unsafe { SendMessageW(areas[0], WM_GETTEXTLENGTH, None, None) }.0;
-    assert_eq!(length, 0, "the new Notepad has text already");
     areas[0]
 }
 
@@ -179,20 +221,58 @@ fn empty_notepad(left: i32) -> App {
     open(NOTEPAD, &[], "Untitled - Notepad", left)
 }
 
-/// What the app's text area holds, with plain newlines.
+/// Sends one message, and gives up on an app that hangs.
+///
+/// # Safety
+/// `first` and `second` must be what `message` asks for, and outlive the call.
+unsafe fn send(area: HWND, message: u32, first: usize, second: isize) -> Option<usize> {
+    let mut result = 0;
+    // SAFETY: see above. The result is a live local.
+    let answered = unsafe {
+        SendMessageTimeoutW(
+            area,
+            message,
+            WPARAM(first),
+            LPARAM(second),
+            SMTO_NORMAL,
+            60_000,
+            Some(&raw mut result),
+        )
+    };
+    (answered.0 != 0).then_some(result)
+}
+
+/// What a text area holds, with plain newlines.
+fn content(area: HWND) -> Option<String> {
+    // SAFETY: the buffer has the size that is given, and outlives the call.
+    let text = unsafe {
+        let mut text = vec![0u16; send(area, WM_GETTEXTLENGTH, 0, 0)? + 1];
+        let copied = send(area, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize)?;
+        text.truncate(copied);
+        text
+    };
+    Some(plain(&class_of(area), &String::from_utf16(&text).ok()?))
+}
+
+/// Only a rich text area ends its lines with a lone return.
+fn plain(class: &str, text: &str) -> String {
+    let text = text.replace("\r\n", "\n");
+    if class.starts_with("richedit") { text.replace('\r', "\n") } else { text }
+}
+
+#[test]
+fn a_lost_newline_is_noticed() {
+    assert_eq!(plain("richeditd2dpt", "a\rb\r\nc"), "a\nb\nc");
+    assert_eq!(plain("edit", "a\rb\r\nc"), "a\rb\nc");
+    assert_eq!(plain("scintilla", "a\rb"), "a\rb");
+}
+
+/// What the app's visible text area holds.
 fn typed(app: &App) -> String {
     // SAFETY: takes no pointers.
     let visible = |area: &HWND| unsafe { IsWindowVisible(*area) }.as_bool();
     let area = text_areas(app.window).into_iter().find(visible).expect("a text area");
-    // SAFETY: the buffer outlives the calls.
-    unsafe {
-        let length = SendMessageW(area, WM_GETTEXTLENGTH, None, None).0 as usize;
-        let mut text = vec![0u16; length + 1];
-        let (size, start) = (WPARAM(text.len()), LPARAM(text.as_mut_ptr() as isize));
-        let copied = SendMessageW(area, WM_GETTEXT, Some(size), Some(start)).0 as usize;
-        let text = String::from_utf16(&text[..copied]).expect("text");
-        text.replace("\r\n", "\n").replace('\r', "\n")
-    }
+    content(area).expect("its text")
 }
 
 fn sample(lines: usize) -> String {
@@ -204,10 +284,15 @@ fn sample(lines: usize) -> String {
     text
 }
 
-fn retype(what: &str, lines: usize) -> Result<String, String> {
+/// Types the right window into the left one.
+fn retype(what: &str, lines: usize, left: &App) -> Result<String, String> {
     let start = Instant::now();
     let said = ThisComputer.run(&Action::Retype(Side::Right), &AtomicBool::new(false));
     println!("{what}: {lines} lines in {:.2?}: {said:?}", start.elapsed());
+    if said.is_ok() {
+        // JARVIS has just checked that this is what it typed.
+        *left.holds.borrow_mut() = typed(left);
+    }
     said
 }
 
@@ -271,11 +356,11 @@ fn from_notepad_to_notepad_and_only_when_empty() {
     fs::write(&file, text.replace('\n', "\r\n")).expect("a file");
     let _right = open(NOTEPAD, &[file.to_str().expect("a path")], "long.txt - Notepad", RIGHT);
     let left = empty_notepad(LEFT);
-    let said = retype("Notepad to Notepad", many()).expect("typed");
+    let said = retype("Notepad to Notepad", many(), &left).expect("typed");
     assert!(said.ends_with("every character matches."));
     assert!(typed(&left) == text);
     // Now the left window has text, which must stay as it is.
-    let again = retype("again", 0).expect_err("refused");
+    let again = retype("again", 0, &left).expect_err("refused");
     assert!(again.contains("already has text"), "{again}");
     assert!(typed(&left) == text);
 }
@@ -288,7 +373,7 @@ fn from_notepad_to_notepad_plus_plus() {
     fs::write(&file, text.replace('\n', "\r\n")).expect("a file");
     let _right = open(NOTEPAD, &[file.to_str().expect("a path")], "long.txt - Notepad", RIGHT);
     let left = open(NOTEPAD_PLUS, &["-multiInst", "-nosession"], "- Notepad++", LEFT);
-    retype("Notepad to Notepad++", many()).expect("typed");
+    retype("Notepad to Notepad++", many(), &left).expect("typed");
     assert!(typed(&left) == text);
 }
 
@@ -305,7 +390,7 @@ fn from_a_chrome_page_to_notepad() {
     let arguments = [&profile, "--no-first-run", "--no-default-browser-check", page];
     let _right = open(CHROME, &arguments, "long page - ", RIGHT);
     let left = empty_notepad(LEFT);
-    retype("Chrome to Notepad", LINES).expect("typed");
+    retype("Chrome to Notepad", LINES, &left).expect("typed");
     let found = typed(&left);
     assert_eq!(found.lines().count(), LINES);
     assert!(found.trim_end() == text.trim_end(), "{:?}", found.lines().take(3).collect::<Vec<_>>());
@@ -363,7 +448,7 @@ fn compare(right: &App, what: &str, text: &str, most_wrong: f64) {
     unsafe { SetWindowPos(right.window, None, RIGHT, 0, 514, 740, SWP_NOZORDER) }.expect("larger");
     thread::sleep(Duration::from_secs(1));
     let left = empty_notepad(LEFT);
-    let said = retype(&format!("Picture ({what})"), count);
+    let said = retype(&format!("Picture ({what})"), count, &left);
     let found = typed(&left);
     let (wanted, found): (Vec<_>, Vec<_>) = (text.lines().collect(), found.lines().collect());
     let wrong: usize = wanted.iter().zip(&found).map(|(one, two)| distance(one, two)).sum();
