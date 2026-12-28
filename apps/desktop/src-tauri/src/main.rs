@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use jarvis_core::engine::{Engine, Snapshot, Understood};
+use jarvis_core::engine::{Engine, Interpreter, Snapshot, Understood};
 use jarvis_core::store::Store;
-use jarvis_platform::{Awake, ThisComputer};
+use jarvis_mind::Mind;
+use jarvis_platform::{Awake, ThisComputer, has_free_memory};
 use jarvis_voice::{Language, Progress, Voice};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
@@ -34,6 +35,22 @@ type KeptAwake = Arc<Mutex<Option<Awake>>>;
 struct StopDownload(Arc<AtomicBool>);
 type Shared<'a> = State<'a, Startup>;
 type Reply<T> = Result<T, String>;
+
+/// What Gemma needs while it works, in megabytes, with some to spare for other apps.
+const MIND_NEEDS: u64 = 3_500;
+
+struct LocalMind(Arc<Mind>);
+impl Interpreter for LocalMind {
+    fn command(&self, text: &str, stopped: &dyn Fn() -> bool) -> Option<String> {
+        if !self.0.is_loaded() && !has_free_memory(MIND_NEEDS) {
+            eprintln!("too little free memory for the language model");
+            return None;
+        }
+        // Without it, JARVIS still knows its fixed phrases.
+        let line = self.0.command(text, stopped);
+        line.map_err(|error| eprintln!("{error}")).ok().flatten()
+    }
+}
 
 fn told(error: impl std::fmt::Display) -> String {
     error.to_string()
@@ -135,10 +152,33 @@ async fn install_speech(
     away(engine, move |engine| {
         let (_, languages) = languages(engine)?;
         Ok(voice.install(&languages, &stop, |percent| {
-            let _ = app.emit("speech-download", percent); // Fails only while closing.
+            let _ = app.emit("download", percent); // Fails only while closing.
         }))
     })
     .await?
+}
+
+/// The megabytes left to download before freer wording is understood. 0 means it is ready.
+#[tauri::command]
+async fn mind(mind: State<'_, Arc<Mind>>) -> Reply<u64> {
+    let mind = Arc::clone(&mind);
+    async_runtime::spawn_blocking(move || mind.megabytes()).await.map_err(told)
+}
+
+#[tauri::command]
+async fn install_mind(
+    app: AppHandle,
+    mind: State<'_, Arc<Mind>>,
+    stop: State<'_, StopDownload>,
+) -> Reply<()> {
+    let (mind, stop) = (Arc::clone(&mind), Arc::clone(&stop.0));
+    stop.store(false, Ordering::SeqCst);
+    let install = move || {
+        mind.install(&stop, |percent| {
+            let _ = app.emit("download", percent); // Fails only while closing.
+        })
+    };
+    async_runtime::spawn_blocking(install).await.map_err(told)?
 }
 
 #[tauri::command]
@@ -281,7 +321,7 @@ fn announce(app: &AppHandle, text: &str) -> Reply<()> {
     notice.show().map(drop).map_err(told)
 }
 
-fn watch_reminders(app: AppHandle, engine: Arc<Engine>) {
+fn watch_reminders(app: AppHandle, engine: Arc<Engine>, mind: Arc<Mind>) {
     thread::spawn(move || {
         loop {
             let due = engine.store().take_due();
@@ -301,27 +341,30 @@ fn watch_reminders(app: AppHandle, engine: Arc<Engine>) {
                 }
                 Err(error) => eprintln!("reminders could not be read: {error}"),
             }
+            mind.rest(); // Here, so it needs no thread of its own.
             thread::sleep(REMINDER_CHECK);
         }
     });
 }
 
-fn start_engine(app: &AppHandle) -> Startup {
+fn start_engine(app: &AppHandle, mind: Arc<Mind>) -> Startup {
     let folder = app.path().app_local_data_dir().map_err(told)?;
     let store = Store::open(&folder, now_ms).map_err(told)?;
     let handle = app.clone();
-    Ok(Engine::new(store, Box::new(ThisComputer), move || {
+    Ok(Engine::new(store, Box::new(ThisComputer), Box::new(LocalMind(mind)), move || {
         let _ = handle.emit("changed", ()); // Fails only while the app is closing.
     }))
 }
 
 fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    let engine = start_engine(app.handle());
+    let folder = app.path().app_local_data_dir().unwrap_or_default();
+    let mind = Arc::new(Mind::new(folder.join("mind")));
+    app.manage(Arc::clone(&mind));
+    let engine = start_engine(app.handle(), Arc::clone(&mind));
     app.manage(engine.clone());
     let awake = engine.as_ref().ok().and_then(|engine| keep_awake(engine));
     app.manage::<KeptAwake>(Arc::new(Mutex::new(awake)));
-    let models = app.path().app_local_data_dir().unwrap_or_default().join("speech");
-    let voice = Arc::new(Voice::new(models));
+    let voice = Arc::new(Voice::new(folder.join("speech")));
     app.manage(voice);
     app.manage(StopDownload::default());
     let Ok(engine) = engine else {
@@ -330,7 +373,7 @@ fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     };
-    watch_reminders(app.handle().clone(), Arc::clone(&engine));
+    watch_reminders(app.handle().clone(), Arc::clone(&engine), mind);
 
     let stopper = Arc::clone(&engine);
     let shortcut = app.global_shortcut().on_shortcut(STOP_SHORTCUT, move |app, _, event| {
@@ -423,9 +466,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             snapshot, submit, stop_all, stop, approve, speech, set_speech_language, install_speech,
-            stop_download, listen, finish_listening, set_owner, forget, delete_reminder,
-            clear_history, starts_with_computer, set_starts_with_computer, keeps_awake,
-            set_keeps_awake
+            mind, install_mind, stop_download, listen, finish_listening, set_owner, forget,
+            delete_reminder, clear_history, starts_with_computer, set_starts_with_computer,
+            keeps_awake, set_keeps_awake
         ])
         .run(tauri::generate_context!());
     if let Err(error) = result {

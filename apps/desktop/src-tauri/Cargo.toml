@@ -13,6 +13,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 jarvis-core = { path = "../../../crates/jarvis-core" }
+jarvis-mind = { path = "../../../crates/jarvis-mind" }
 jarvis-platform = { path = "../../../crates/jarvis-platform" }
 jarvis-voice = { path = "../../../crates/jarvis-voice" }
 notify-rust = "4"

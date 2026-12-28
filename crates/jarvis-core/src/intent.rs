@@ -779,6 +779,101 @@ pub fn parse(text: &str, now: &Zoned) -> Intent {
     Intent::Unknown(full.into())
 }
 
+/// Whether [`parse`] only searched because nothing else fitted, and the words may be a
+/// request, as in "could you see to it that Chrome closes?".
+pub(crate) fn may_be_a_request(text: &str, intent: &Intent) -> bool {
+    let Intent::Act(Action::Search(query)) = intent else { return false };
+    let tidy = text.replace('\u{2019}', "'");
+    let whole = without_manners(&tidy);
+    let asks_for_facts = [
+        "what ", "what's ", "who ", "who's ", "whose ", "when ", "where ", "where's ", "why ",
+        "how ", "which ", "explain ", "define ", "tell me about ",
+    ];
+    query.split_whitespace().count() == whole.split_whitespace().count()
+        && strip(whole, &asks_for_facts).is_none()
+}
+
+/// Reads a command that the language model made out of `heard`. The model can be wrong,
+/// so what it writes is only a suggestion: anything unexpected is `None`, the person's own
+/// words are what gets saved or searched for, and every reminder is asked about.
+pub(crate) fn from_command(command: &str, heard: &str, now: &Zoned) -> Option<Intent> {
+    let heard = heard.trim();
+    let after = |start: &str| command.strip_prefix(start).map(str::trim).filter(|t| !t.is_empty());
+    let name = |start: &str| {
+        let name = after(start)?;
+        let name = name.strip_suffix(" from screen").unwrap_or(name);
+        app(name.strip_suffix(" window").unwrap_or(name), 4)
+    };
+    let change = match command {
+        "volume up" => Some(Volume::Up),
+        "volume down" => Some(Volume::Down),
+        "mute" => Some(Volume::Mute),
+        "unmute" => Some(Volume::Unmute),
+        _ => after("volume ")
+            .and_then(|level| level.parse().ok())
+            .filter(|level| *level <= 100)
+            .map(Volume::Set),
+    };
+    let lower = heard.to_lowercase();
+    let says = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    let act = if let Some(change) = change {
+        Action::Volume(change)
+    } else if let Some(name) = name("open ") {
+        Action::Open(name)
+    } else if let Some(name) = name("switch to ") {
+        Action::Show(name)
+    } else if let Some(name) = name("close ") {
+        return Some(Intent::Act(Action::Close(name)));
+    } else if let Some(name) = name("check ") {
+        return Some(Intent::Look { app: Some(name), question: heard.into() });
+    } else if let Some(question) = after("chatgpt: ").or_else(|| after("claude: ")) {
+        // The model mixes them up, so the person's own words decide which one.
+        let gpt = says(&["gpt", "जीपीटी", "జీపీటీ", "జిపిటి"]);
+        let claude = says(&["claude", "क्लॉड", "क्लाउड", "क्लोड", "క్లాడ్", "క్లౌడ్"]);
+        let assistant = match (gpt, claude) {
+            (true, false) => Assistant::ChatGpt,
+            (false, true) => Assistant::Claude,
+            _ => return None,
+        };
+        Action::Ask { assistant, question: question.into() }
+    } else {
+        return match command {
+            "list windows" => Some(Intent::Look { app: None, question: heard.into() }),
+            "time" | "date" => fixed_reply(
+                if command == "time" { "what time is it" } else { "what's the date" },
+                now,
+            ),
+            _ if after("search ").is_some() => Some(Intent::Act(Action::Search(heard.into()))),
+            _ if after("remember: ").is_some() => Some(Intent::Remember(heard.into())),
+            _ => suggested_reminder(command, now),
+        };
+    };
+    // "Don't open Chrome". What waits for a yes needs no such care.
+    let refuses =
+        ["don't", "don\u{2019}t", "do not", "dont ", "never ", " mat ", "मत", "వద్దు", "vaddu"];
+    (!says(&refuses)).then_some(Intent::Act(act))
+}
+
+/// "remind in 10 minutes: tea" or "remind tomorrow 8:00 am: meeting".
+fn suggested_reminder(command: &str, now: &Zoned) -> Option<Intent> {
+    let (when, text) = command.strip_prefix("remind ")?.split_once(": ")?;
+    let text = text.trim();
+    let at = if let Some(wait) = when.strip_prefix("in ") {
+        now.checked_add(delay(wait)?.minutes()).ok()?
+    } else {
+        let (day, time) = when.split_once(' ')?;
+        let at = now.with().time(clock_time(time)?).build().ok()?;
+        match day {
+            "tomorrow" => at.checked_add(1.day()).ok()?,
+            "today" if at > *now => at,
+            // "At 7" late in the evening means the next morning.
+            "today" => at.checked_add(1.day()).ok()?,
+            _ => return None,
+        }
+    };
+    (!text.is_empty()).then(|| remind(text, at, true))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1015,6 +1110,64 @@ mod tests {
     }
 
     #[test]
+    fn a_suggested_command_is_read_strictly() {
+        let read = |command: &str, heard: &str| from_command(command, heard, &now());
+        let act = |action| Some(Intent::Act(action));
+        assert_eq!(read("open Chrome", "get chrome going"), act(Action::Open("Chrome".into())));
+        assert_eq!(read("close Excel window", "shut it"), act(Action::Close("Excel".into())));
+        assert_eq!(read("switch to Word", "word please"), act(Action::Show("Word".into())));
+        assert_eq!(read("volume 60", "around sixty"), act(Action::Volume(Volume::Set(60))));
+        assert_eq!(read("volume 600", "louder"), None);
+        assert_eq!(read("open Chrome", "whatever, don't open chrome"), None);
+        assert_eq!(read("none", "I love you"), None);
+        assert_eq!(read("format disk", "x"), None);
+        assert_eq!(read("", ""), None);
+        assert_eq!(
+            read("remember: a car", "my car is on level 4, keep it in mind"),
+            Some(Intent::Remember("my car is on level 4, keep it in mind".into())),
+            "the person's own words are kept"
+        );
+        assert_eq!(
+            read("search x", "biryani recipe wanted"),
+            Some(search("biryani recipe wanted"))
+        );
+        // The model named the wrong one, or nobody named one.
+        let ask = |assistant| act(Action::Ask { assistant, question: "a haiku".into() });
+        assert_eq!(
+            read("claude: a haiku", "get ChatGPT to write a haiku"),
+            ask(Assistant::ChatGpt)
+        );
+        assert_eq!(read("claude: a haiku", "write a haiku"), None);
+        for (command, at) in [
+            ("remind in 45 minutes: tea", "2026-12-27T18:15"),
+            ("remind today 9:00 pm: tea", "2026-12-27T21:00"),
+            ("remind today 7:30 am: tea", "2026-12-28T07:30"),
+            ("remind tomorrow 12:00 pm: tea", "2026-12-28T12:00"),
+        ] {
+            let at: Zoned = format!("{at}:00[America/New_York]").parse().expect("a time");
+            let at = at.timestamp().as_millisecond();
+            let expected = act(Action::Remind { text: "tea".into(), at });
+            assert_eq!(read(command, "tea later"), expected, "{command}");
+        }
+        assert_eq!(read("remind in 0 minutes: tea", "x"), None);
+        assert_eq!(read("remind yesterday 9:00 pm: tea", "x"), None);
+    }
+
+    #[test]
+    fn only_an_implied_search_may_be_a_request() {
+        for (text, expected) in [
+            ("could anyone see to it that chrome closes?", true),
+            ("is it possible to have chrome", true),
+            ("who won the match?", false),
+            ("what is recursion", false),
+            ("search for could it be", false),
+            ("open Chrome", false),
+        ] {
+            assert_eq!(may_be_a_request(text, &parse(text, &now())), expected, "{text}");
+        }
+    }
+
+    #[test]
     fn repeated_words_do_not_nest() {
         let _ = parse(&"please don't ".repeat(4_000), &now());
     }
@@ -1023,6 +1176,7 @@ mod tests {
         #[test]
         fn never_panics(text in "\\PC{0,120}") {
             let _ = parse(&text, &now());
+            let _ = from_command(&text, &text, &now());
         }
         #[test]
         fn never_panics_after_a_command_word(

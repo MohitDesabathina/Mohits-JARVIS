@@ -9,8 +9,28 @@ runtime for the window.
 **No AI providers** (Mohit, 2026-12-27, replacing the brief's section 24). ChatGPT and
 Claude are ordinary apps. JARVIS copies the question and opens the app, and the person
 pastes it. It doesn't type or read there, which keeps to the providers' terms and
-needs no setup. The price is that JARVIS itself understands only the phrasings it was
-given. Questions it can't answer go to a web search.
+needs no setup. Questions JARVIS can't answer go to a web search.
+
+**A language model on the computer, for freer wording** (Mohit, 2026-12-28). It turns what
+was said into one command of a closed list. It doesn't answer questions, because small
+models make facts up, and it doesn't act. Fixed patterns come first: they are instant and
+always the same. Of four free models, measured on 116 phrases in the three languages on
+four cores without a graphics card:
+
+| Model | Right | Average | Download |
+| --- | --- | --- | --- |
+| Gemma 4 E2B | 99 | 1.0 s | 2.6 GB |
+| Qwen 3.5 2B | 76 | 0.7 s | 1.3 GB |
+| Qwen 3.5 0.8B | 40 of 64 | 0.6 s | 0.5 GB |
+| Gemma 3 1B | 21 of 64 | 0.7 s | 0.8 GB |
+
+Gemma 4 then got 28 of 31 new phrases right. It peaks at 4.2 GB of memory, part of which
+Windows can take back, and is dropped after 5 idle minutes. It is Apache 2.0. The file
+comes from Docker Hub, because it is free, has fixed addresses, and we could check it.
+
+**A reminder in doubt is asked about.** Four reviews in a row found wordings that set the
+wrong day, so listing them all doesn't work. Now anything left over that may say when
+turns the reminder into a question.
 
 **Speech runs on the computer.** It is free, private and works offline. Whisper base
 handles English. Whisper small dropped and misheard Hindi in our tests, so Hindi and
@@ -58,6 +78,8 @@ ideas only. OpenUltron is a renamed fork of Stanford's OpenJarvis (Apache 2.0).
 | windows | Windows apps, windows, volume, clipboard and staying awake |
 | sherpa-onnx | Runs the speech models |
 | cpal | Microphone on Windows and macOS |
+| llama-cpp-2 | Runs the language model inside JARVIS, so there is no second program |
+| notify-rust | Notices that report failure, which Tauri's plugin doesn't |
 | ureq, sha2, bzip2, tar | Fetch, check and unpack the speech models |
 | tauri and its official plugins | Window, tray, shortcut, notifications, startup, links |
 | react, react-dom | Interface |

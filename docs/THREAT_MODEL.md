@@ -10,8 +10,10 @@ Malware already running as Mohit is out of scope: it can do anything JARVIS can.
 | A page or app tells JARVIS to act | Only typed or spoken requests reach `Engine::submit` | By reading |
 | Someone else, or a video, speaks a command | The microphone is on only after a button or shortcut, and shows it. There is no speaker recognition: anyone nearby can be heard while it listens | No |
 | Misheard words do harm | Closing asks first; nothing can delete, buy or send | `tests/engine.rs` |
+| The language model suggests something harmful | It can only write commands of a closed list. Closing and reminders ask first; apps must exist; "don't" is checked separately | `freer_wording_goes_through_the_same_rules` |
+| A window's title carries a link or an instruction | Titles are only shown, as plain text, and never reach the language model | `it_says_what_is_open` |
 | Speech is recorded or leaked | Sound is held in memory and dropped; no code saves or sends it | By reading |
-| A changed speech model or library | Fixed address, size and SHA-256 | `only_the_expected_file_is_kept` |
+| A changed model or library | Fixed address, size and SHA-256 | `only_the_expected_file_is_accepted` |
 | A model archive writes elsewhere | Only three known names are taken, into one folder | `unpacks_by_name…` |
 | Script or tracking in text on screen | No raw HTML, no images, https links only, strict content security policy | `an answer can't run script…` |
 | Command injection | No shell; web searches are percent-escaped | Platform tests |

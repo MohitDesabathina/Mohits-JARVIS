@@ -30,7 +30,9 @@ export function App() {
   const [aloud, setAloud] = useState(() => localStorage.getItem("aloud") === "yes");
   const [speech, setSpeech] = useState<Speech | null>(null);
   const [offer, setOffer] = useState(false);
-  const [download, setDownload] = useState<number | null>(null);
+  const [download, setDownload] = useState<{ what: "speech" | "mind"; percent: number } | null>(null);
+  const [mindMb, setMindMb] = useState(0);
+  const [later, setLater] = useState(() => localStorage.getItem("mind-later") === "yes");
   const [mic, setMic] = useState<"off" | "listening" | "transcribing">("off");
   const [level, setLevel] = useState(0);
   const micOn = useRef(false);
@@ -92,6 +94,11 @@ export function App() {
     [],
   );
 
+  const loadMind = useCallback(
+    () => api.mind().then(setMindMb, (error: unknown) => setProblem(String(error))),
+    [],
+  );
+
   const talk = useCallback(async () => {
     if (micOn.current) {
       act(api.finishListening()); // A second press means "that's all".
@@ -126,7 +133,8 @@ export function App() {
 
   useEffect(() => {
     loadSpeech();
-  }, [loadSpeech]);
+    loadMind();
+  }, [loadSpeech, loadMind]);
 
   useEffect(() => {
     const events = [
@@ -140,7 +148,7 @@ export function App() {
         if (heard === null) setMic("transcribing");
         else setLevel(heard);
       }),
-      api.onDownload(setDownload),
+      api.onDownload((percent) => setDownload((now) => now && { ...now, percent })),
     ];
     for (const event of events) event.catch((error: unknown) => setProblem(String(error)));
     return () => {
@@ -148,16 +156,17 @@ export function App() {
     };
   }, [talk]);
 
-  const install = () => {
-    setDownload(0);
+  const install = (what: "speech" | "mind") => {
+    setDownload({ what, percent: 0 });
+    const [work, reload] =
+      what === "speech"
+        ? [api.installSpeech().then(() => setOffer(false)), loadSpeech]
+        : [api.installMind(), loadMind];
     act(
-      api
-        .installSpeech()
-        .then(() => setOffer(false))
-        .finally(() => {
-          setDownload(null);
-          loadSpeech();
-        }),
+      work.finally(() => {
+        setDownload(null);
+        reload();
+      }),
     );
   };
 
@@ -236,6 +245,8 @@ export function App() {
               aloud={aloud}
               language={speech?.language ?? "automatic"}
               setLanguage={setLanguage}
+              mindMb={download ? 0 : mindMb}
+              installMind={() => install("mind")}
               setAloud={(on) => {
                 localStorage.setItem("aloud", on ? "yes" : "no");
                 if (!on) hush();
@@ -250,29 +261,48 @@ export function App() {
         <div className="scroll">
           <Conversation tasks={data.tasks} act={act} />
         </div>
-        {offer && speech && speech.download_mb > 0 && (
+        {download ? (
           <div className="notice">
-            {download === null ? (
-              <>
-                <p>
-                  To understand speech on this PC, JARVIS needs a free, one-time download of{" "}
-                  {speech.download_mb} MB. Your voice then never leaves the PC.
-                </p>
-                <button className="primary" onClick={install}>
-                  Download
-                </button>
-                <button onClick={() => setOffer(false)}>Not now</button>
-              </>
-            ) : (
-              <>
-                <label>
-                  Downloading speech understanding: {download}%
-                  <progress max={100} value={download} />
-                </label>
-                <button onClick={() => act(api.stopDownload())}>Stop</button>
-              </>
-            )}
+            <label>
+              Downloading {download.what === "speech" ? "speech understanding" : "the AI"}:{" "}
+              {download.percent}%
+              <progress max={100} value={download.percent} />
+            </label>
+            <button onClick={() => act(api.stopDownload())}>Stop</button>
           </div>
+        ) : offer && speech && speech.download_mb > 0 ? (
+          <div className="notice">
+            <p>
+              To understand speech on this PC, JARVIS needs a free, one-time download of{" "}
+              {speech.download_mb} MB. Your voice then never leaves the PC.
+            </p>
+            <button className="primary" onClick={() => install("speech")}>
+              Download
+            </button>
+            <button onClick={() => setOffer(false)}>Not now</button>
+          </div>
+        ) : (
+          mindMb > 0 &&
+          !later && (
+            <div className="notice">
+              <p>
+                To understand you in your own words, JARVIS can use a free AI that runs only on
+                this PC. It is a one-time download of {(mindMb / 1000).toFixed(1)} GB, and uses up
+                to 4 GB of memory while it works.
+              </p>
+              <button className="primary" onClick={() => install("mind")}>
+                Download
+              </button>
+              <button
+                onClick={() => {
+                  localStorage.setItem("mind-later", "yes");
+                  setLater(true);
+                }}
+              >
+                Not now
+              </button>
+            </div>
+          )
         )}
         {problem && (
           <p className="problem" role="alert">

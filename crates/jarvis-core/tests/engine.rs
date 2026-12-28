@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use jarvis_core::engine::{Desktop, Engine, OpenWindow, Phase, Understood};
+use jarvis_core::engine::{Desktop, Engine, Interpreter, OpenWindow, Phase, Understood};
 use jarvis_core::intent::{Action, Assistant};
 use jarvis_core::store::{Store, Task};
 use tempfile::TempDir;
@@ -23,6 +23,9 @@ struct Seen {
     /// While set, finding an app doesn't finish.
     slow_lookup: AtomicBool,
     looking: AtomicBool,
+    suggestion: Mutex<String>,
+    slow_thinking: AtomicBool,
+    thought: Mutex<Vec<String>>,
 }
 
 struct Computer(Arc<Seen>);
@@ -68,6 +71,18 @@ impl Desktop for Computer {
     }
 }
 
+/// Suggests what a test scripted, after a wait if `slow_thinking` is set.
+struct Thinker(Arc<Seen>);
+impl Interpreter for Thinker {
+    fn command(&self, text: &str, stopped: &dyn Fn() -> bool) -> Option<String> {
+        self.0.thought.lock().expect("thoughts").push(text.into());
+        while self.0.slow_thinking.load(Ordering::SeqCst) && !stopped() {
+            thread::sleep(Duration::from_millis(2));
+        }
+        Some(self.0.suggestion.lock().expect("a suggestion").clone())
+    }
+}
+
 struct World {
     engine: Arc<Engine>,
     seen: Arc<Seen>,
@@ -79,7 +94,12 @@ impl World {
         let folder = TempDir::new().expect("a folder");
         let store = Store::open(folder.path(), now).expect("a store");
         let seen = Arc::<Seen>::default();
-        let engine = Engine::new(store, Box::new(Computer(Arc::clone(&seen))), || {});
+        let engine = Engine::new(
+            store,
+            Box::new(Computer(Arc::clone(&seen))),
+            Box::new(Thinker(Arc::clone(&seen))),
+            || {},
+        );
         Self { engine, seen, _folder: folder }
     }
 
@@ -303,4 +323,42 @@ fn it_says_what_is_open() {
     assert!(world.actions().is_empty());
     world.say("is the bank open?");
     assert_eq!(world.actions(), [Action::Search("is the bank open".into())]);
+}
+
+#[test]
+fn freer_wording_goes_through_the_same_rules() {
+    let world = World::new();
+    let suggest = |line: &str| *world.seen.suggestion.lock().expect("one") = line.into();
+    suggest("open chrome");
+    world.say("get chrome going");
+    assert_eq!(world.actions(), [Action::Open("Google Chrome".into())]);
+    suggest("close chrome");
+    let task = world.say("I'm done browsing in chrome");
+    assert_eq!(task.state, "awaiting_approval", "closing still asks");
+    world.say("no");
+    suggest("open no such app");
+    let task = world.say("fetch the thingamajig");
+    assert!(task.answer.expect("an answer").contains("don't know how"));
+    suggest("delete everything");
+    assert!(world.say("clean it all up").answer.expect("an answer").contains("didn't understand"));
+    assert_eq!(world.actions().len(), 1);
+    // Clear requests and plain questions never wait for it.
+    let before = world.seen.thought.lock().expect("thoughts").len();
+    world.say("open chrome");
+    world.say("who won the match?");
+    assert_eq!(world.seen.thought.lock().expect("thoughts").len(), before);
+}
+
+#[test]
+fn a_stop_ends_thinking() {
+    let world = World::new();
+    *world.seen.suggestion.lock().expect("one") = "open chrome".into();
+    world.seen.slow_thinking.store(true, Ordering::SeqCst);
+    let engine = Arc::clone(&world.engine);
+    let asking = thread::spawn(move || engine.submit("get chrome going").expect("accepted"));
+    world.until("thinking", || world.engine.snapshot().expect("one").phase == Phase::Thinking);
+    world.engine.stop_all().expect("stopped");
+    asking.join().expect("ended");
+    assert!(world.actions().is_empty());
+    assert_eq!(world.engine.snapshot().expect("one").phase, Phase::Idle);
 }

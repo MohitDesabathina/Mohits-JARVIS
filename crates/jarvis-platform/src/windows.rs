@@ -20,6 +20,7 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
@@ -95,6 +96,15 @@ fn take(text: PWSTR) -> String {
         CoTaskMemFree(Some(text.0.cast()));
         copy
     }
+}
+
+/// In megabytes.
+pub fn free_memory() -> Option<u64> {
+    let mut memory =
+        MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: the pointer is a live local that says its own size.
+    unsafe { GlobalMemoryStatusEx(&raw mut memory) }.ok()?;
+    Some(memory.ullAvailPhys / 1_000_000)
 }
 
 pub fn app_called(name: &str) -> Option<String> {

@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [main]
+    branches: [main, "claude/**"]
   pull_request:
   workflow_dispatch:
 
@@ -46,6 +46,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --workspace --all-targets
       - run: cargo test --locked --workspace
+      - name: Open, see, bring forward and close a real app
+        timeout-minutes: 5
+        run: cargo test --locked -p jarvis-platform --test apps -- --ignored --nocapture
 
   # On its own, because it needs only two small crates.
   retype:

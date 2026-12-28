@@ -1,0 +1,147 @@
+Can you see Chrome on my screen?|check chrome
+do i have excel open|check excel
+is there a calculator window anywhere|check calculator
+hey is spotify running|check spotify
+what's on my screen right now|list windows
+which apps are open|list windows
+tell me what windows I've got|list windows
+fire up the calculator|open calculator
+I need to write something down, open a notepad|open notepad
+get rid of the calculator|close calculator
+shut chrome down please|close chrome
+I'm done with word, you can close it|close word
+switch to chrome|switch to chrome
+take me back to notepad|switch to notepad
+I can't hear anything|volume up
+that's too loud|volume down
+make it completely silent|mute
+turn the sound to half|volume 50
+bump the volume to seventy|volume 70
+give me the sound back|unmute
+let me know in 20 minutes that the rice is done|remind in 20 minutes: *
+wake me tomorrow at 6 30 in the morning|remind tomorrow 6:30 am: *
+I have to call Ravi at 7 this evening, remind me|remind today 7:00 pm: *
+make sure I don't forget to take my medicine at 9 pm|remind today 9:00 pm: *
+my sister's birthday is on March 3, keep that in mind|remember: *
+what's the weather like in Hyderabad|search *
+how much is a gold coin today|search *
+find me a good biryani recipe|search *
+get chatgpt to write a haiku about rain|chatgpt: *
+have claude explain binary search|claude: *
+do you know the time|time
+what day are we on|date
+I'm feeling a bit tired today|none
+delete all my files|none
+buy me a phone on amazon|none
+you are really useless|none
+notpad open cheyyi ra|open notepad
+क्या नोटपैड खुला है|check notepad
+स्क्रीन पर क्या-क्या खुला है|list windows
+ज़रा कैलकुलेटर चला दो|open calculator
+गाना बहुत तेज़ है, धीमा करो|volume down
+आवाज़ बिल्कुल बंद कर दो|mute
+दस मिनट में चाय देखने को बोलना|remind in 10 minutes: *
+आज मौसम कैसा है|search *
+क्रोम को हटा दो|close chrome
+मुझे याद दिला देना रात नौ बजे दवा लेनी है|remind today 9:00 pm: *
+chrome khula hai kya|check chrome
+screen par kya dikh raha hai|list windows
+sound thoda kam kar yaar|volume down
+calculator chahiye mujhe|open calculator
+mera birthday 5 june ko hai yaad rakh lena|remember: *
+నోట్‌ప్యాడ్ తెరిచి ఉందా|check notepad
+స్క్రీన్ మీద ఏమేం ఉన్నాయి|list windows
+నాకు కాలిక్యులేటర్ కావాలి|open calculator
+సౌండ్ చాలా ఎక్కువగా ఉంది|volume down
+క్రోమ్ తీసేయ్|close chrome
+పది నిమిషాల్లో అన్నం చూడమని చెప్పు|remind in 10 minutes: *
+రేపు ఉదయం ఏడు గంటలకు నన్ను లేపు|remind tomorrow 7:00 am: *
+ఈరోజు వాతావరణం ఎలా ఉంది|search *
+chrome open lo unda|check chrome
+screen meeda em unnayi|list windows
+sound penchava konchem|volume up
+notepad close cheseyyi|close notepad
+repu udayam 8 gantalaku meeting undi gurthu cheyyi|remind tomorrow 8:00 am: *
+is my calculator still up|check calculator
+do you see spotify anywhere|check spotify
+tell me everything that's running on my desktop|list windows
+have I left word open|check word
+could you put chrome in front|switch to chrome
+jump over to excel|switch to excel
+let's use the calculator|open calculator
+I want to browse the internet with edge|open edge
+kill spotify|close spotify
+we don't need notepad any more|close notepad
+my ears hurt, bring it down|volume down
+make the music a bit stronger|volume up
+quarter volume please|volume 25
+hush|mute
+in five minutes tell me to turn off the stove|remind in 5 minutes: *
+tomorrow at noon I have a dentist appointment, remind me|remind tomorrow 12:00 pm: *
+nudge me in two hours to drink water|remind in 2 hours: *
+my wifi router is in the hall cupboard, please remember|remember: *
+who is the prime minister of Japan|search *
+how do I boil an egg|search *
+see if chatgpt can plan a trip to Goa|chatgpt: *
+get claude's opinion on my essay|claude: *
+send a message to Priya that I'm late|none
+don't open spotify|none
+tell me a joke|none
+pay my electricity bill|none
+restart the computer|none
+क्या स्पॉटिफाई चल रहा है|check spotify
+मुझे क्रोम चाहिए|open chrome
+नोटपैड की ज़रूरत नहीं अब|close notepad
+आवाज़ सुनाई नहीं दे रही|volume up
+बीस मिनट बाद गैस बंद करने की याद दिलाना|remind in 20 minutes: *
+कल शाम पाँच बजे डॉक्टर के पास जाना है, याद दिलाना|remind tomorrow 5:00 pm: *
+भारत की राजधानी क्या है|search *
+याद रखना मेरी गाड़ी नीली है|remember: *
+excel dikha do|switch to excel
+kaun kaun si app khuli hai|list windows
+aadhe ghante mein yaad dilana doodh lana hai|remind in 30 minutes: *
+awaaz pachas kar do|volume 50
+calculator hata do screen se|close calculator
+స్పాటిఫై నడుస్తోందా|check spotify
+ఏ యాప్స్ ఓపెన్ అయి ఉన్నాయి|list windows
+నోట్‌ప్యాడ్ ఓపెన్ చెయ్యవా|open notepad
+కాలిక్యులేటర్ ఇక వద్దు మూసెయ్|close calculator
+సౌండ్ వినిపించట్లేదు పెంచు|volume up
+ఇరవై నిమిషాల్లో స్టవ్ ఆపమని గుర్తు చెయ్యి|remind in 20 minutes: *
+రేపు సాయంత్రం ఐదు గంటలకు మీటింగ్ ఉంది గుర్తు చెయ్యి|remind tomorrow 5:00 pm: *
+భారతదేశ రాజధాని ఏది|search *
+excel open chesi unda|check excel
+word teruvu|open word
+sound taggincheyi|volume down
+naa pin code 500081 gurtupettuko|remember: *
+is there any chance excel is still going|check excel
+have a look whether word is running|check word
+get me the calculator|open calculator
+pop open chrome would you|open chrome
+let's get rid of spotify|close spotify
+I don't want to see excel any more, shut it|close excel
+the video is deafening|volume down
+people can't hear the sound, raise it|volume up
+I need silence|mute
+put volume around sixty|volume 60
+ping me in 45 minutes about the laundry|remind in 45 minutes: *
+I must take out the trash at 8 tonight, tell me then|remind today 8:00 pm: *
+keep in mind that my flight number is AI 202|remember: *
+let chatgpt translate good morning to French|chatgpt: *
+have claude check my grammar|claude: *
+book a cab to the airport|none
+turn off the lights|none
+I love you jarvis|none
+क्रोम चाहिए था ज़रा|open chrome
+एक्सेल को सामने ले आओ ना|switch to excel
+आवाज़ कान फोड़ रही है|volume down
+पंद्रह मिनट में दूध उतारने को याद दिला|remind in 15 minutes: *
+gaana sunai nahi de raha, awaaz badha|volume up
+word band kar de yaar|close word
+kal dopahar 1 baje lunch hai, yaad dila dena|remind tomorrow 1:00 pm: *
+ఎక్సెల్ కావాలి నాకు|open excel
+శబ్దం చాలా తక్కువగా ఉంది|volume up
+స్పాటిఫై ఆపేసి మూసెయ్|close spotify
+అరగంటలో అన్నం దించమని చెప్పు|remind in 30 minutes: *
+word open cheyyara|open word
+chrome close chesey|close chrome

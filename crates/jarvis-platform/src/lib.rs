@@ -14,6 +14,17 @@ pub use awake::Awake;
 use jarvis_core::engine::{Desktop, OpenWindow};
 use jarvis_core::intent::Action;
 
+/// Whether this many megabytes of memory are free. Yes where the system isn't asked.
+pub fn has_free_memory(megabytes: u64) -> bool {
+    #[cfg(windows)]
+    return windows::free_memory().is_none_or(|free| free >= megabytes);
+    #[cfg(not(windows))]
+    {
+        let _ = megabytes;
+        true
+    }
+}
+
 pub struct ThisComputer;
 
 impl Desktop for ThisComputer {

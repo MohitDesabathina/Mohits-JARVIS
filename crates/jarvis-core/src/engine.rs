@@ -1,6 +1,7 @@
 //! Decides what each request needs, runs it, and settles it durably.
 //!
-//! No AI takes part, so nothing written on a page or in an answer can start an action.
+//! A language model on this computer may suggest what freer wording means. It sees only
+//! what the person said, and its suggestion goes through the same rules as any request.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -11,7 +12,7 @@ use std::thread;
 use jiff::Zoned;
 use serde::Serialize;
 
-use crate::intent::{Action, HELP, Intent, local_time, parse};
+use crate::intent::{Action, HELP, Intent, from_command, local_time, may_be_a_request, parse};
 use crate::store::{Indicators, Memory, Outcome, Reminder, Result, Store, Task, check_prompt};
 
 /// The computer. Contract: `run` performs the action at most once, returns what
@@ -28,6 +29,14 @@ pub trait Desktop: Send + Sync {
     /// means, if there is exactly one.
     fn app_called(&self, name: &str) -> Option<String>;
 }
+
+/// Turns freer wording into one command, or `None` if it can't. `stopped` ends it early.
+pub trait Interpreter: Send + Sync {
+    fn command(&self, text: &str, stopped: &dyn Fn() -> bool) -> Option<String>;
+}
+
+/// Requests that may wait for the interpreter at once.
+const MOST_THINKING: usize = 3;
 
 #[derive(Clone, Debug)]
 pub struct OpenWindow {
@@ -63,6 +72,8 @@ fn list(windows: &[OpenWindow]) -> String {
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Idle,
+    /// Working out what freer wording means.
+    Thinking,
     Executing,
     AwaitingApproval,
 }
@@ -92,6 +103,8 @@ pub struct Engine {
     store: Mutex<Store>,
     running: Mutex<Running>,
     desktop: Box<dyn Desktop>,
+    interpreter: Box<dyn Interpreter>,
+    thinking: AtomicUsize,
     changed: Box<dyn Fn() + Send + Sync>,
     /// Requests in a row that made no sense.
     misses: AtomicUsize,
@@ -122,12 +135,15 @@ impl Engine {
     pub fn new(
         store: Store,
         desktop: Box<dyn Desktop>,
+        interpreter: Box<dyn Interpreter>,
         changed: impl Fn() + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
             store: Mutex::new(store),
             running: Mutex::default(),
             desktop,
+            interpreter,
+            thinking: AtomicUsize::new(0),
             changed: Box::new(changed),
             misses: AtomicUsize::new(0),
             stops: AtomicU64::new(0),
@@ -144,10 +160,12 @@ impl Engine {
         let store = self.store();
         let phase = if !store.awaiting()?.is_empty() {
             Phase::AwaitingApproval
-        } else if lock(&self.running).is_empty() {
-            Phase::Idle
-        } else {
+        } else if !lock(&self.running).is_empty() {
             Phase::Executing
+        } else if self.thinking.load(Ordering::SeqCst) > 0 {
+            Phase::Thinking
+        } else {
+            Phase::Idle
         };
         Ok(Snapshot {
             phase,
@@ -187,10 +205,37 @@ impl Engine {
     /// a spoken one. A stop since then wins.
     pub fn submit_since(self: &Arc<Self>, text: &str, stops: u64) -> Result<()> {
         check_prompt(text)?;
-        let intent = parse(text, &Zoned::now());
+        let intent = self.interpret(text, parse(text, &Zoned::now()), stops);
         let result = self.dispatch(text, intent, stops);
         (self.changed)();
         result
+    }
+
+    /// Asks the interpreter about words that the fixed patterns didn't settle.
+    fn interpret(&self, text: &str, intent: Intent, stops: u64) -> Intent {
+        if !matches!(intent, Intent::Unknown(_)) && !may_be_a_request(text, &intent) {
+            return intent;
+        }
+        if self.thinking.fetch_add(1, Ordering::SeqCst) < MOST_THINKING {
+            (self.changed)();
+        }
+        let is_too_many = self.thinking.load(Ordering::SeqCst) > MOST_THINKING;
+        let work = AssertUnwindSafe(|| {
+            self.interpreter.command(text, &|| self.stops() != stops).as_deref().and_then(|line| {
+                let intent = from_command(line, text, &Zoned::now())?;
+                // A made-up app is worse than a question.
+                let is_known = match &intent {
+                    Intent::Act(Action::Open(name) | Action::Show(name) | Action::Close(name)) => {
+                        self.desktop.app_called(name).is_some()
+                    }
+                    _ => true,
+                };
+                is_known.then_some(intent)
+            })
+        });
+        let suggested = if is_too_many { None } else { catch_unwind(work).unwrap_or_default() };
+        self.thinking.fetch_sub(1, Ordering::SeqCst);
+        suggested.unwrap_or(intent)
     }
 
     fn dispatch(self: &Arc<Self>, text: &str, intent: Intent, stops: u64) -> Result<()> {

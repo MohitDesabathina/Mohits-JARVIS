@@ -53,11 +53,12 @@ const GO_TO: &[&str] = &[
 ];
 const UP: &[&str] = &[
     "बढ़ाओ", "बढ़ा दो", "बढ़ाना", "तेज करो", "तेज कर दो", "badhao", "badha do", "tez karo", "పెంచు",
-    "పెంచండి", "penchu", "penchandi",
+    "పెంచండి", "పెంచవా", "penchu", "penchandi", "penchava",
 ];
 const DOWN: &[&str] = &[
     "कम करो", "कम कर दो", "घटाओ", "घटा दो", "धीमी करो", "kam karo", "kam kar do", "ghatao",
-    "తగ్గించు", "తగ్గించండి", "tagginchu", "tagginchandi", "tagginchu",
+    "తగ్గించు", "తగ్గించండి", "తగ్గించవా", "తగ్గించెయ్", "tagginchu", "tagginchandi", "tagginchava",
+    "taggincheyi",
 ];
 const SET: &[&str] = &[
     "करो", "कर दो", "पर करो", "पर रखो", "karo", "kar do", "par karo", "చెయ్యి", "చేయి", "చేయండి", "పెట్టు",

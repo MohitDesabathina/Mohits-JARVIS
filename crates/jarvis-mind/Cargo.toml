@@ -1,0 +1,18 @@
+[package]
+name = "jarvis-mind"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jarvis-download = { path = "../jarvis-download" }
+# Without its default features it is the plain processor version.
+llama-cpp-2 = { version = "0.1.161", default-features = false }
+
+[dev-dependencies]
+jarvis-core = { path = "../jarvis-core" }
+jiff = "0.2"
+tempfile = "3"

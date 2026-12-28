@@ -1,11 +1,13 @@
 # Architecture
 
-One desktop process, four crates and a web interface.
+One desktop process, six crates and a web interface.
 
 | Part | Owns | May not |
 | --- | --- | --- |
 | `crates/jarvis-core` | Understanding requests, permissions, storage | Touch the desktop |
 | `crates/jarvis-platform` | Carrying out an `Action` on Windows or macOS | Decide whether it is allowed |
+| `crates/jarvis-mind` | Suggesting a command for freer wording | Act, answer, or see anything but the request |
+| `crates/jarvis-download` | Fetching and checking large files | Fetch anything that isn't pinned |
 | `crates/jarvis-voice` | Microphone, speech models, speech to text | Act on what it hears |
 | `apps/desktop/src-tauri` | Window, tray, shortcuts, reminders, commands | Hold business rules |
 | `apps/desktop/src` | Showing a snapshot, sending requests, speaking replies | Invent state |
@@ -20,6 +22,7 @@ job and has fewer ways to fail. Split a crate out when it has real contents.
    had been typed.
 2. `intent::parse` matches the whole request against fixed patterns, in English
    first and then in Hindi and Telugu (`indic.rs`), in their own or Latin letters.
+   What they don't settle goes to the language model, if it is installed.
 3. `Engine` saves every action in SQLite before starting it.
 4. An action runs through `Desktop::run`. If it needs approval, it is stored first,
    and a click or a spoken yes moves that stored action from `awaiting_approval` to
@@ -87,6 +90,9 @@ only after the browser has said again that it isn't an assistant's.
 | Nobody speaks for 8 seconds | It stops listening and says it heard nothing |
 | Speech never pauses | It ends after 28.8 seconds and uses what it has |
 | Download cut off or changed | Refused; it is not marked as installed |
+| The language model is missing, slow, damaged or wrong | JARVIS falls back to its fixed phrases after 12 seconds at most; a wrong suggestion still asks before closing or reminding |
+| Little free memory | The language model isn't loaded |
+| A download stands still for a minute | It ends with a message |
 | Words misheard | An unknown request is answered with help; closing an app still asks |
 | Stop, or a closed window, while typing out a text | Reading, or the block under way, finishes first. Then it ends and says how much is there |
 | The person types in the target meanwhile | It stops, or the final comparison fails; either is reported |

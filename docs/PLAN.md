@@ -1,29 +1,52 @@
 # Plan
 
-States: DONE (tested here), BUILT (written, not verified on the platform), NEXT, LATER, BLOCKED.
+States: DONE (built and verified), BUILT (awaiting verification), PARTIAL (some acceptance
+criteria passed), BLOCKED (a real dependency), PLANNED. The phases are Mohit's, from the
+directive of 2026-12-28.
 
-| ID | Work | State | Acceptance |
-| --- | --- | --- | --- |
-| T1 | Core: tasks, store, understanding three languages | DONE | Core tests |
-| T2 | Windows apps, folders, close, volume, search | BUILT | Each works on Windows |
-| T3 | Interface, tray, shortcuts, reminders, staying awake | BUILT | Works on Windows |
-| T4 | Windows installer | DONE for 0.1.0 | Installs, starts, uninstalls |
-| T5 | Hand questions to the ChatGPT and Claude apps | BUILT | Opens the app with the question copied |
-| T6 | Independent review of T1 to T7 | NEXT | No open high findings |
-| T7 | Voice: push to talk in English, Hindi and Telugu | BUILT | Mohit speaks 20 commands per language; 18 work, none does the wrong thing |
-| T7b | Wake word | LATER | Hears "Hey Jarvis" reliably; under 1% CPU |
-| T7c | Interface text in Hindi and Telugu | LATER | Mohit reads and corrects it |
-| T7d | Type one window's text into another | BUILT | 1 million lines on Mohit's PC in Windows 11 Notepad, every character checked |
-| T8 | UI Automation: read and use controls, takeover detection | LATER | Fixture app; every action verified |
-| T9 | AI-planned actions through one approval gate | LATER | Prompt-injection suite; needs T8 |
-| T10 | Screen capture, OCR, redaction | LATER | Password fields never captured |
-| T11 | Chrome control with a separate profile | LATER | Scenario 3 with citations |
-| T12 | Teach and repeat workflows | LATER | Replays without AI; needs T8 |
-| T13 | Scheduled work and quiet hours | LATER | Survives restart |
-| T14 | Local AI fallback | LATER | Only if a small model is usable on a PC with 16 GB and no graphics card |
-| T15 | macOS adapter and installer | BLOCKED | Needs Mohit's Mac connected |
-| T16 | Encrypted backup, export, retention | LATER | Restore tested |
-| T17 | Benchmarks against reference apps | LATER | Same tasks, same PC |
+| ID | Work | Phase | State | Acceptance |
+| --- | --- | --- | --- | --- |
+| T1 | Core: tasks, store, understanding three languages | 1 | BUILT | Core tests; T6 findings fixed and reviewed |
+| T2 | Windows apps, folders, close, volume, search | 1 | BUILT | Each works on Windows |
+| T2b | What is open, and switching to a window | 1 | BUILT | `tests/apps.rs` on Windows; Mohit's own question works |
+| T3 | Interface, tray, shortcuts, reminders, staying awake | 1 | BUILT | Works on Windows |
+| T4 | Windows installer | 1 | BUILT for 0.3.0 | Installs, updates, starts, uninstalls |
+| T5 | Hand questions to the ChatGPT and Claude apps | 1 | BUILT | Opens the app with the question copied |
+| T6 | Independent review of T1 to T7 | 1 | PARTIAL | No open high findings. The review of 153446b found 3 high, 5 medium and 4 low; all fixed, awaiting confirmation |
+| T7 | Voice: push to talk in English, Hindi and Telugu | 4 | BUILT | Mohit speaks 20 commands per language; 18 work, none does the wrong thing |
+| T14 | Language model on the computer | 1 | BUILT | 85% of new phrases in each language; under 3 s on Mohit's PC |
+| T8 | UI Automation: read and use controls, takeover detection | 2 | PLANNED | Fixture app; every action verified |
+| T9 | Workflow executor with approved steps, checks and limits | 3 | PLANNED | Never repeats an uncertain step; needs T8 |
+| T7b | Wake word | 4 | PLANNED | Hears "Hey Jarvis" reliably; under 1% CPU |
+| T10 | Screen capture, OCR, redaction, highlighting | 5 | PARTIAL | Reading one window by OCR is built (below); password fields never captured |
+| T12 | Teach and repeat workflows | 6 | PLANNED | Replays without AI; needs T8 and T9 |
+| T7c | Interface text in Hindi and Telugu | 7 | PLANNED | Mohit reads and corrects it |
+| T17 | Measurements, before and after | 8 | PARTIAL | Startup, idle and memory measured in CI; the rest open |
+| T11 | Chrome control with a separate profile | later | PLANNED | Scenario 3 with citations |
+| T13 | Scheduled work and quiet hours | later | PLANNED | Survives restart |
+| T15 | macOS adapter and installer | later | BLOCKED | Needs Mohit's Mac connected |
+| T16 | Encrypted backup, export, retention | later | PLANNED | Restore tested |
+
+## Main gaps against OpenUltron, Freefall and Skydive
+
+In the order we close them. The research is in `docs/research/`. Skydive is closed, so
+[its announcement](https://openai.com/index/meet-skydive/) is the only source, and nothing
+about it was tested here.
+
+| Gap | Who has it | How we close it |
+| --- | --- | --- |
+| Understanding free wording | All three | T14, on the computer |
+| Seeing which windows are open | All three | T2b |
+| Using buttons and fields in an app | Freefall, Skydive | T8, through UI Automation rather than pictures: exact, quick without a graphics card, and testable |
+| Handing back control when the person moves the mouse; Escape twice to stop | Freefall, Skydive | T8 |
+| Several steps in one request | All three | T9, shown first and approved |
+| Checking that each step worked | None of them documents it for every step | T8 and T9 |
+| Pointing at things on the screen | Skydive | T10 |
+| Learning a task by watching | OpenUltron | T12 |
+| Starting before the person stops speaking | Skydive | After T7 is proven with Mohit's voice |
+
+Out of reach for now: watching live video of the screen. It needs a large model on
+strong hardware or an online service, and Mohit chose AI on this computer only.
 
 ## Known gaps
 
@@ -34,7 +57,9 @@ States: DONE (tested here), BUILT (written, not verified on the platform), NEXT,
   compressed pictures aren't corrected.
 - From a picture, a lone line is missed if the same line comes a whole turn of the wheel
   later with only blank lines between, or if it is only one narrow letter such as "l". Long blank stretches can end reading with an error.
-- A model download can't be stopped, only refused before it starts.
+- A download that was cut off starts again from zero.
+- What the language model understands was measured on phrases we wrote. Mohit's own
+  wording, and speech recognition mistakes, may do worse.
 - Outside Windows, the speech library that the build fetches isn't checked by us.
 
 ## Limits on Mohit's PC
