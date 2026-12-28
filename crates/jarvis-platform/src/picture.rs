@@ -219,7 +219,8 @@ pub fn scrolled(
     Some((areas.iter().filter(with).fold(whole, |all, area| all.and(*area)), by))
 }
 
-/// Whether both show the same part of the text. A remote desktop doesn't draw a page twice in
+/// Whether both may show the same part of the text. Two pages of lines that look alike pass
+/// too, so this is only for pages a few steps apart. A remote desktop doesn't draw a page twice in
 /// quite the same way.
 fn is_same(before: &Picture, after: &Picture, area: Option<Area>) -> bool {
     !moved(before, after, area.unwrap_or(before.whole()))
@@ -273,7 +274,7 @@ const UNSHARP: f64 = 0.01;
 fn moves_by(before: &Picture, after: &Picture, area: Area, by: usize) -> Option<bool> {
     let (before, after) = (rows(before, area), rows(after, area));
     if by >= before.len() {
-        return Some(false);
+        return None;
     }
     misfit(&before, &after, by).map(|misfit| misfit < FITS)
 }
@@ -440,6 +441,9 @@ struct Reader<'a, V> {
     pause: Duration,
     /// Whether it was seen to draw a page in parts with a long pause between them.
     is_slow: bool,
+    /// How many pixels differ between two pictures of the same lines, out of 1. More than
+    /// none if a remote desktop doesn't draw them sharply.
+    noise: Option<f64>,
     /// How often waiting for the rest of a page changed nothing.
     in_vain: usize,
 }
@@ -478,7 +482,7 @@ fn is_torn(before: &Picture, after: &Picture, area: Area, by: usize) -> bool {
 impl<'a, V: View> Reader<'a, V> {
     fn new(view: &'a mut V, answer: u64) -> Self {
         let answer = Duration::from_millis(answer);
-        Self { view, answer, pause: Duration::ZERO, is_slow: false, in_vain: 0 }
+        Self { view, answer, pause: Duration::ZERO, is_slow: false, noise: None, in_vain: 0 }
     }
 
     /// How far the text moved up from one picture to the next, once all of the next one is
@@ -514,6 +518,10 @@ impl<'a, V: View> Reader<'a, V> {
                 self.pause = if self.is_slow { PARTS } else { self.pause.max(waited * 3 / 2) };
             }
             if is_whole {
+                if let Some((_, by)) = found.filter(|(_, by)| *by > 0) {
+                    let new = difference(now, next, area, by);
+                    self.noise = Some(self.noise.map_or(new, |noise| new.min(noise * 1.2 + 0.001)));
+                }
                 return Ok(found);
             }
             // The next look counts only if it shows something else.
@@ -577,6 +585,14 @@ impl<'a, V: View> Reader<'a, V> {
         }
     }
 
+    /// Whether the window still shows, or shows again, exactly this page. Lines that look alike
+    /// differ in few pixels, so no more may differ than drawing them twice explains.
+    fn shows(&self, page: &Picture, seen: &Picture, area: Area) -> bool {
+        let most = UNSHARP.max(self.noise.unwrap_or(0.0) * 1.3);
+        !moved(page, seen, area)
+            || is_same(page, seen, Some(area)) && difference(page, seen, area, 0) <= most
+    }
+
     /// How long to wait for something new before asking whether the text ends here.
     fn patience(&self) -> Duration {
         let most = PATIENCE.max(self.answer * 3);
@@ -619,12 +635,16 @@ impl<'a, V: View> Reader<'a, V> {
         while self.view.now() - asked <= PATIENCE.max(self.answer * 3) {
             self.view.wait(LOOK);
             last.truncate(LAST - 1);
-            last.push_front(scrolled(now, &self.view.look()?, Some(area), Some(0)));
+            let seen = self.view.look()?;
+            let by = scrolled(now, &seen, Some(area), Some(0)).map(|(_, by)| by);
+            // Something small that keeps changing differs too, but less than another page.
+            let most = self.noise.unwrap_or(0.0).mul_add(1.3, 0.02);
+            last.push_front(by.map(|by| by == 0 && difference(now, &seen, area, 0) <= most));
         }
         if last.iter().all(Option::is_none) {
             return Err(NOT_ANSWERING.into());
         }
-        Ok(last.iter().flatten().any(|(_, by)| *by == 0))
+        Ok(last.contains(&Some(true)))
     }
 
     /// The window once even a slow one has drawn all of it.
@@ -704,7 +724,10 @@ impl<'a, V: View> Reader<'a, V> {
         // A page that isn't drawn yet, or not sharply, may only look like another one.
         let mut stays = match again {
             Some(again) => {
-                is_same(now, &again, Some(area)) || is_same(now, &self.settle(PARTS)?, Some(area))
+                self.shows(now, &again, area) || {
+                    let again = self.settle(PARTS)?;
+                    self.shows(now, &again, area)
+                }
             }
             None => false,
         };
@@ -714,8 +737,10 @@ impl<'a, V: View> Reader<'a, V> {
                 let more = self.after(now, area, PATIENCE.max(self.answer * 3))?;
                 stays = match more {
                     Some(more) => {
-                        is_same(now, &more, Some(area))
-                            || is_same(now, &self.settle(PARTS)?, Some(area))
+                        self.shows(now, &more, area) || {
+                            let more = self.settle(PARTS)?;
+                            self.shows(now, &more, area)
+                        }
                     }
                     None => true,
                 };
@@ -732,7 +757,8 @@ impl<'a, V: View> Reader<'a, V> {
         self.settle(quiet)?;
         self.view.turn(-NEAR)?;
         for _ in 0..=NEAR * 2 {
-            if is_same(now, &self.settle(quiet)?, Some(area)) {
+            let seen = self.settle(quiet)?;
+            if self.shows(now, &seen, area) {
                 return Ok(());
             }
             self.view.turn(1)?;
@@ -1486,6 +1512,18 @@ mod tests {
         }
     }
 
+    /// The end of the longest line comes into view alone, on the last turn.
+    #[test]
+    fn the_end_of_a_long_line_is_not_cut_off() {
+        let mut lines = text(15757930455963256344, 81);
+        lines[0] = vec![true; 12];
+        lines[20] = vec![true; 12];
+        let mut fake = Fake::of(&lines);
+        let (end, all) = read_all(&mut fake);
+        assert_eq!(end, Ok(End::Scrolled));
+        assert!(all == fake.page);
+    }
+
     /// Lines that differ only in their number, as in a log.
     fn numbered(lines: usize) -> Vec<Vec<bool>> {
         let line = |number: usize| {
@@ -1680,6 +1718,9 @@ mod tests {
         let mut cases = vec![(83, 2400, 900), (83, 2400, 2500), (83, 2400, 6000)];
         for from in (2100..3000).step_by(120) {
             cases.extend([(20, from, 1700), (20, from, 3500)]);
+        }
+        for from in (2060..2560).step_by(30) {
+            cases.push((42 + (from / 30 % 2) as usize * 41, from, 900));
         }
         for (lines, from, long) in cases {
             for keeps_turns in [false, true] {
